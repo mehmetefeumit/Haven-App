@@ -38,14 +38,13 @@
 //! each left because closing it means parsing Rust rather than matching it;
 //! a change that uses one is a change to these gates:
 //!
-//! * a provided method added INSIDE `trait FanoutSend { … }` that calls a
-//!   driver entry: it is not a `pub` line, so the surface pin of
-//!   `relay/fanout.rs` does not list it, and its new name is in no ban list;
-//! * a staging entry called through a function pointer
-//!   (`let f = SessionManager::remove_members; f(…)`): callers are counted by
-//!   the `.name(` and `::name(` spellings alone;
-//! * `use Disposition::*; Stage { now_ms }`: construction sites of a
-//!   disposition are located by the `Disposition::Stage {` spelling alone.
+//! * an entry called through a renamed import (`use … as …`): a caller is
+//!   found by the entry's own name alone;
+//! * a method of the runtime itself, called through the two guards of a hold:
+//!   its name is banned or listed here only where it stages, sends or
+//!   resolves something today;
+//! * a call written inside a macro of the crate's own: `callers` names the
+//!   function around a line, not what the line expands to.
 //!
 //! The reader itself fails loudly rather than hide code: a test module it
 //! cannot see the end of stops the gate that asked (`production_text`).
@@ -61,27 +60,26 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use haven_core::circle::CircleManager;
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{GroupId, LocationMessageResult, PublishWork};
-use haven_core::nostr::mls::{
-    app_message_past_epoch_limit, SessionManager, DEFAULT_MAX_PAST_EPOCHS,
-};
+use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
+use haven_core::nostr::mls::{app_message_past_epoch_limit, DEFAULT_MAX_PAST_EPOCHS};
+use haven_core::relay::fanout::EvolutionStatus;
 use haven_core::relay::live_sync::config::WORKER_QUEUE_CAP;
 use haven_core::relay::live_sync::supervisor::{intake_queue, run_receiver, RawSignal};
 use haven_core::relay::live_sync::{group_cursor_stream, EngineProcessor, EventBus, PlaneKind};
+use haven_core::relay::scripted_relay::ScriptedRelay;
 use nostr::nips::nip44;
-use nostr::{
-    Alphabet, Event, EventBuilder, JsonUtil as _, Keys, Kind, PublicKey, RelayUrl, SingleLetterTag,
-    SubscriptionId, Tag, TagKind, Timestamp,
+use nostr::prelude::{
+    Event, EventBuilder, Keys, Kind, PublicKey, RelayMessage, RelayUrl, SubscriptionId, Tag,
+    Timestamp,
 };
-use nostr_sdk::RelayPoolNotification;
+use nostr_sdk::prelude::ClientNotification;
 use serde_json::Value;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc, watch};
 
-use helpers::{
-    cleanup_dir, setup_two_party_group, setup_two_party_group_capturing_welcome, unique_temp_dir,
-    TwoPartyGroup,
-};
+use helpers::drive::{epoch, group_messages, sealed_by, takes_in};
+use helpers::signals::signed_at;
+use helpers::{cleanup_dir, setup_two_party_group, unique_temp_dir, CircleMember};
 
 /// A kind-445 `content` is `base64(nonce || ciphertext)` with a 12-byte
 /// ChaCha20-Poly1305 nonce (MIP-04 / `transport-nostr-peeler`); the 16-byte AEAD
@@ -94,108 +92,6 @@ const MIN_445_CONTENT_LEN: usize = NONCE_LEN + 16;
 /// under. Two bursts are taken, either side of a session restart.
 const NONCE_SAMPLE: u8 = 32;
 
-// `send_445` / `decrypt_445_content` / `advance_both` are local copies of the
-// sibling `mls_e2e_security_tests` harness: each integration test is its own
-// crate, so its private items cannot be shared, and `helpers` is compiled into
-// every test binary in the directory, none of which need these.
-
-/// Encrypts an inner location `content` and returns the publishable 445.
-async fn send_445(sender: &SessionManager, gid: &GroupId, content: &str) -> Event {
-    let effects = sender
-        .send_location(gid, content.to_string())
-        .await
-        .expect("send location");
-    let msg = effects
-        .publish
-        .iter()
-        .find_map(|w| match w {
-            PublishWork::ApplicationMessage { msg, .. } => Some(msg.clone()),
-            _ => None,
-        })
-        .expect("application message publish work");
-    SessionManager::transport_message_to_event(&msg).expect("transport → event")
-}
-
-/// The inner location content a receiver recovers from a 445, or `None`.
-///
-/// A deliberate near-twin of `mls_e2e_security_tests`'s helper of the same name,
-/// NOT a stale copy, and the difference is the point: that file asserts five
-/// NEGATIVE outcomes (`is_none()` — cross-group, aged-out epoch, tampered,
-/// malformed), so an ingest error there must surface as `None` or the gate it
-/// guards cannot be expressed. Every 445 here is one this test just built and
-/// sent, so an ingest error is a broken harness rather than a result, and
-/// swallowing it into `None` would let the nonce sample silently shrink.
-/// Sharing one helper would force one of the two files to lie about what a
-/// failure means.
-async fn decrypt_445_content(receiver: &SessionManager, event: &Event) -> Option<String> {
-    let ingest = receiver
-        .process_event(event)
-        .await
-        .expect("ingest a 445")
-        .ingested()
-        // Every event here is a well-formed envelope: a pre-auth rejection would
-        // make the gate below pass or fail for a reason that has nothing to do
-        // with retention.
-        .expect("a well-formed 445 must reach the engine, not Haven's pre-auth screen");
-    let mut results: Vec<LocationMessageResult> = Vec::new();
-    results.extend(
-        ingest
-            .effects
-            .events
-            .iter()
-            .filter_map(SessionManager::location_result_from_event),
-    );
-    for gid in &ingest.effects.pending_convergence {
-        if let Ok(more) = receiver.advance_convergence(gid).await {
-            results.extend(
-                more.events
-                    .iter()
-                    .filter_map(SessionManager::location_result_from_event),
-            );
-        }
-    }
-    results.into_iter().find_map(|r| match r {
-        LocationMessageResult::Location { content, .. } => Some(content),
-        _ => None,
-    })
-}
-
-/// Advances BOTH parties by `count` admin routing commits, so the receiver's tip
-/// — the epoch retention is measured against — really moves.
-async fn advance_both(g: &TwoPartyGroup, count: u64) {
-    for i in 0..count {
-        let effects = g
-            .alice
-            .update_relays(&g.group_id, vec![format!("wss://epoch-{i}.example.com")])
-            .await
-            .expect("alice routing commit");
-        let (commit, pending) = effects
-            .publish
-            .iter()
-            .find_map(|w| match w {
-                PublishWork::GroupEvolution { msg, pending, .. } => Some((msg.clone(), *pending)),
-                _ => None,
-            })
-            .expect("group evolution");
-        g.alice
-            .confirm_published(pending)
-            .await
-            .expect("alice confirms");
-        let commit_event =
-            SessionManager::transport_message_to_event(&commit).expect("commit → event");
-        // Served through its convergence window, as a receive plane does.
-        g.bob
-            .process_event_settled_for_test(&commit_event)
-            .await
-            .expect("bob ingests and converges the commit")
-            .ingested()
-            // A well-formed commit passes the only pre-auth screen left (the
-            // structural one), and it carries no `expiration` for the relay
-            // pool to judge (group history must outlive any TTL).
-            .expect("a commit must reach the engine, not Haven's pre-auth screen");
-    }
-}
-
 /// Whether the sample arrives in strictly increasing or strictly decreasing
 /// order. Arrays compare lexicographically, i.e. as big-endian integers.
 fn is_monotonic(nonces: &[[u8; NONCE_LEN]]) -> bool {
@@ -207,17 +103,14 @@ fn is_monotonic(nonces: &[[u8; NONCE_LEN]]) -> bool {
 /// sample (`authors` accumulates across bursts, so a restart may not reuse one
 /// either).
 async fn collect_nonce_burst(
-    sender: &SessionManager,
-    gid: &GroupId,
-    identity: PublicKey,
+    sender: &CircleMember,
+    group: &GroupId,
     nonces: &mut Vec<[u8; NONCE_LEN]>,
     authors: &mut HashSet<String>,
 ) {
+    let identity: PublicKey = sender.keys.public_key();
     for i in 0..NONCE_SAMPLE {
-        let loc = LocationMessage::new(f64::from(i), f64::from(i))
-            .to_string()
-            .expect("serialize location");
-        let event = send_445(sender, gid, &loc).await;
+        let event = sealed_by(sender, group, f64::from(i)).await;
 
         // Rule 2 rides on the same sample: one fresh ephemeral author per 445.
         assert!(
@@ -252,23 +145,17 @@ async fn collect_nonce_burst(
 
 #[tokio::test]
 async fn rule11_kind_445_nonces_never_repeat_under_one_epoch_key() {
-    let g = setup_two_party_group("rule11_nonce").await;
-    let start_epoch = g.alice.epoch(&g.group_id).await.expect("epoch");
-    let identity = g.alice_keys.public_key();
+    let relay = ScriptedRelay::start();
+    let g = setup_two_party_group(&[relay.url()]).await;
+    let (alice, group) = (g.alice, g.group_id);
+    let start_epoch = epoch(&alice, &group);
 
     let mut nonces: Vec<[u8; NONCE_LEN]> = Vec::new();
     let mut ephemeral_authors: HashSet<String> = HashSet::new();
-    collect_nonce_burst(
-        &g.alice,
-        &g.group_id,
-        identity,
-        &mut nonces,
-        &mut ephemeral_authors,
-    )
-    .await;
+    collect_nonce_burst(&alice, &group, &mut nonces, &mut ephemeral_authors).await;
 
     assert_eq!(
-        g.alice.epoch(&g.group_id).await.expect("epoch"),
+        epoch(&alice, &group),
         start_epoch,
         "the whole sample must sit in ONE epoch, or two nonces could repeat under \
          DIFFERENT group_event_keys and the gate below would prove nothing"
@@ -281,34 +168,24 @@ async fn rule11_kind_445_nonces_never_repeat_under_one_epoch_key() {
     // repeats its whole sequence on the next launch, and the app restarting
     // does NOT advance the epoch, so that repeat lands under the SAME
     // group_event_key. Rule 11's total break, invisible to a one-session gate.
-    let TwoPartyGroup {
-        alice,
-        alice_keys,
-        alice_dir,
-        bob_dir,
-        group_id,
-        ..
-    } = g;
-    // The Rule-14 LiveSessionGuard releases here, so the reopen below is a
-    // legitimate second session over the same on-disk group, not a Rule-14
-    // violation.
-    drop(alice);
-    let alice = SessionManager::new_unencrypted(&alice_dir, &alice_keys)
-        .expect("reopen alice's session on the same MLS database");
-    collect_nonce_burst(
-        &alice,
-        &group_id,
-        identity,
-        &mut nonces,
-        &mut ephemeral_authors,
-    )
-    .await;
+    let alice = alice.reopen();
+    collect_nonce_burst(&alice, &group, &mut nonces, &mut ephemeral_authors).await;
 
     assert_eq!(
-        alice.epoch(&group_id).await.expect("epoch"),
+        epoch(&alice, &group),
         start_epoch,
         "restarting the app must not advance the epoch — that is exactly why a \
          nonce source that repeats across restarts repeats under ONE key"
+    );
+
+    // What was sampled is what a relay was sent.
+    let on_the_wire: HashSet<String> = group_messages(&relay)
+        .iter()
+        .map(|event| event.pubkey.to_hex())
+        .collect();
+    assert_eq!(
+        on_the_wire, ephemeral_authors,
+        "the sample is not the kind-445 events the circle's relay was sent"
     );
 
     // The UNION of both bursts: a nonce drawn before the restart must not come
@@ -340,8 +217,6 @@ async fn rule11_kind_445_nonces_never_repeat_under_one_epoch_key() {
     // Deliberately NOT asserted: byte-level uniformity. At this sample size no
     // distribution test can distinguish a CSPRNG from a biased source, so it would
     // buy flakiness and no power.
-    cleanup_dir(&alice_dir);
-    cleanup_dir(&bob_dir);
 }
 
 // ============================================================================
@@ -350,8 +225,8 @@ async fn rule11_kind_445_nonces_never_repeat_under_one_epoch_key() {
 
 #[tokio::test]
 async fn rule3_welcome_rumor_json_carries_no_signature() {
-    let g = setup_two_party_group_capturing_welcome("rule3_unsigned").await;
-    let bob_secret = g.group.bob_keys.secret_key();
+    let g = setup_two_party_group(&["wss://circle.example.com"]).await;
+    let bob_secret = g.bob.keys.secret_key();
     let wrap = &g.bob_welcome_gift_wrap;
     assert_eq!(wrap.kind, Kind::GiftWrap, "the welcome ships in a 1059");
 
@@ -379,7 +254,6 @@ async fn rule3_welcome_rumor_json_carries_no_signature() {
         "the kind-444 welcome rumor MUST reach the recipient UNSIGNED (Rule 3 / MIP-02): \
          a signed welcome is republishable by anyone who receives it"
     );
-    g.cleanup();
 }
 
 // ============================================================================
@@ -415,32 +289,70 @@ fn rule5_retention_constants_are_pinned() {
 /// retention of zero epochs.
 #[tokio::test]
 async fn rule5_epoch_n_ciphertext_still_decrypts_at_the_window_edge() {
-    let g = setup_two_party_group("rule5_edge").await;
-    let n = g.alice.epoch(&g.group_id).await.expect("epoch");
+    let relay = ScriptedRelay::start();
+    let g = setup_two_party_group(&[relay.url()]).await;
+    let n = epoch(&g.alice, &g.group_id);
 
-    let plaintext = LocationMessage::new(51.5074, -0.1278)
-        .to_string()
-        .expect("serialize location");
-    let held = send_445(&g.alice, &g.group_id, &plaintext).await;
+    let location = LocationMessage::new(51.5074, -0.1278);
+    let (held, _, _) = g
+        .alice
+        .circle
+        .seal_location_for_test(&g.group_id, &location)
+        .await
+        .expect("alice seals a location");
+    let sealed = group_messages(&relay).len();
 
     // Driven off the pinned bound, so raising the limit past what the engine
     // keeps keys for fails HERE rather than shipping as a silent drop.
     let window = app_message_past_epoch_limit();
-    advance_both(&g, window).await;
+    for step in 0..window {
+        let moved = g
+            .alice
+            .circle
+            .update_circle_relays_driven(
+                &g.group_id,
+                &[
+                    relay.url().to_owned(),
+                    format!("wss://epoch-{step}.example.com"),
+                ],
+            )
+            .await
+            .expect("alice moves the circle's relays");
+        assert!(
+            moved.status == EvolutionStatus::Confirmed,
+            "premise: the relay took the change, so the circle's epoch moved on",
+        );
+    }
+    let commits = group_messages(&relay).split_off(sealed);
     assert_eq!(
-        g.bob.epoch(&g.group_id).await.expect("epoch"),
+        u64::try_from(commits.len()).expect("a small count"),
+        window,
+        "premise: each change is one commit the circle's relay was sent"
+    );
+    // One at a time, each served through its convergence window, as a receive
+    // plane does.
+    for commit in &commits {
+        let _ = takes_in(&g.bob, &g.group_id, std::slice::from_ref(commit)).await;
+    }
+    assert_eq!(
+        epoch(&g.bob, &g.group_id),
         n + window,
         "bob's tip must sit exactly at the far edge of the retention window"
     );
 
-    let recovered = decrypt_445_content(&g.bob, &held)
+    let recovered = takes_in(&g.bob, &g.group_id, std::slice::from_ref(&held))
         .await
+        .into_iter()
+        .find_map(|result| match result {
+            LocationMessageResult::Location { content, .. } => Some(content),
+            _ => None,
+        })
         .expect("a ciphertext exactly at the edge of the retention window must still decrypt");
     assert_eq!(
-        recovered, plaintext,
+        recovered,
+        location.to_string().expect("serialize location"),
         "the recovered location must be the one sealed {window} epochs ago, byte for byte"
     );
-    g.cleanup();
 }
 
 // ============================================================================
@@ -452,16 +364,13 @@ async fn rule5_epoch_n_ciphertext_still_decrypts_at_the_window_edge() {
 /// Never ingested by anything here: the receiver forwards or drops an event on
 /// its envelope alone, so opaque content is what an intake-cap gate needs.
 fn h_tagged(kind: Kind, group_hex: &str, created_at_secs: i64) -> Event {
-    EventBuilder::new(kind, "opaque-ciphertext")
-        .tags([Tag::custom(
-            TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-            [group_hex.to_string()],
-        )])
-        .custom_created_at(Timestamp::from(
+    signed_at(
+        EventBuilder::new(kind, "opaque-ciphertext").tag(Tag::custom("h", [group_hex])),
+        &Keys::generate(),
+        Timestamp::from(
             u64::try_from(created_at_secs).expect("a backlog timestamp is non-negative"),
-        ))
-        .sign_with_keys(&Keys::generate())
-        .expect("sign an h-tagged event")
+        ),
+    )
 }
 
 /// One `kind:445` routed at `group_hex` — a circle's genuine backlog.
@@ -488,22 +397,34 @@ async fn deliver_through_receiver(
     queue_cap: usize,
     events: &[Event],
 ) -> usize {
-    let (btx, brx) = broadcast::channel::<RelayPoolNotification>(notif_cap);
+    let (btx, brx) = broadcast::channel::<ClientNotification>(notif_cap);
     let (tx, mut rx) = mpsc::channel::<RawSignal>(queue_cap);
     let (_cancel_tx, cancel_rx) = watch::channel(false);
 
     for event in events {
-        btx.send(RelayPoolNotification::Message {
-            relay_url: RelayUrl::parse("wss://relay.example").expect("relay url"),
-            message: nostr::RelayMessage::Event {
-                subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("s_group_0")),
-                event: std::borrow::Cow::Owned(event.clone()),
-            },
-        })
-        .expect("the receiver built above holds a live subscription");
+        assert!(
+            btx.send(ClientNotification::Message {
+                relay_url: RelayUrl::parse("wss://relay.example").expect("relay url"),
+                message: Box::new(RelayMessage::Event {
+                    subscription_id: std::borrow::Cow::Owned(SubscriptionId::new("s_group_0")),
+                    event: std::borrow::Cow::Owned(event.clone()),
+                }),
+            })
+            .is_ok(),
+            "the receiver built above holds a live subscription"
+        );
     }
+    // As the pool hands them on (`client.notifications().with_gaps()`): a lag is
+    // a gap, and a closed channel the stream's end.
+    let notifications = futures::stream::unfold(brx, |mut brx| async move {
+        match brx.recv().await {
+            Ok(notification) => Some((Ok(notification), brx)),
+            Err(broadcast::error::RecvError::Lagged(skipped)) => Some((Err(skipped), brx)),
+            Err(broadcast::error::RecvError::Closed) => None,
+        }
+    });
     let handle = tokio::spawn(run_receiver(
-        brx,
+        notifications,
         PlaneKind::Group,
         tx,
         processor,
@@ -727,14 +648,57 @@ async fn a_burst_backlog_larger_than_the_intake_cap_holds_the_cursor() {
     cleanup_dir(&dir);
 }
 
+/// The pause's whole body in the order it runs: `pause_subscriptions`, with
+/// the body of the `pause_locked` it delegates to spliced in where it calls it.
+fn pause_body(session: &str) -> String {
+    with_pause_locked(
+        session,
+        fn_body(session, "pub async fn pause_subscriptions(")
+            .expect("session.rs must define pause_subscriptions"),
+    )
+}
+
+/// `body` in the order it runs: the body of `pause_locked` spliced in where
+/// it calls it.
+fn with_pause_locked(session: &str, body: &str) -> String {
+    let Some(call) = body.find("self.pause_locked(") else {
+        return body.to_owned();
+    };
+    let locked = fn_body(session, "async fn pause_locked(")
+        .expect("a caller delegates to a pause_locked session.rs must define");
+    format!("{}{locked}{}", &body[..call], &body[call..])
+}
+
+/// The body of `fn <name>` in `src`, brace-balanced, or `None`.
+fn fn_body<'a>(src: &'a str, signature: &str) -> Option<&'a str> {
+    let start = src.find(signature)?;
+    let open = start + src[start..].find('{')?;
+    let mut depth = 0usize;
+    for (offset, ch) in src[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&src[open..=open + offset]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Rule 13, structurally: the radio is never cut with a publish outstanding.
 ///
-/// The gauge is the whole mechanism — the engine awaits `in_flight_publishes ==
-/// 0` with NO cap immediately before every radio cut. A time-based cap there
-/// would cut a commit between SEND and OK: `wait_for_ok` returns `Err`,
-/// `publish_failed` rolls the group back to the prior epoch, and the relay may
-/// already have stored and served that commit — a roster fork every couple of
-/// minutes on a background device.
+/// Two counts hold it. The live plane counts each hold it makes on its gauge,
+/// from before the hold reads the lifecycle until its calls have answered, and
+/// awaits that gauge at zero with NO cap immediately before every radio cut.
+/// The pool the session's sends ride counts each call for itself, and closes
+/// only at zero: a hold of another plane is covered by that count alone. A
+/// time-based cap on either would cut a commit between SEND and OK: the relay
+/// may already have stored and served it, and the circle is held on a commit
+/// nobody can say is lost.
 ///
 /// There are TWO cuts, not one: the pause, and the failure exit of a burst open
 /// that had already connected. Both go through `terminate_all_relays`, so this
@@ -742,26 +706,20 @@ async fn a_burst_backlog_larger_than_the_intake_cap_holds_the_cursor() {
 /// — a second cut added without its drain is exactly the kind of thing that is
 /// silent when broken.
 ///
-/// Every relay call of the live plane's drives and NIP-77 passes is counted on
-/// the same gauge, from before it can begin until its answer, and reads the
-/// lifecycle only after its count; each cut also closes the pool those calls
-/// ride — after the gauge and after the engine's own radio, so no call is cut
-/// by a pause: it has answered, or it was never begun. The calls, and never
-/// the passes around them: a pass's local work has no bound of its own, and
-/// the pause waits holding the lifecycle lock every other entry needs. So the
-/// cover is pinned where it has to hold — at the one call site of each kind,
-/// each pinned as the only one, so a new way to a relay shows here first.
+/// What is counted is the calls, and never the passes around them: a pass's
+/// local work has no bound of its own, and the pause waits holding the
+/// lifecycle lock every other entry needs. So the cover is pinned where it has
+/// to hold — at the one call site of each kind, each pinned as the only one,
+/// so a new way to a relay shows here first.
 ///
 /// The behavioural proof, over a real relay withholding a real OK, is
 /// `live_sync_burst_e2e::pause_never_disconnects_while_an_auto_commit_awaits_its_ok`.
-/// This is the SOURCE-level half: the two facts that make it work are asserted
-/// where a reviewer would otherwise have to notice them, because both are silent
+/// This is the SOURCE-level half: the facts that make it work are asserted
+/// where a reviewer would otherwise have to notice them, because each is silent
 /// when broken.
 #[test]
 fn rule13_a_burst_never_pauses_with_a_pending_publish_outstanding() {
-    let session =
-        std::fs::read_to_string(repo_root().join("haven-core/src/relay/live_sync/session.rs"))
-            .expect("read session.rs");
+    let session = production("haven-core/src/relay/live_sync/session.rs");
 
     let pause = pause_body(&session);
 
@@ -782,10 +740,8 @@ fn rule13_a_burst_never_pauses_with_a_pending_publish_outstanding() {
         assert!(
             gauge < cut,
             "in {name} the in-flight publish gauge MUST be awaited BEFORE the radio is \
-             cut: a disconnect while a commit is between SEND and OK makes wait_for_ok \
-             return Err(PrematureExit)/Err(NotConnected), the commit rolls back to the \
-             prior epoch, and the relay may already have served it — a roster fork \
-             (Rule 13)"
+             cut: a disconnect while a commit is between SEND and OK loses the answer, and \
+             the relay may already have served the commit (Rule 13)"
         );
         assert!(
             !body.contains("client.disconnect()"),
@@ -797,19 +753,18 @@ fn rule13_a_burst_never_pauses_with_a_pending_publish_outstanding() {
         );
         let pool = body
             .find("close_drive_pool")
-            .unwrap_or_else(|| panic!("{name} must close the pool its fanout drives ride"));
+            .unwrap_or_else(|| panic!("{name} must close the pool the session's sends ride"));
         assert!(
             gauge < pool && cut < pool && body.matches("close_drive_pool").count() == 1,
-            "in {name} the drive pool must be closed once, after the in-flight gauge has \
-             drained and after the engine's own radio is cut: closed earlier it would cut \
-             a drive's call between its send and its relay's answer"
+            "in {name} the send pool must be closed once, after the in-flight gauge has \
+             drained and after the engine's own radio is cut"
         );
         // The wait nearest above the cut is the one that covers it: nothing
         // that could start a publish may sit between them.
         let nearest = body[..cut]
             .rfind("wait_publishes_drained")
             .expect("found above");
-        for starts_a_publish in ["register_and_subscribe", ".connect()"] {
+        for starts_a_publish in ["register_and_subscribe", ".connect()", "drive_burst_open"] {
             assert!(
                 !body[nearest..cut].contains(starts_a_publish),
                 "in {name} `{starts_a_publish}` sits between the gauge wait and the radio cut",
@@ -821,9 +776,6 @@ fn rule13_a_burst_never_pauses_with_a_pending_publish_outstanding() {
 
     let terminate = fn_body(&session, "async fn terminate_all_relays")
         .expect("session.rs must define terminate_all_relays");
-    // Matched on call syntax, never the bare words: the function's own comments
-    // explain why it yields rather than sleeps, and a guard that read prose
-    // would fire on the explanation of the thing it is guarding against.
     for timer in ["sleep(", "timeout(", "Duration"] {
         assert!(
             !terminate.contains(timer),
@@ -836,25 +788,22 @@ fn rule13_a_burst_never_pauses_with_a_pending_publish_outstanding() {
 
     assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::shipped());
 
-    let processor =
-        std::fs::read_to_string(repo_root().join("haven-core/src/relay/live_sync/processor.rs"))
-            .expect("read processor.rs");
-    let wait = fn_body(&processor, "pub async fn wait_publishes_drained")
-        .expect("processor.rs must define wait_publishes_drained");
-    for capped in ["timeout", "sleep", "Duration"] {
-        assert!(
-            !wait.contains(capped),
-            "the in-flight publish wait must stay UNCAPPED (Rule 13); it now mentions \
-             `{capped}`. Its bound is each counted call's own deadline, never a clock \
-             this engine chose"
-        );
-    }
+    let processor = production("haven-core/src/relay/live_sync/processor.rs");
+    assert_eq!(
+        squash(
+            fn_body(&processor, "pub async fn wait_publishes_drained")
+                .expect("processor.rs must define wait_publishes_drained")
+        ),
+        "{self.in_flight.drained().await;}",
+        "the in-flight publish wait must stay UNCAPPED (Rule 13): its bound is each \
+         counted call's own deadline, never a clock this engine chose"
+    );
 }
 
 /// The sources Rule 13's call-by-call cover is read from.
 struct LiveCalls {
-    fanout: String,
-    drive: String,
+    transport: String,
+    pool: String,
     processor: String,
     session: String,
     supervisor: String,
@@ -865,29 +814,23 @@ struct LiveCalls {
 impl LiveCalls {
     /// As shipped.
     fn shipped() -> Self {
-        let read = |file: &str| production_source(&repo_root().join(file));
-        let named = ["drive.rs", "processor.rs", "session.rs", "supervisor.rs"];
-        let mut files = Vec::new();
-        sources_under(
-            &repo_root().join("haven-core/src/relay/live_sync"),
-            "rs",
-            &mut files,
-        );
-        files.sort();
-        let rest = files
+        let named = ["processor.rs", "session.rs", "supervisor.rs"];
+        let live = repo_root().join("haven-core/src/relay/live_sync");
+        let rest = scanned_sources()
             .iter()
+            .filter(|path| path.starts_with(&live))
             .filter(|path| {
-                path.parent().and_then(|dir| dir.file_name()) != Some("live_sync".as_ref())
+                path.parent() != Some(live.as_path())
                     || !named.iter().any(|name| path.ends_with(name))
             })
             .map(|path| production_source(path))
             .collect();
         Self {
-            fanout: read("haven-core/src/relay/fanout.rs"),
-            drive: read("haven-core/src/relay/live_sync/drive.rs"),
-            processor: read("haven-core/src/relay/live_sync/processor.rs"),
-            session: read("haven-core/src/relay/live_sync/session.rs"),
-            supervisor: read("haven-core/src/relay/live_sync/supervisor.rs"),
+            transport: production("haven-core/src/relay/runtime_transport.rs"),
+            pool: production("haven-core/src/relay/send_pool.rs"),
+            processor: production("haven-core/src/relay/live_sync/processor.rs"),
+            session: production("haven-core/src/relay/live_sync/session.rs"),
+            supervisor: production("haven-core/src/relay/live_sync/supervisor.rs"),
             rest,
         }
     }
@@ -912,93 +855,93 @@ impl LiveCalls {
 /// before it can begin, reading the lifecycle after its count.
 #[allow(clippy::too_many_lines)]
 fn assert_every_live_relay_call_is_counted_before_it_can_begin(calls: &LiveCalls) {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let flat = squash(&calls.fanout);
-    // A recorded event reaches a relay at one call site, and a recordless one
-    // at one other: a second added beside either is not counted by the
-    // admission below.
+    // The session's sends reach a relay at one call site, whatever is sent: a
+    // second added beside it is not counted by the pool.
+    let transport = squash(&calls.transport);
     assert_eq!(
         (
-            flat.matches("transport.publish(").count(),
-            flat.matches(".publish_unrecorded(").count(),
+            transport.matches("write_event(").count(),
+            transport.matches("self.attempt(").count(),
+            transport.matches(".send_msg(").count() + transport.matches(".send_event(").count(),
         ),
-        (1, 1),
-        "a second call site sends a fanout's event or a recordless one to a relay; the \
-         pause's wait does not count it, and can close its socket between SEND and OK",
+        (1, 1, 0),
+        "a second call site sends something to a relay; the pool does not count it, and \
+         can close its socket between SEND and OK",
     );
-    let send =
-        squash(fn_body(&calls.fanout, "async fn send_what_is_due<").expect("send_what_is_due"));
-    let admit = send
-        .find(
-            "session.begin_fanout_attempts(fanout,|all,fanout|{\
-             admitted=mode.in_flight().map(InFlight::count);\
-             letended=admitted.is_some()&&!mode.stands();\
-             letfull=a_leave||mode.mode()==DriveMode::Full;\
-             if(first_send&&!full)||ended{all_taken=false;returnfalse;}",
-        )
-        .expect(
-            "a fanout call must be counted first thing under the store, and refused there \
-             once its lifecycle has ended",
-        );
-    let mark = send.find("mark_attempt_started_at(").expect("the mark");
-    let call = send.find("transport.publish(").expect("the call");
-    let answered = send
-        .find("within(clock,deadline_ms,calls)")
-        .expect("the bounded join");
-    let given_back = send.find("drop(admitted);").expect("the count given back");
-    let stored = send.find("session.put_fanout(fanout)").expect("the store");
+    let send = squash(
+        fn_body(&calls.transport, "pub(crate) async fn send(").expect("the transport's one send"),
+    );
+    let counted = send
+        .find("let_attempt=self.pool.attempt().await;")
+        .expect("a send must be counted by the pool, for as long as it lasts");
     assert!(
-        admit < mark && mark < call && call < answered,
-        "a fanout call is marked or made before it is counted",
+        send.find("ifself.gate.mode().is_none(){returnAnswer::NotSent(Unsent::Held);}")
+            .zip(send.find("self.attempt("))
+            .is_some_and(|(read, call)| counted < read && read < call)
+            && !send.contains("drop(_attempt)"),
+        "a send reads its hold, or is made, before the pool counts it",
     );
     assert!(
-        answered < given_back && given_back < stored,
-        "a fanout call's count is given back before its answer, or held over the store \
-         after it: a pause must wait for the call, and only for the call",
-    );
-    assert!(
-        squash(fn_body(&calls.fanout, "async fn send_unrecorded").expect("send_unrecorded"))
-            .contains("publisher.publish_unrecorded("),
-        "the one recordless publish is no longer the driver's",
-    );
-    // Its authenticated resend (owner decision D1b) is that function's too,
-    // and nowhere else: a resend made beside it would reach a relay uncounted.
-    assert!(
-        flat.matches(".publish_authenticated(").count() == 1
-            && squash(fn_body(&calls.fanout, "async fn send_unrecorded").expect("send_unrecorded"))
-                .contains("self.publisher.publish_authenticated("),
-        "an authenticated resend of what has no record is made outside the driver's one \
-         recordless function",
+        squash(fn_body(&calls.transport, "async fn attempt(").expect("the attempt"))
+            .contains("write_event("),
+        "the one write to a relay is no longer the counted attempt's",
     );
 
-    // The live plane hands its driver nothing but its leashed wrappers, on a
-    // leash that counts.
+    // The pool closes only when no send is counted, and no send begins while
+    // it closes.
+    let pool = squash(&calls.pool);
     assert_eq!(
-        squash(fn_body(&calls.drive, "fn in_flight(&self)").expect("Leash::in_flight")),
-        "{self.in_flight}",
-        "a drive's leash no longer hands on its count",
+        (
+            squash(fn_body(&calls.pool, "pub fn begin_close(").expect("begin_close")).as_str(),
+            pool.matches("close_pool(").count(),
+            pool.matches("drop_publish_target(").count(),
+            pool.matches("usage.closing|=").count(),
+        ),
+        (
+            "{self.usage.send_if_modified(|usage|{\
+             letbegins=usage.attempts==0&&!usage.closing&&wanted(usage);\
+             usage.closing|=begins;begins}).then(||Closing(Arc::clone(self)))}",
+            1,
+            2,
+            1,
+        ),
+        "the send pool can be closed with a call out, or closed from a second place",
     );
-    let unrecorded = squash(
-        fn_body(&calls.drive, "fn publish_unrecorded<'a>(").expect("LeashedPublisher's publish"),
+    // Both drops are `drop_relay`'s, under its one `begin_close`; the second
+    // is the relay's mapped address, which only a test build has.
+    let drop_relay = squash(fn_body(&calls.pool, "async fn drop_relay(").expect("drop_relay"));
+    assert!(
+        drop_relay.matches("drop_publish_target(").count() == 2
+            && drop_relay.starts_with(
+                "{letSome(_closing)=self.begin_close(|_|true)else{\
+                 returnself.close_when_idle(CloseUntil::Closed).await;};"
+            )
+            && drop_relay.contains(
+                "#[cfg(any(test,feature=\"test-utils\"))]\
+                 ifletOk(Some(relay))=self.client.relay(&self.dialled(url)).await{\
+                 drop_publish_target(&self.client,&relay).await;}\
+                 ifletOk(Some(relay))=self.client.relay(url).await{\
+                 drop_publish_target(&self.client,&relay).await;}"
+            ),
+        "a relay is dropped from the send pool outside `drop_relay`'s one close, or a \
+         shipped build drops one at a mapped address",
     );
     assert!(
-        unrecorded
-            .find("let_counted=self.leash.in_flight.map(InFlight::count);")
-            .zip(unrecorded.find("self.leash.mode()"))
-            .is_some_and(|(counted, read)| counted < read),
-        "a recordless publish of the live plane reads its mode before it is counted",
+        squash(fn_body(&calls.pool, "pub async fn attempt(").expect("the count")).contains(
+            "letbegun=self.usage.send_if_modified(|usage|{\
+             usage.attempts+=usize::from(!usage.closing);!usage.closing});\
+             ifbegun{returnAttempt{"
+        ) && squash(fn_body(&calls.pool, "fn close_if_owed(").expect("close_if_owed")).starts_with(
+            "{letSome(closing)=self.begin_close(|usage|usage.stands||usage.once)else{return;};"
+        ) && squash(fn_body(&calls.pool, "async fn drop_relay(").expect("drop_relay"))
+            .starts_with("{letSome(_closing)=self.begin_close(|_|true)else{"),
+        "a send begins while the pool closes, or the pool closes without asking the count",
     );
-    let resend = squash(
-        fn_body(&calls.drive, "fn publish_authenticated<'a>(")
-            .expect("LeashedPublisher's authenticated resend"),
-    );
-    assert!(
-        resend
-            .find("let_counted=self.leash.in_flight.map(InFlight::count);")
-            .zip(resend.find("self.leash.mode()"))
-            .is_some_and(|(counted, read)| counted < read),
-        "an authenticated resend of the live plane reads its mode before it is counted",
-    );
+
+    // Every hold the live plane makes is counted inside the hold's own
+    // question, which the session asks once it has the runtime: before the
+    // lifecycle is read, so a pause that found the gauge at zero has already
+    // ended the lifecycle the hold would read.
     let live = [
         &calls.processor,
         &calls.session,
@@ -1006,35 +949,127 @@ fn assert_every_live_relay_call_is_counted_before_it_can_begin(calls: &LiveCalls
         &calls.rest,
     ]
     .map(|file| squash(file));
+    let processor = &live[0];
+    for hold in [
+        ".receive_with(||{sending=Some(self.in_flight.count());\
+         Some(ifmode==DriveMode::Full&&self.lifecycle.get().receives()==DriveMode::Full\
+         {HoldGate::Mode(mode)}else{self.finishing()},)})",
+        ".drive_with(||{sending=Some(self.in_flight.count());leash.stands()})",
+        ".receive_with(||{sending=Some(self.in_flight.count());\
+         leash.stands().then(||self.finishing())})",
+        ".drive_background_with(sends,||{sending=Some(self.in_flight.count());leash.stands()})",
+    ] {
+        assert_eq!(
+            processor.matches(hold).count(),
+            1,
+            "a hold of the live plane is not counted before it reads its lifecycle: {hold}",
+        );
+    }
+    // A hold that may not begin a change only finishes, or, in a burst given a
+    // token, sends under that token's receive-only terms.
+    assert!(
+        squash(fn_body(&calls.processor, "fn finishing(").expect("finishing"))
+            == "{self.burst_token().map_or(HoldGate::Mode(DriveMode::FinishOnly),|epoch|{\
+                BackgroundSends::receive_only(epoch).into()})}"
+            && squash(
+                fn_body(
+                    &production("haven-core/src/relay/runtime_transport.rs"),
+                    "pub const fn receive_only("
+                )
+                .expect("receive_only")
+            ) == "{Self{permitted:false,window:None,epoch,}}",
+        "a hold of the live plane that may not send is given more than the finishing mode \
+         or its burst's receive-only token",
+    );
+    let holds = |spelling: &str| {
+        live.iter()
+            .map(|file| file.matches(spelling).count())
+            .sum::<usize>()
+    };
+    assert_eq!(
+        (
+            holds(".receive_with("),
+            holds(".drive_with("),
+            holds(".drive_background_with("),
+            [
+                ".receive(",
+                ".try_receive(",
+                ".drive()",
+                ".drive_background(",
+                "plane_hold(",
+            ]
+            .map(holds)
+            .iter()
+            .sum::<usize>(),
+        ),
+        (2, 1, 1, 0),
+        "the live plane makes a hold beside its four counted ones",
+    );
+    // The count is given back only once the hold's calls have answered.
+    for (at, _) in processor.match_indices("self.hold(") {
+        let after = &processor[at..];
+        assert!(
+            processor[..at].ends_with("letOk((sending,mutrx,owed))=")
+                || processor[..at].ends_with("letOk((sending,mutrx,mutowed))="),
+            "a hold of the live plane lets go of its count where it is made",
+        );
+        assert!(
+            after.find("self.release(rx);").is_some_and(|released| after
+                .find("drop(sending);")
+                .is_none_or(|given_back| released < given_back)),
+            "a hold's count is given back before its answer: a pause must wait for the \
+             call, and only for the call",
+        );
+    }
+    // A drive counts step by step — a circle's advance, a maintenance pass —
+    // and asks its leash after each count.
+    let circles =
+        squash(fn_body(&calls.processor, "async fn drive_circles(").expect("drive_circles"));
     let drive =
         squash(fn_body(&calls.processor, "pub(super) async fn drive_due(").expect("drive_due"));
+    let maintenance = squash(
+        fn_body(
+            &calls.processor,
+            "pub(super) async fn burst_maintenance(&self, permitted: bool, epoch: u64)",
+        )
+        .expect("burst_maintenance"),
+    );
+    assert!(
+        circles.contains(
+            "letsending=self.in_flight.count();\
+             if!leash.stands()||host.gate().cut_short(){break;}\
+             ifretry_parked{rx.retry_parked_pass(&group);}\
+             ifletOk(Ok(effects))=state.advance("
+        ) && circles
+            .find(".advance(")
+            .zip(circles.find("drop(sending);"))
+            .is_some_and(|(call, given_back)| call < given_back)
+            && processor.matches(".advance(").count() == 2,
+        "a drive's advance of a circle is made before it is counted, on a leash that ended, \
+         or somewhere new",
+    );
     assert!(
         drive.contains(
-            "letleash=Leash::counted(&self.lifecycle,&self.in_flight,self.halt.clone());"
-        ) && drive.contains(
-            "letfanout=Leashed{inner:driver.fanout.as_ref(),leash:&leash,};\
-             letpublisher=LeashedPublisher{inner:driver.publisher.as_ref(),leash:&leash,};"
-        ) && drive.contains("Publishing{fanout:&fanout,publisher:&publisher,")
-            && live
-                .iter()
-                .map(|file| {
-                    file.matches("driver.fanout").count() + file.matches("driver.publisher").count()
-                })
-                .sum::<usize>()
-                == 2
-            && live[0].matches("Leash::counted(").count() == 1,
-        "the live plane's drive hands its driver a transport or a publisher off its \
-         counting leash",
+            "letsending=self.in_flight.count();ifleash.mode()==DriveMode::Full\
+             &&host.gate().mode()==Some(DriveMode::Full)\
+             &&self.circle.may_run_maintenance(&mutdrive){\
+             ifletOk(effects)=drive.run_maintenance(state).await{"
+        ) && maintenance
+            .find("self.background_hold(sends,&leash).await;")
+            .zip(maintenance.find(".run_maintenance("))
+            .zip(maintenance.find("drop(sending);"))
+            .is_some_and(|((held, run), given_back)| held < run && run < given_back)
+            && processor.matches(".run_maintenance(").count() == 2,
+        "a maintenance pass is made before it is counted, or somewhere new",
     );
-    // A location send is not counted: only the bridge's leash wrapper may make one.
+    // A location is sent for its caller, never by a plane.
     assert_eq!(
-        live.iter()
-            .chain([&squash(&calls.drive)])
-            .map(|file| file.matches(".publish_location(").count())
+        [".seal_location", "send_location", "SendIntent::"]
+            .map(holds)
+            .iter()
             .sum::<usize>(),
-        1,
-        "the live plane sends a location, which no pause counts, outside the bridge's \
-         leash wrapper",
+        0,
+        "the live plane sends a location, or builds an intent, of its own",
     );
 
     assert_a_negentropy_pass_is_counted_for_its_relay_work_alone(calls, &live);
@@ -1047,7 +1082,6 @@ fn assert_a_negentropy_pass_is_counted_for_its_relay_work_alone(
     calls: &LiveCalls,
     live: &[String],
 ) {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
     let reconcile =
         squash(fn_body(&calls.session, "async fn reconcile_live(").expect("reconcile_live"));
     let began = reconcile
@@ -1086,12 +1120,12 @@ fn assert_a_negentropy_pass_is_counted_for_its_relay_work_alone(
 }
 
 #[test]
-#[should_panic(expected = "outside the bridge's leash wrapper")]
+#[should_panic(expected = "the live plane sends a location")]
 fn the_relay_call_cover_refuses_a_live_location_send() {
     let calls = LiveCalls::shipped();
     let calls = LiveCalls {
         rest: format!(
-            "{}\nfn f(p: &P) {{ p.publish_location(e, t); }}",
+            "{}\nfn f(p: &P) {{ p.seal_location(rx, g, b, e); }}",
             calls.rest
         ),
         ..calls
@@ -1103,69 +1137,91 @@ fn the_relay_call_cover_refuses_a_live_location_send() {
 #[should_panic(expected = "a second call site sends")]
 fn the_relay_call_cover_refuses_a_second_fanout_call() {
     assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
-        |calls| &mut calls.fanout,
-        "async fn within<",
-        "fn uncounted(t: &T) { t.transport.publish(a, b, c); }\nasync fn within<",
+        |calls| &mut calls.transport,
+        "fn read_ok(",
+        "async fn uncounted(r: &Relay) { write_event(r, e, b).await; }\nfn read_ok(",
     ));
 }
 
 #[test]
-#[should_panic(expected = "a fanout call must be counted first thing under the store")]
+#[should_panic(expected = "a send must be counted by the pool")]
 fn the_relay_call_cover_refuses_a_fanout_call_counted_nowhere() {
     assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
-        |calls| &mut calls.fanout,
-        "admitted = mode.in_flight().map(InFlight::count);",
-        "admitted = None;",
+        |calls| &mut calls.transport,
+        "let _attempt = self.pool.attempt().await;",
+        "",
+    ));
+}
+
+#[test]
+#[should_panic(expected = "a send must be counted by the pool")]
+fn the_relay_call_cover_refuses_a_send_whose_count_ends_where_it_is_made() {
+    assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
+        |calls| &mut calls.transport,
+        "let _attempt = self.pool.attempt().await;",
+        "let _ = self.pool.attempt().await;",
     ));
 }
 
 #[test]
 #[should_panic(expected = "given back before its answer")]
 fn the_relay_call_cover_refuses_a_count_given_back_before_the_answer() {
-    let calls = LiveCalls::mutated(|calls| &mut calls.fanout, "drop(admitted);", "");
-    let calls = LiveCalls {
-        fanout: calls.fanout.replacen(
-            "    let calls = futures::future::join_all(",
-            "    drop(admitted);\n    let calls = futures::future::join_all(",
-            1,
-        ),
-        ..calls
-    };
-    assert_every_live_relay_call_is_counted_before_it_can_begin(&calls);
+    assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
+        |calls| &mut calls.processor,
+        "self.release(rx);",
+        "drop(sending);\n        self.release(rx);",
+    ));
+}
+
+/// What has no record — a `KeyPackage`, a deletion — rides the same counted
+/// send.
+#[test]
+#[should_panic(expected = "a second call site sends")]
+fn the_relay_call_cover_refuses_a_recordless_publish_counted_nowhere() {
+    assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
+        |calls| &mut calls.transport,
+        "self.send(endpoint, event, CHANGE_BUDGET, None).await",
+        "self.attempt(&url, event, CHANGE_BUDGET, None).await",
+    ));
 }
 
 #[test]
-#[should_panic(expected = "reads its mode before it is counted")]
-fn the_relay_call_cover_refuses_a_recordless_publish_counted_nowhere() {
+#[should_panic(expected = "is not counted before it reads its lifecycle")]
+fn the_relay_call_cover_refuses_a_drive_on_a_leash_that_counts_nothing() {
     assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
-        |calls| &mut calls.drive,
-        "let _counted = self.leash.in_flight.map(InFlight::count);",
+        |calls| &mut calls.processor,
+        "                .drive_with(|| {\n                    sending = Some(self.in_flight.count());\n",
+        "                .drive_with(|| {\n",
+    ));
+}
+
+#[test]
+#[should_panic(expected = "is made before it is counted, on a leash that ended")]
+fn the_relay_call_cover_refuses_a_circles_advance_counted_nowhere() {
+    assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
+        |calls| &mut calls.processor,
+        "            let sending = self.in_flight.count();\n            if !leash.stands()",
+        "            if !leash.stands()",
+    ));
+}
+
+#[test]
+#[should_panic(expected = "can be closed with a call out")]
+fn the_relay_call_cover_refuses_a_pool_closed_with_a_call_out() {
+    assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
+        |calls| &mut calls.pool,
+        "usage.attempts == 0 && ",
         "",
     ));
 }
 
 #[test]
-#[should_panic(
-    expected = "an authenticated resend of the live plane reads its mode before it is counted"
-)]
-fn the_relay_call_cover_refuses_an_authenticated_resend_counted_nowhere() {
+#[should_panic(expected = "makes a hold beside its four counted ones")]
+fn the_relay_call_cover_refuses_a_hold_made_beside_the_counted_ones() {
     assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
-        |calls| &mut calls.drive,
-        "let _counted = self.leash.in_flight.map(InFlight::count);\n            \
-         if self.leash.mode() != DriveMode::Full {\n                \
-         return AuthSendOutcome::NotSent;",
-        "if self.leash.mode() != DriveMode::Full {\n                \
-         return AuthSendOutcome::NotSent;",
-    ));
-}
-
-#[test]
-#[should_panic(expected = "off its counting leash")]
-fn the_relay_call_cover_refuses_a_drive_on_a_leash_that_counts_nothing() {
-    assert_every_live_relay_call_is_counted_before_it_can_begin(&LiveCalls::mutated(
-        |calls| &mut calls.processor,
-        "Leash::counted(&self.lifecycle, &self.in_flight, self.halt.clone())",
-        "Leash::over(&self.lifecycle, self.halt.clone())",
+        |calls| &mut calls.session,
+        "    async fn reopen_drive_pool(&self) {",
+        "    async fn uncounted(&self) { let _ = self.circle.host().drive().await; }\n    async fn reopen_drive_pool(&self) {",
     ));
 }
 
@@ -1215,9 +1271,7 @@ fn the_relay_call_cover_refuses_a_second_negentropy_pass() {
 /// core rather than building one.
 #[test]
 fn rule14_pause_and_burst_open_no_second_session() {
-    let session =
-        std::fs::read_to_string(repo_root().join("haven-core/src/relay/live_sync/session.rs"))
-            .expect("read session.rs");
+    let session = production("haven-core/src/relay/live_sync/session.rs");
 
     for (name, text) in [
         ("pause_subscriptions", pause_body(&session)),
@@ -1227,8 +1281,21 @@ fn rule14_pause_and_burst_open_no_second_session() {
                 .expect("session.rs must define resume_burst")
                 .to_owned(),
         ),
+        (
+            "reconnect_after_network_change",
+            fn_body(&session, "pub async fn reconnect_after_network_change(")
+                .expect("session.rs must define reconnect_after_network_change")
+                .to_owned(),
+        ),
     ] {
-        for forbidden in ["new_local", "AccountDeviceSession", "SessionManager::"] {
+        for forbidden in [
+            "new_local",
+            "AccountDeviceSession",
+            "AccountDeviceRuntime",
+            "SessionHost::",
+            "CircleManager::new",
+            "reopen_if_outrun",
+        ] {
             assert!(
                 !text.contains(forbidden),
                 "{name} mentions `{forbidden}`: the burst must pause and re-open the ONE \
@@ -1240,226 +1307,253 @@ fn rule14_pause_and_burst_open_no_second_session() {
     }
 }
 
-/// OD4-c, structurally: what keeps a removal-bearing auto-commit out of a
-/// background burst cannot be edited away silently.
+/// OD4-c, structurally: what keeps a change of the engine's own — a departed
+/// member's eviction first among them — out of a background burst whose
+/// caller was not permitted to send.
 ///
-/// A burst makes no such commit at all — nothing is staged, so nothing can
-/// be published or cut. Four facts hold that up, and each is invisible when
-/// broken — a burst would simply stage again, and no existing test of another
+/// A burst's radio is on for seconds and its circles' locations wait behind
+/// any commit still unanswered, so a commit begun there is the one most likely
+/// to be left between SEND and OK. Five facts hold it back, and each is
+/// invisible when broken — a burst would simply commit, and no test of another
 /// plane would say so:
 ///
-/// 1. the live plane keeps nothing for a drive, and asks for none, from a
-///    receive its lifecycle answers with the mode that makes no commit
-///    (`Lifecycle::receives`, pinned in the driver's gate);
-/// 2. in that mode the plane's advance is the engine's inputs-only one,
-///    which stages nothing, and so is every receive advance outside the
-///    driver;
-/// 3. a hold that records nothing makes no commit of the engine's own: the
-///    auto-commit such a hold stages is undone, unsent, and a location asked
-///    for is not sealed once an eviction is due;
+/// 1. the lifecycle answers a receive and a drive outside the foreground with
+///    the mode that begins no change (`Lifecycle::receives`, `drives`), and
+///    every hold of the live plane asks it (the cover above);
+/// 2. a background hold is `Full` only while its caller permits sends, in the
+///    background spell the permission was read in, with room left in the window
+///    for one whole first send — and the bridge makes no permission of its
+///    own: it hands on what its caller read, and holds a call that names none
+///    to a token under which no hold sends;
+/// 3. in any other hold the transport is asked before a commit no relay was
+///    ever sent, and declines the engine's own: the runtime undoes it on that
+///    proof, and the engine makes it again later;
 /// 4. the lifecycle comes from the session's typed `BurstKind`, set before
 ///    any REQ the open issues, so no event is taken in under the previous
-///    open's lifecycle.
+///    open's lifecycle;
+/// 5. what a receive took in is driven by a drive it asks for, never sent
+///    beside it.
 ///
 /// The behavioural proofs are in `live_plane_drive_e2e`
 /// (`a_started_session_and_a_burst_make_nothing_of_a_departure`) and
 /// `live_sync_burst_e2e`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let processor =
-        production_source(&repo_root().join("haven-core/src/relay/live_sync/processor.rs"));
-    let flat = squash(&processor);
-    let resolve =
-        squash(fn_body(&processor, "async fn resolve(").expect("processor.rs must define resolve"));
+fn od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends() {
+    let lifecycle = production("haven-core/src/relay/live_sync/drive.rs");
+    for (signature, body) in [
+        (
+            "pub const fn receives(self) -> DriveMode",
+            "{matchself{Self::Foreground=>DriveMode::Full,\
+             Self::Launched|Self::Burst|Self::Background=>DriveMode::FinishOnly,}}",
+        ),
+        (
+            "pub const fn drives(self) -> Option<DriveMode>",
+            "{matchself{Self::Foreground=>Some(DriveMode::Full),\
+             Self::Launched|Self::Burst=>Some(DriveMode::FinishOnly),Self::Background=>None,}}",
+        ),
+    ] {
+        assert_eq!(
+            squash(fn_body(&lifecycle, signature).expect("drive.rs defines the lifecycle")),
+            body,
+            "a lifecycle other than the foreground's begins a change: {signature}",
+        );
+    }
+
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    for (signature, body) in [
+        (
+            "pub fn mode(&self) -> Option<DriveMode>",
+            "{matchself.state(){FULL=>Some(DriveMode::Full),\
+             FINISH_ONLY=>Some(DriveMode::FinishOnly),\
+             BACKGROUND=>Some(ifself.background_may_send(){DriveMode::Full}\
+             else{DriveMode::FinishOnly}),_=>None,}}",
+        ),
+        (
+            "fn background_may_send(",
+            "{letSome(window)=*locked(&self.background)else{returnfalse;};\
+             window.permitted&&window.epoch==self.latch.epoch()\
+             &&window.ends_at.is_none_or(|ends_at|{\
+             ends_at.saturating_sub(self.uptime.elapsed())>=FIRST_SEND_ROOM})}",
+        ),
+        (
+            "pub fn end(&self)",
+            "{self.0.fetch_add(1,Ordering::SeqCst);}",
+        ),
+        (
+            "pub fn open_for_pass(",
+            "{(self.mode()==Some(DriveMode::Full)).then(||{\
+             self.maintenance.store(true,Ordering::SeqCst);PassPermit(Arc::clone(self))})}",
+        ),
+    ] {
+        assert_eq!(
+            squash(fn_body(&transport, signature).expect("the transport's gate")),
+            body,
+            "a background hold begins a change its caller did not permit, or past its \
+             spell: {signature}",
+        );
+    }
+    let barred = squash(fn_body(&transport, "fn barred(").expect("the transport's bar"));
+    for held in [
+        "Class::Location{..}=>mode.is_none().then_some(Unsent::Declined),",
+        "Some(Unsent::Expired)}else{(!full).then_some(Unsent::Held)}}",
+        "letresend=mode==Some(DriveMode::FinishOnly)\
+         &&matches!(self.rows.fanout(id),Ok(Some(row))ifwas_answered(&row));\
+         (self.gate.cut_short()||(!full&&!resend)).then_some(Unsent::Held)",
+        "letcleared=self.gate.cleared(id);letheld=(!full&&cleared.is_none())\
+         ||(self.gate.cut_short()&&cleared!=Some(LetGo::Admitted))\
+         ||(request.message.payload.len()>COMMIT_SIZE_FLOOR&&cleared.is_none());\
+         held.then_some(Unsent::Held)",
+    ] {
+        assert!(
+            barred.contains(held),
+            "a hold that may not begin a change sends one: {held}",
+        );
+    }
+    let refusal = squash(fn_body(&transport, "fn refusal_at(").expect("refusal_at"));
+    let full = refusal
+        .find(
+            "ifself.gate.mode()==Some(DriveMode::Full){\
+             self.gate.clear(id,LetGo::Admitted);returnNone;}",
+        )
+        .expect("only a full hold admits a commit no relay was sent");
     assert!(
-        !flat.contains("resolve_publish_work") && !flat.contains("self.publisher"),
-        "the live plane hands a batch to a publisher beside its driver again",
-    );
-    assert!(
-        resolve.contains("ifself.driver.is_none()||mode!=DriveMode::Full{return;}")
-            && resolve.find("ifself.driver.is_none()||mode!=DriveMode::Full{return;}")
-                < resolve.find("self.keep_for_the_drive("),
-        "a plane that makes no commit keeps a proposal for a drive, or asks for one, \
-         from its receive path"
+        refusal[full..].ends_with(
+            "ifself.gate.cleared(id).is_some(){returnNone;}matchself.rows.fanout(id){\
+             Ok(Some(row))ifcommit_was_sent(&row)=>{self.gate.clear(id,LetGo::Resend);None}\
+             Ok(Some(row))ifheld_unsent(&row)=>kept_back(Unsent::Held),\
+             Ok(_)=>declined(),Err(_)=>kept_back(Unsent::Held),}}"
+        ) && refusal.contains("letdeclined=||kept_back(Unsent::Declined);")
+            && transport.matches("LetGo::Admitted").count() == 2,
+        "the engine's own commit is no longer declined unsent in a hold that may not begin it",
     );
 
-    let manager = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let settle = squash(
-        fn_body(&manager, "pub(crate) async fn settle_inputs_for_drive(")
-            .expect("manager.rs must define settle_inputs_for_drive"),
-    );
-    assert!(
-        settle
-            .matches("session.advance_convergence_inputs(group_id)")
-            .count()
-            == 2
-            && !settle.contains("session.advance_convergence(")
-            && !settle.contains("session.send(")
-            && settle.contains("DriveMode::FinishOnly,).await;"),
-        "the advance of a plane that makes no commit is no longer the engine's \
-         inputs-only one: the full advance stages a due eviction"
-    );
-    let holds = squash(
-        fn_body(&manager, "pub(crate) async fn departure_holds_a_send(")
-            .expect("manager.rs must define departure_holds_a_send"),
-    );
-    let away = squash(fn_body(&manager, "fn away_hold(").expect("away_hold"));
-    assert!(
-        squash(fn_body(&manager, "pub(crate) fn plane_stands(").expect("plane_stands"))
-            == "{let_=self.live_plane.try_update(Ordering::SeqCst,Ordering::SeqCst,\
-                |current|{(plane>=current>>2).then_some(plane<<2|standingasu64)});}"
-            // A claim is taken only from a plane that is still only started:
-            // one a pause or a stop has overtaken lowers nothing.
-            && squash(fn_body(&manager, "pub(crate) fn plane_claimed(").expect("plane_claimed"))
-                == "{let_=self.live_plane.compare_exchange(plane<<2|PlaneStanding::Launchedasu64,\
-                    plane<<2|PlaneStanding::Foregroundasu64,Ordering::SeqCst,Ordering::SeqCst,);}"
-            // A hold beside a plane that makes no commit hands back the
-            // smaller slice: a burst's, a pause's, a session only started's.
-            && squash(
-                fn_body(&manager, "fn beside_a_plane_that_makes_none(")
-                    .expect("beside_a_plane_that_makes_none")
-            ) == "{letplane=self.plane_standing();plane==PlaneStanding::MakesNoneasu64\
-                  ||plane==PlaneStanding::Launchedasu64}"
-            // The one claim besides the live plane's: a bridge call that says
-            // it is the foreground's, while it lasts, in a process with no
-            // live plane (`relay::fanout::Claimed`); beside one, the plane's
-            // own lifecycle decides and the word cannot widen it.
-            && squash(
-                fn_body(&manager, "fn away_from_the_foreground(")
-                    .expect("away_from_the_foreground")
-            ) == "{letplane=self.plane_standing();plane!=PlaneStanding::Foregroundasu64\
-                  &&!(plane==PlaneStanding::Goneasu64\
-                  &&self.bridge_claims.load(Ordering::SeqCst)>0)}"
-            && squash(fn_body(&manager, "fn bridge_may_commit(").expect("bridge_may_commit"))
-                == "{letplane=self.plane_standing();plane==PlaneStanding::Goneasu64\
-                    ||plane==PlaneStanding::Foregroundasu64}"
-            && holds.contains("letmakes_none=mode==DriveMode::FinishOnly;")
-            // A refused eviction holds every send until it lands: inside its
-            // wait, and after it while the engine still announces it ahead.
-            && holds.contains(
-                "letheld=departure_held(session.scheduled_self_remove_auto_commit_delay_ms(\
-                 group_id).ok().flatten(),self.restage_wait_runs(group_id,now_ms),self.\
-                 refusal_stands(group_id),makes_none,||self.departure_stands(group_id),);"
-            )
-            && squash(fn_body(&manager, "fn departure_held(").expect("departure_held"))
-                == "{due_in_ms.is_some_and(|due_in_ms|{wait_runs||(due_in_ms>0&&refusal_stands)\
-                    ||(makes_none&&due_in_ms==0&&departure_stands())})}"
-            // What a circle was left waiting for is read by every call but
-            // a claimed foreground's full one, with the engine held.
-            && holds.contains(
-                "ifself.away_hold(&session,group_id,mode).is_some()\
-                 {returnOk(Some((ahead,true)));}"
-            )
-            // A leave, a routing collision (decision 250, a store that
-            // cannot say included) and a removal left unmade hold every
-            // call, a claimed foreground's too (decision 238); a relay change
-            // applied away, every call but that one. The store's half is one
-            // function, which the departure check's fast path reads too.
-            && away
-                == "{matchself.stored_hold(group_id,mode){StoredHold::Held(held)=>returnSome(held),S\
-                    toredHold::Clear=>returnNone,StoredHold::AskTheRoster=>{}}ifremoval_unmade(&self\
-                    .message_store,self.commit_notes.as_ref(),session,group_id,){returnSome(AwayHold\
-                    ::RemovalUnmade);}self.relay_change_hold(group_id,mode)}"
-            && squash(fn_body(&manager, "fn stored_hold(").expect("stored_hold"))
-                == "{ifself.leaving(group_id){returnStoredHold::Held(AwayHold::Leaving);}ifself.rout\
-                    ing_collided(group_id){returnStoredHold::Held(AwayHold::RoutingCollision);}if!se\
-                    lf.commit_notes.removal_targets(group_id).is_some_and(|kept|kept.is_empty()){ret\
-                    urnStoredHold::AskTheRoster;}self.relay_change_hold(group_id,mode).map_or(Stored\
-                    Hold::Clear,StoredHold::Held)}"
-            && squash(fn_body(&manager, "fn relay_change_hold(").expect("relay_change_hold"))
-                == "{ifmode==DriveMode::Full&&!self.away_from_the_foreground(){returnNone;}\
-                    self.awaits_foreground(group_id).then_some(AwayHold::RelayChange)}"
-            && squash(fn_body(&manager, "pub(crate) fn routing_collided(").expect("routing_collided"))
-                == "{self.commit_notes.stands(group_id,ChangeNote::RoutingCollision)!=Some(false)}"
-            && holds.contains("matches!(self.stored_hold(group_id,DriveMode::Full),StoredHold::Clear)")
-            && squash(
-                fn_body(&manager, "async fn unstaged_beside_a_fanout(")
-                    .expect("unstaged_beside_a_fanout")
-            )
-            .contains(
-                "matches!(item,PublishWork::AutoPublish{..})||Self::has_unresolved_fanout(\
-                 session,group_id)"
-            ),
-        "a location asked for while a burst shares the session is sealed with an eviction \
-         due or with its circle waiting for the foreground, or the engine's own commit a \
-         hold that records nothing stages is left staged"
-    );
-    // The hold is the newest plane's word: written from the live plane's one
-    // lifecycle write and from its end, each under the plane's own number,
-    // and from nowhere else in any tree a product build compiles.
-    let mut writers = Vec::new();
-    for file in scanned_sources() {
-        let text = squash(&production_source(&file));
-        let calls =
-            text.matches(".plane_stands(").count() + text.matches(".plane_claimed(").count();
-        if calls > 0 {
-            writers.push((file.to_string_lossy().into_owned(), calls));
-        }
+    // The bridge makes no permission of its own: a background call's is what
+    // its caller read, handed on as it is, and a call that names none is held
+    // to the token of no end, under which no hold sends.
+    let bridge = production("haven/rust_builder/src/api.rs");
+    for (signature, body) in [
+        (
+            "impl From<BackgroundSendsFfi> for BackgroundSends",
+            "{fnfrom(sends:BackgroundSendsFfi)->Self{Self{permitted:sends.permitted,\
+             window:sends.window_ms.map(std::time::Duration::from_millis),\
+             epoch:sends.epoch,}}}",
+        ),
+        (
+            "fn sends_token(",
+            "{(!foreground).then(||{background.filter(|sends|sends.permitted)\
+             .map_or(NO_SENDS,|sends|sends.epoch)})}",
+        ),
+        (
+            "fn drive_hold(",
+            "{ifforeground{DriveHold::Foreground}else{DriveHold::Background(\
+             background.map_or(BackgroundSends{permitted:false,window:None,\
+             epoch:NO_SENDS,},Into::into,))}}",
+        ),
+    ] {
+        assert_eq!(
+            squash(fn_body(&bridge, signature).expect("the bridge's background sends")),
+            body,
+            "the bridge permits a background send its caller did not: {signature}",
+        );
     }
     assert!(
-        writers.len() == 1
-            && writers[0]
-                .0
-                .ends_with("haven-core/src/relay/live_sync/processor.rs")
-            && writers[0].1 == 4
-            && flat.contains(
-                "implDropforEngineProcessor{fndrop(&mutself){\
-                 self.circle.session().plane_stands(self.plane,PlaneStanding::Gone);\
-                 self.circle.session().burst_ends(self.plane,None);}}"
+        bridge.contains("const NO_SENDS: u64 = u64::MAX;"),
+        "the token of no end is one a latch can reach",
+    );
+    assert_eq!(
+        callers("BackgroundSends {"),
+        [
+            "haven-core/src/circle/manager.rs: drive_background",
+            "haven-core/src/circle/manager.rs: seal_location_driven",
+            "haven-core/src/nostr/mls/host.rs: drive_background_with",
+            "haven-core/src/relay/catchup.rs: drive_owed",
+            "haven-core/src/relay/live_sync/processor.rs: burst_maintenance",
+            "haven-core/src/relay/live_sync/processor.rs: drive_burst_open",
+            "haven-core/src/relay/live_sync/session.rs: open_background_burst_within",
+            // Its own declaration, and the one that only receives.
+            "haven-core/src/relay/runtime_transport.rs",
+            "haven-core/src/relay/runtime_transport.rs",
+            // The bridge's: its conversion, and the one that permits nothing.
+            "haven/rust_builder/src/api.rs",
+            "haven/rust_builder/src/api.rs: drive_hold",
+        ],
+        "a background permission is made somewhere new",
+    );
+    // A send of a location is held to its caller's token whatever its mode.
+    assert!(
+        squash(
+            fn_body(
+                &production("haven-core/src/circle/manager.rs"),
+                "pub async fn seal_location_driven("
             )
-            && flat.contains("plane:PLANES.fetch_add(1,Ordering::SeqCst),")
-            && flat.matches("PLANES").count() == 2,
-        "the hold on a session's commits is written from somewhere other than the live \
-         plane's lifecycle write and its end, or under a number that is not the plane's \
-         own: a plane let go late could lower the hold of the burst that replaced it"
+            .expect("seal_location_driven")
+        )
+        .ends_with(
+            ".receive(BackgroundSends{permitted:mode==DriveMode::Full,window:None,\
+             epoch:sends_epoch,}).await.map_err(|_|CircleError::EngineHeld)?;\
+             self.follow_routing_in(&*rx,group)?;\
+             letsealed=self.publishing().seal_location(&mutrx,group,payload,sends_epoch).await;\
+             drop(rx);sealed}"
+        ),
+        "a location's hold is taken outside its caller's token",
     );
-    // A burst's end, which cuts every wake a drive or the bridge begins, is
-    // written by the live plane alone and under its own number, the same rule.
-    let mut ends = Vec::new();
-    for file in scanned_sources() {
-        let text = squash(&production_source(&file));
-        let calls = text.matches(".burst_ends(").count();
-        if calls > 0 {
-            let own = text.matches(".burst_ends(self.plane,").count();
-            ends.push((file.to_string_lossy().into_owned(), calls, own));
-        }
-    }
+    assert_the_bridge_hands_on_its_callers_permission(&bridge);
+    assert_the_lists_and_a_bursts_maintenance_keep_to_the_permission(&bridge);
+    assert_a_token_cuts_the_hold_it_was_given();
+
+    let processor = production("haven-core/src/relay/live_sync/processor.rs");
     assert!(
-        ends.len() == 1
-            && ends[0]
-                .0
-                .ends_with("haven-core/src/relay/live_sync/processor.rs")
-            && ends[0].1 == ends[0].2,
-        "a burst's end is written from somewhere other than the live plane, or under a \
-         number that is not the plane's own",
+        squash(fn_body(&processor, "async fn take_in(").expect("take_in")).starts_with(
+            "{ifself.driver.is_some()\
+             &&!(effects.fanout.is_empty()&&effects.unresolved_publishes.is_empty())\
+             {self.request_drive();}self.take_in_events("
+        ),
+        "what a receive leaves to send is no longer left to a drive",
     );
-    let receive = squash(
-        fn_body(&manager, "async fn advance_once_for_receive(")
-            .expect("fn advance_once_for_receive"),
-    );
-    assert!(
-        receive.contains("Box::pin(session.advance_convergence_inputs(group_id))")
-            && !receive.contains("session.advance_convergence(group_id)"),
-        "a receive plane's advance outside the driver makes the full advance: an eviction \
-         left due would be staged from the background"
+    // A burst's end cuts every wake a drive of it begins, and is written by the
+    // live plane alone: at the open, before the lifecycle, and at every way out
+    // of a burst.
+    assert_eq!(
+        (
+            callers("set_burst_end("),
+            callers("self.enter("),
+            callers("self.lifecycle.set("),
+            squash(fn_body(&processor, "fn enter(").expect("enter")).as_str(),
+        ),
+        (
+            vec![
+                "haven-core/src/relay/live_sync/processor.rs: enter".to_owned(),
+                "haven-core/src/relay/live_sync/session.rs: enter_burst".to_owned(),
+            ],
+            vec![
+                "haven-core/src/relay/live_sync/processor.rs: leave_foreground".to_owned(),
+                "haven-core/src/relay/live_sync/processor.rs: note_launched".to_owned(),
+                "haven-core/src/relay/live_sync/processor.rs: set_background_burst".to_owned(),
+            ],
+            vec!["haven-core/src/relay/live_sync/processor.rs: enter".to_owned()],
+            "{iflifecycle!=Lifecycle::Burst{self.set_burst_end(None);}\
+             self.lifecycle.set(lifecycle);}",
+        ),
+        "a burst's end, or the lifecycle, is written from somewhere new",
     );
 
-    let session = production_source(&repo_root().join("haven-core/src/relay/live_sync/session.rs"));
+    let session = production("haven-core/src/relay/live_sync/session.rs");
     let resume =
         fn_body(&session, "async fn resume_burst").expect("session.rs must define resume_burst");
     let enter = fn_body(&session, "fn enter_burst(").expect("session.rs must define enter_burst");
     let set = resume
-        .find("self.enter_burst(kind, ends)?;")
+        .find("self.enter_burst(kind, ends, sends.map(|sends| sends.epoch))?;")
         .expect("resume_burst must set the receive-side lifecycle");
-    assert!(
-        enter.split_whitespace().collect::<String>().starts_with(
-            "{self.processor.set_burst_end(ends);\
-                 self.processor.set_background_burst(matches!(kind,BurstKind::Background));\
-                 ifself.shutdown.load(Ordering::Acquire){self.repause();\
-                 returnErr(LiveSyncError::NoSession);}Ok(())}"
-        ),
+    assert_eq!(
+        squash(enter),
+        "{self.processor.set_burst_end(ends);letentered=matchkind{\
+         BurstKind::Background=>{self.processor.set_burst_token(token);\
+         self.processor.set_background_burst(true);true}\
+         BurstKind::Foreground{heard}=>self.processor.enter_foreground(heard),};\
+         ifself.shutdown.load(Ordering::Acquire){self.repause();\
+         returnErr(LiveSyncError::NoSession);}\
+         if!entered{self.repause();returnErr(LiveSyncError::NotForeground);}Ok(())}",
         "the lifecycle must be derived from the open's own typed BurstKind — the \
          same value the inbox fold reads — so the two cannot drift apart; and a stop \
          that overtook the write must find its pause put back at it"
@@ -1472,9 +1566,35 @@ fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
         "the lifecycle must be set BEFORE the REQs this open issues, or an event \
          delivered by this open is resolved under the PREVIOUS open's policy"
     );
-    let start = fn_body(&session, "pub async fn start").expect("session.rs must define start");
+    // The one drive an open makes before its lifecycle is written runs only on
+    // a permission, and its own leash never begins a change by itself.
     assert!(
-        !start.contains("serve_the_foreground"),
+        squash(&resume[..set]).contains(
+            "ifletSome(sends)=sends.filter(|sends|sends.permitted){\
+             self.processor.drive_burst_open(true,sends.epoch,ends).await;}"
+        ) && callers("drive_burst_open(")
+            == ["haven-core/src/relay/live_sync/session.rs: resume_burst"]
+            && squash(
+                fn_body(&session, "pub async fn open_background_burst_within(")
+                    .expect("open_background_burst_within")
+            )
+            .contains(
+                "Some(BackgroundSends{permitted:sends_permitted,window:None,\
+                 epoch:sends_epoch,}),"
+            ),
+        "a burst's opening drive runs without the permission it is opened with",
+    );
+    let start_in = squash(fn_body(&session, "async fn start_in(").expect("start_in"));
+    let start = fn_body(&session, "pub async fn start(").expect("session.rs must define start");
+    assert!(
+        !start.contains("serve_the_foreground")
+            && !start_in.contains("serve_the_foreground")
+            && start_in.starts_with(
+                "{let_lifecycle=self.lifecycle.lock().await;\
+                 ifself.shutdown.load(Ordering::Acquire){returnErr(LiveSyncError::NoSession);}\
+                 ifburst{self.enter_burst(BurstKind::Background,ends,\
+                 self.processor.burst_token())?;}"
+            ),
         "`start` serves its session as the foreground's: it cannot tell a foreground \
          launch from a background wake that cold-launched the process"
     );
@@ -1482,900 +1602,856 @@ fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
 
 /// A fanout is the only way a commit leaves the device (Security Rule 13).
 ///
-/// Every commit is staged under its durable fanout record in the hold that
-/// staged it and sent by the driver alone; a proposal too, except one no
-/// record could be written for, which the driver publishes once, in the full
-/// mode, through its publisher of unrecorded events. What once resolved a
-/// commit beside it is gone — the circle manager's confirm, rollbacks and
-/// relay-update finish, the receive ladder, the removal-deferral table and its
-/// redemption — and so is every bridge symbol that handed one to Dart. The
-/// plain publish entries refuse what the driver owns: the relay layer an event
-/// that has a record, the bridge every kind 445. The engine's own plain
-/// confirm is reached only for a commit whose record a relay already
-/// acknowledged, and the engine's plain rollback only for a commit nothing was
-/// ever sent for (pinned below). The behavioural proofs are
-/// `fanout_driver_e2e::nothing_but_the_driver_sends_an_event_that_has_a_fanout_row`
+/// Every commit, proposal, Welcome and location is sent by MDK's runtime from
+/// the durable record it writes first, through the one transport it is given.
+/// No type in Haven resolves a commit beside it: neither the circle manager,
+/// nor the live plane, nor the bridge, which hands Dart no staged commit. The
+/// plain publish entries refuse what the runtime owns: the relay layer an
+/// event that has a record, the bridge every kind 445 and every kind 1059, and
+/// the transport's own recordless answer both kinds. The behavioural proofs
+/// are `fanout_driver_e2e::nothing_but_the_driver_sends_an_event_that_has_a_fanout_row`,
+/// `nostr/mls/host.rs`
+/// `an_event_with_a_fanout_row_is_refused_to_every_other_sender_while_the_row_stands`
 /// and the bridge's `a_group_message_is_refused_before_any_relay_is_asked_and_nothing_else_is`.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn a_fanout_is_the_only_way_a_commit_leaves_the_device() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    assert!(
-        !repo_root()
-            .join("haven-core/src/relay/auto_commit.rs")
-            .exists(),
-        "the receive ladder is back",
-    );
-    let manager = production_source(&repo_root().join("haven-core/src/circle/manager.rs"));
     for gone in [
-        "fn confirm_published(",
-        "fn publish_failed(",
-        "fn publish_failed_on_receive(",
-        "fn finalize_relay_update(",
-        "fn owe_removal_publish(",
-        "fn redeem_removal_deferrals(",
-        "fn owed_removal_commits(",
-        "fn orphaned_removal_deferrals(",
-        "CommitToPublish",
+        "haven-core/src/relay/auto_commit.rs",
+        "haven-core/src/nostr/mls/manager.rs",
     ] {
         assert!(
-            !manager.contains(gone),
-            "circle/manager.rs has `{gone}` again: a second way for a commit to be resolved",
+            !repo_root().join(gone).exists(),
+            "{gone} is back: a second owner of a commit's sending",
         );
     }
-    let storage = production_source(&repo_root().join("haven-core/src/circle/storage.rs"));
+    for source in [
+        "haven-core/src/circle/manager.rs",
+        "haven-core/src/nostr/mls/host.rs",
+        "haven-core/src/relay/fanout.rs",
+        "haven/rust_builder/src/api.rs",
+    ] {
+        let text = production(source);
+        for gone in [
+            "fn confirm_published(",
+            "fn publish_failed(",
+            "fn publish_failed_on_receive(",
+            "fn finalize_relay_update(",
+            "fn owe_removal_publish(",
+            "fn redeem_removal_deferrals(",
+            "fn owed_removal_commits(",
+            "fn orphaned_removal_deferrals(",
+            "fn decrypt_location_collecting_commits(",
+            "fn publish_location_event(",
+            "CommitToPublish",
+            "PendingStateRefFfi",
+        ] {
+            assert!(
+                !text.contains(gone),
+                "{source} has `{gone}`: a second way for a commit to be resolved",
+            );
+        }
+    }
+    let storage = production("haven-core/src/circle/storage.rs");
     assert!(
         storage.matches("deferred_removal_commits").count() == 1
             && storage.contains("DROP TABLE IF EXISTS deferred_removal_commits;"),
         "the removal-deferral table is named for anything but its drop",
     );
-    let processor =
-        production_source(&repo_root().join("haven-core/src/relay/live_sync/processor.rs"));
+
+    // One client writes an event that has a record; every other write of an
+    // event sits behind the refusal of one.
+    assert_eq!(
+        (
+            callers("write_event("),
+            callers("send_event("),
+            callers("send_event_to("),
+            callers("send_msg"),
+        ),
+        (
+            vec![
+                "haven-core/src/relay/manager.rs: offer_event_to".to_owned(),
+                "haven-core/src/relay/manager.rs: send_to_one".to_owned(),
+                "haven-core/src/relay/runtime_transport.rs: attempt".to_owned(),
+            ],
+            vec![
+                "haven-core/src/relay/manager.rs: publish_event_background".to_owned(),
+                "haven-core/src/relay/manager.rs: try_publish_once".to_owned(),
+            ],
+            vec![],
+            // A frame of any verb: one `EVENT`, and the `CLOSE` a fetch ends with.
+            vec![
+                "haven-core/src/relay/manager.rs: read_one_relays_answer".to_owned(),
+                "haven-core/src/relay/manager.rs: write_event".to_owned(),
+            ],
+        ),
+        "an event is written to a relay from somewhere new",
+    );
+    let relays = production("haven-core/src/relay/manager.rs");
+    assert_eq!(
+        squash(fn_body(&relays, "fn refuse_fanout_owned(").expect("refuse_fanout_owned")),
+        "{ifcrate::nostr::mls::owns_event(&event.id,event.kind){\
+         returnErr(RelayError::FanoutOwned);}Ok(())}",
+    );
+    for (entry, event) in [
+        ("pub async fn publish_event(", "event"),
+        ("pub fn publish_event_background(", "&event"),
+        ("pub async fn publish_profile_event(", "event"),
+        ("pub async fn offer_profile_event(", "event"),
+        ("pub async fn offer_event_to(", "event"),
+    ] {
+        assert!(
+            squash(fn_body(&relays, entry).unwrap_or_else(|| panic!("{entry}")))
+                .starts_with(&format!("{{Self::refuse_fanout_owned({event})?;")),
+            "`{entry}` does not refuse an event the runtime owns first",
+        );
+    }
+    // The senders under those entries take the event from nowhere else.
+    for (sender, from) in [
+        ("try_publish_once(", vec!["publish_event"]),
+        ("offer_harvest(", vec!["offer_profile_event"]),
+        (
+            "try_publish_once_harvesting(",
+            vec!["publish_profile_event"],
+        ),
+        (
+            "send_to_one(",
+            vec!["offer_harvest", "try_publish_once_harvesting"],
+        ),
+    ] {
+        assert_eq!(
+            callers(sender),
+            from.iter()
+                .map(|caller| format!("haven-core/src/relay/manager.rs: {caller}"))
+                .collect::<Vec<_>>(),
+            "`{sender}` is reached past the refusal of an event the runtime owns",
+        );
+    }
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    let owns = squash(fn_body(&host, "pub fn owns_event(").expect("host.rs defines owns_event"));
     assert!(
-        !processor.contains("redeem_removal_deferrals") && !processor.contains("with_publisher"),
-        "the live plane has a publisher of commits beside its driver again",
+        owns.starts_with("{ifkind!=Kind::MlsGroupMessage&&kind!=Kind::GiftWrap{returnfalse;}")
+            && owns.ends_with(
+                "left||live.iter().any(|(_,store)|recorded_sends(store)\
+                 .map_or(true,|sends|sends.contains(&message)))}"
+            ),
+        "a store that cannot say an event has no record no longer owns it",
+    );
+    assert_eq!(
+        squash(fn_body(&host, "fn recorded_sends(").expect("recorded_sends")),
+        "{letrows=store.list_outbound_fanouts()?;\
+         letwelcomes=store.list_transport_fanouts()?;\
+         Ok(rows.iter().map(|row|row.message_id().clone())\
+         .chain(welcomes.into_iter().map(|record|record.id)).collect())}",
+        "a group message's or a Welcome's record is no longer read, or a failed read passes",
+    );
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    assert!(
+        squash(fn_body(&transport, "async fn answer_of(").expect("the recordless answer"))
+            .starts_with(
+                "{ifmatches!(event.kind,Kind::MlsGroupMessage|Kind::GiftWrap)\
+                 {returnAnswer::NotSent(Unsent::Barred);}"
+            ),
+        "the transport sends a kind 445 or a kind 1059 that has no record",
     );
 
-    // The engine's plain application-message sends seal a kind 445 under no
-    // record: built for tests alone.
-    for (file, signature) in [
-        (
-            "haven-core/src/nostr/mls/manager.rs",
-            "pub async fn create_message(",
-        ),
-        (
-            "haven-core/src/nostr/mls/manager.rs",
-            "pub async fn send_location(",
-        ),
-        (
-            "haven-core/src/nostr/mls/context.rs",
-            "pub async fn encrypt_event(",
-        ),
-    ] {
-        let source = std::fs::read_to_string(repo_root().join(file)).expect("read the source");
-        let at = source.find(signature).expect("the maker is defined");
-        assert!(
-            source[..at].trim_end().lines().last().map(str::trim)
-                == Some("#[cfg(any(test, feature = \"test-utils\"))]"),
-            "`{signature}` ships: a kind 445 with no record could leave the device",
-        );
-    }
-
-    let bridge = production_source(&repo_root().join("haven/rust_builder/src/api.rs"));
-    for gone in [
-        "fn confirm_published(",
-        "fn publish_failed(",
-        "fn finalize_relay_update(",
-        "fn decrypt_location_collecting_commits(",
-        "struct PendingStateRefFfi",
-        "struct CommitToPublishFfi",
-        "fn publish_location_event(",
-    ] {
-        assert!(
-            !bridge.contains(gone),
-            "the bridge carries `{gone}` again: a staged commit could be resolved from Dart",
-        );
-    }
+    let bridge = production("haven/rust_builder/src/api.rs");
     let publish = squash(
         fn_body(&bridge, "pub async fn publish_event(").expect("the bridge defines publish_event"),
     );
-    let refused = publish
-        .find("ifevent.kind.as_u16()==haven_core::nostr::KIND_GROUP_MESSAGE{returnErr(refused(PublishRefusalFfi::GroupMessage));}")
-        .expect("the bridge's plain publish refuses a kind 445");
-    assert!(
-        publish
-            .find(".publish_event(&event,&relays)")
-            .is_some_and(|sent| refused < sent),
-        "the bridge's plain publish sends before it refuses a kind 445",
-    );
-    let relays = production_source(&repo_root().join("haven-core/src/relay/manager.rs"));
-    let core_publish = squash(
-        fn_body(&relays, "pub async fn publish_event(")
-            .expect("the relay layer defines publish_event"),
-    );
-    assert!(
-        core_publish.starts_with("{Self::refuse_fanout_owned(event)?;"),
-        "the relay layer's plain publish does not refuse an event the driver owns first",
-    );
-
-    // The engine's plain confirm: a commit a relay already acknowledged
-    // (`finish_confirmed_fanout`), or a test seam.
-    let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let flat = squash(&session);
-    assert_eq!(
-        flat.matches("session.confirm_published(pending)").count(),
-        3
-    );
-    for (signature, test_only) in [
-        ("pub(crate) async fn finish_confirmed_fanout(", false),
-        ("pub async fn confirm_published(", true),
-        (
-            "pub async fn confirm_published_past_its_fanout_for_test(",
-            true,
-        ),
+    let sent = publish
+        .find(".publish_event(&event,&relays)")
+        .expect("the bridge's plain publish sends through the relay layer");
+    for refused in [
+        "ifevent.kind.as_u16()==haven_core::nostr::KIND_GROUP_MESSAGE\
+         {returnErr(refused(PublishRefusalFfi::GroupMessage));}",
+        "ifevent.kind==nostr::prelude::Kind::GiftWrap\
+         {returnErr(refused(PublishRefusalFfi::GiftWrap));}",
     ] {
-        let body = squash(fn_body(&session, signature).unwrap_or_else(|| panic!("{signature}")));
         assert!(
-            body.contains("session.confirm_published(pending)"),
-            "{signature}"
-        );
-        let at = session.find(signature).expect("checked");
-        assert_eq!(
-            session[..at]
-                .trim_end()
-                .ends_with("#[cfg(any(test, feature = \"test-utils\"))]"),
-            test_only,
-            "{signature} is compiled into the product, or its test gate moved",
+            publish.find(refused).is_some_and(|at| at < sent),
+            "the bridge's plain publish sends before it refuses: {refused}",
         );
     }
-    assert_the_session_rolls_back_only_for_the_driver_or_before_a_send();
-    assert_an_unsent_commit_is_rolled_back_only_where_nothing_was_sent();
+
+    assert_a_change_ends_only_where_no_relay_can_hold_it();
+    assert_no_change_is_resolved_outside_the_runtime();
     assert_the_circle_read_reports_the_engines_durable_verdict();
 
-    // No background plane makes a commit: the sweep every wake runs drives in
-    // the mode that only finishes.
-    let catchup = squash(&production_source(
-        &repo_root().join("haven-core/src/relay/catchup.rs"),
-    ));
+    // The sweep every wake runs receives under its caller's token in holds
+    // that begin nothing, and what it owes is sent by its one drive, on the
+    // permission its caller read.
+    let catchup = production("haven-core/src/relay/catchup.rs");
+    let sweep = squash(
+        fn_body(&catchup, "pub async fn run_catchup_in_background(")
+            .expect("catchup.rs defines the wake sweep"),
+    );
     assert!(
-        catchup.contains(
-            "run_catchup_in(circle_mgr,relay_mgr,max_duration_secs,&DriveMode::FinishOnly,)"
-        ),
-        "the wake sweep is not the finish-only one",
+        sweep.contains(
+            "letplane=Plane::new(relay_mgr,BackgroundSends::receive_only(sends.epoch),\
+             sweep_deadline(max_duration_secs),);"
+        ) && sweep
+            .contains("letowed=drive_owed(host,state,sends,entered,may_maintain,&mutout).await;")
+            && sweep.matches("sends").count() == 2
+            && callers("run_catchup_in_background(")
+                == ["haven/rust_builder/src/api.rs: run_catchup_all_circles"],
+        "the wake sweep receives in a hold that may begin a change, or sends beside its drive",
     );
 }
 
-/// The rollback `CircleManager`'s rungs cannot see: the session's own.
-///
-/// A commit staged in staging mode is resolved inside `SessionManager`, past
-/// every `CircleManager` rung the gate above reads, so a removal-bearing
-/// commit can be rolled back there. What is pinned is every way it can
-/// happen, and that there are no others:
-///
-/// * the fanout driver, on every frozen relay's proven refusal and only while
-///   none was ever possibly exposed — one call site, under the one decision
-///   that reads the record's exposure flag, with the circle told;
-/// * before anything was sent, in the hold that staged the commit: its
-///   record could not be written, a re-staging wait is running, or it was
-///   staged beside a pending commit a relay may hold;
-/// * before anything was sent, in a later hold: a commit that could be
-///   neither recorded nor rolled back in its own hold and still has no
-///   record, and a commit a failed advance staged and dropped;
-/// * the legacy rung, which refuses a recorded commit before it does
-///   anything.
-///
-/// In each the engine re-arms an eviction it rolls back; none is a drop.
-fn assert_the_session_rolls_back_only_for_the_driver_or_before_a_send() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let plain = ".publish_failed_in(";
-    let mut reviewed = 0;
-    for signature in [
-        "async fn publish_failed_holding(",
-        "async fn stage_commits(",
-        "async fn retry_unrecorded(",
-        "async fn unstage_unsent(",
-        "async fn unstaged_beside_a_fanout(",
-        "pub async fn publish_failed_past_its_fanout_for_test(",
-    ] {
-        let body = squash(
-            fn_body(&session, signature)
-                .unwrap_or_else(|| panic!("the session must define {signature}")),
-        );
-        assert_eq!(
-            body.matches(plain).count(),
-            1,
-            "{signature} must hold exactly one session-level rollback",
-        );
-        reviewed += 1;
-    }
-    assert_eq!(
-        squash(&session).matches(plain).count(),
-        reviewed,
-        "a session-level rollback was added outside the reviewed functions: a \
-         removal-bearing commit rolled back there is seen by no other gate",
-    );
-    let seam = session
-        .find("pub async fn publish_failed_past_its_fanout_for_test(")
-        .expect("the test seam exists");
-    assert!(
-        session[..seam]
-            .trim_end()
-            .ends_with("#[cfg(any(test, feature = \"test-utils\"))]"),
-        "the rollback past a record is compiled into the product",
-    );
-    let legacy = squash(fn_body(&session, "async fn publish_failed_holding(").expect("checked"));
-    assert!(
-        legacy.find("refuse_fanout_owned(") < legacy.find(plain),
-        "the legacy rung must refuse a recorded commit before it rolls anything back",
-    );
-    let hold = squash(fn_body(&session, "async fn stage_commits(").expect("checked"));
-    assert!(
-        hold.find("Some(Ok(id))=>{fanouts.push(id);continue;}") < hold.find(plain),
-        "the staging hold must roll back only a commit it did not record: one \
-         that has a record is the driver's, and may have been sent",
-    );
-
-    let fanout_form = ".publish_failed_fanout(";
-    assert_eq!(squash(&session).matches(fanout_form).count(), 1);
-    assert!(squash(
-        fn_body(&session, "pub(crate) async fn roll_back_fanout(")
-            .expect("the session must define roll_back_fanout")
-    )
-    .contains(fanout_form));
-    let driver = production_source(&repo_root().join("haven-core/src/relay/fanout.rs"));
-    let settle =
-        squash(fn_body(&driver, "async fn settle(").expect("fanout.rs must define settle"));
-    assert_eq!(
-        squash(&driver).matches(".roll_back_fanout(").count(),
-        1,
-        "the driver must roll a recorded commit back from one place",
-    );
-    let arm = settle
-        .find("Decision::RollBack=>{")
-        .expect("the driver's settle must have a rollback arm");
-    let leave = settle
-        .find("Decision::Leave=>")
-        .expect("and an arm that leaves the commit");
-    let call = settle
-        .find(".roll_back_fanout(")
-        .expect("the rollback is made in settle");
-    assert!(
-        arm < call && call < leave,
-        "the driver's rollback must sit under the one decision that allows it",
-    );
-    assert!(
-        settle[arm..leave].contains("ChangeNote::RemovalUndone"),
-        "a rolled-back removal must be told to its circle",
-    );
-    let decide = squash(fn_body(&driver, "fn decide(").expect("fanout.rs must define decide"));
-    for needed in [
-        "outcome.fanout_complete",
-        "outcome.accepted_targets==0",
-        "!fanout.possible_exposure()",
+/// Where a change may end without being applied: MDK's runtime rolls it back
+/// when no target can hold it, on the class Haven's transport gives each
+/// answer. What is pinned is that class — an attempt that may have written a
+/// frame is possibly exposed, whatever it came back with — and that a
+/// removal's refusal is made final by `auth-required:` alone.
+fn assert_a_change_ends_only_where_no_relay_can_hold_it() {
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    let failure = squash(fn_body(&transport, "fn failure_of(").expect("failure_of"));
+    for class in [
+        "matchanswer{Answer::Accepted{..}=>returnNone,",
+        "Answer::Refused{category,..}=>(ifcategory==RateLimited{RetryableUnavailable}\
+         else{TerminalRejected},",
+        "Answer::Unclear{..}|Answer::Unanswered=>{\
+         (PossiblyExposed,UNANSWERED,None,None,false)}",
+        "Answer::NotSent(Unsent::Unreachable|Unsent::Early|Unsent::Abandoned)=>{\
+         (RetryableUnavailable,NOT_SENT,None,None,true)}",
+        "Answer::NotSent(Unsent::Held)=>(RetryableUnavailable,HELD,None,None,true),",
     ] {
         assert!(
-            decide.contains(needed),
-            "the rollback decision no longer requires `{needed}`: a commit a relay \
-             may hold could be rolled back",
+            failure.contains(class),
+            "an answer changed the class a change is ended by: {class}",
         );
+    }
+    let attempt = squash(fn_body(&transport, "async fn attempt(").expect("attempt"));
+    let written = attempt
+        .find("write_event(&relay,event.0,budget.answer)")
+        .expect("the attempt writes the event");
+    assert!(
+        !attempt[written..].contains("NotSent")
+            && attempt[written..].contains(
+                "Written::Answered(accepted,message)=>read_ok(accepted,&message),\
+                 Written::Unconfirmed=>Answer::Unanswered,\
+                 Written::Unanswered=>{relay.shutdown();Answer::Unanswered}},\
+                 ()=met=>Answer::Unanswered,"
+            ),
+        "an attempt that may have written a frame is reported as one that sent nothing",
+    );
+    let request = squash(fn_body(&transport, "async fn send_request(").expect("send_request"));
+    assert!(
+        request.contains(
+            "letends_it=|f:&TransportEndpointFailure|{\
+             f.kind==TransportEndpointFailureKind::TerminalRejected\
+             &&f.rejection_category!=Some(TransportEndpointRejectionCategory::AuthRequired)};\
+             ifcommit&&failed.iter().any(ends_it)&&self.removes_a_member(&request.message.id)\
+             {forfailurein&mutfailed{ifends_it(failure){\
+             failure.kind=TransportEndpointFailureKind::PossiblyExposed;}}}"
+        ),
+        "a refusal other than `auth-required:` ends a removal the user asked for",
+    );
+    assert!(
+        squash(fn_body(&transport, "fn removes_a_member(").expect("removes_a_member"))
+            .starts_with("{letOk(Some(row))=self.rows.fanout(id)else{returntrue;};"),
+        "a commit whose record cannot be read is not judged a removal",
+    );
+}
+
+/// The calls that resolve a commit, or send one, outside the runtime's own
+/// drive: each has its one place, and what may begin there was sent nowhere.
+fn assert_no_change_is_resolved_outside_the_runtime() {
+    for (call, from) in [
+        (
+            "confirm_commit_without_publish_with_audit_context(",
+            "host.rs: abandon_staged_removal",
+        ),
+        (
+            "rollback_prepared_session_commit(",
+            "host.rs: abandon_staged_removal",
+        ),
+        (
+            "publish_session_effects(",
+            "host.rs: abandon_staged_removal",
+        ),
+        (
+            "publish_prepared_session_effects_with_audit_context(",
+            "host.rs: publish_prepared",
+        ),
+    ] {
+        assert_eq!(
+            callers(call),
+            [format!("haven-core/src/nostr/mls/{from}")],
+            "`{call}` is reached from somewhere new",
+        );
+    }
+    for never in [
+        ".confirm_published(",
+        ".publish_failed(",
+        ".merge_pending_commit(",
+        ".clear_pending_commit(",
+    ] {
+        let sites: Vec<_> = callers(never)
+            .into_iter()
+            .filter(|site| site != "haven-core/src/nostr/mls/host.rs: abandon_staged_removal")
+            .collect();
+        assert!(sites.is_empty(), "a commit is resolved by hand: {sites:?}");
+    }
+    // The one commit staged past the runtime's drive is never sent: it stages a
+    // self-update in the place of a removal, and undoes it in the same hold.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    let abandon = squash(fn_body(&host, "async fn abandon_staged_removal(").expect("the abandon"));
+    assert!(
+        abandon.contains("SendIntent::SelfUpdate{group_id:group.clone(),}")
+            && abandon.contains("Ok(PreparedSessionSend::Commit(commit))=>{")
+            && !abandon.contains("publish_prepared")
+            && !abandon.contains("run_due_maintenance"),
+        "the abandon sends the commit it stages",
+    );
+    // A record is removed only by the open's sweep, the replaced copy's end,
+    // the drop of what holds no commit and the retirement of a proposal made
+    // for an epoch its circle has left.
+    assert_eq!(
+        callers("delete_outbound_fanout("),
+        [
+            "haven-core/src/nostr/mls/changes.rs: drop",
+            "haven-core/src/nostr/mls/changes.rs: sweep_location_rows",
+            "haven-core/src/nostr/mls/host.rs: retire_stale_proposals",
+            "haven-core/src/nostr/mls/open.rs: drop_unstaged_records",
+            "haven-core/src/nostr/mls/open.rs: sweep_stale_fanouts",
+            "haven-core/src/nostr/mls/open.rs: sweep_stale_fanouts",
+            "haven-core/src/nostr/mls/receive.rs: end_replaced_copy",
+        ],
+        "a durable record is removed from somewhere new",
+    );
+}
+
+/// Nothing shipped code sends goes out on a connection that proved who sent
+/// it (owner-directed 2026-12-19): a relay's `auth-required:` ends the event
+/// for that relay. An answered challenge would bind the user's identity to
+/// the traffic of their circles, so the one client the runtime's transport is
+/// handed is built with nothing to answer one, and the connections that can
+/// answer are the account's own inbox reads.
+#[test]
+fn nothing_shipped_code_sends_goes_out_on_a_connection_that_authenticated() {
+    let why = "a relay connection that can answer a challenge is made somewhere new: decide \
+               whether anything is sent on it";
+    // The engine's client is a parameter of the open; every open of the
+    // product hands it the publish client of the manager's own pool.
+    assert_callers(
+        "verified_client(",
+        &[
+            "relay/live_sync/session.rs: build_engine_client",
+            "relay/manager.rs: new",
+        ],
+        why,
+    );
+    assert_callers(
+        "identity_client(",
+        &[
+            "relay/identity.rs: with_identity_relay",
+            "relay/live_sync/session.rs: build_inbox_client",
+        ],
+        why,
+    );
+    assert_callers(
+        "with_identity_relay(",
+        &["relay/manager.rs: read_own_inbox_per_relay"],
+        why,
+    );
+    let verified = production("haven-core/src/relay/verified.rs");
+    assert_body(
+        &verified,
+        "pub fn verified_client(",
+        "{ build(None, opts, monitor) }",
+        "the client everything is sent on can answer a relay's challenge",
+    );
+    assert_body(
+        &verified,
+        "fn build(",
+        "{ let mut builder = Client::builder().admit_policy(VerifiedEvents {
+            answers_auth: authenticator.is_some(), });
+            builder.authenticator = authenticator; builder.monitor = monitor;
+            if let Some(size) = opts.notification_channel_size {
+                builder.notification_channel_size = size; }
+            builder.build() }",
+        "a client answers a challenge its constructor gave it no authenticator for",
+    );
+    // `build` is private to its file; the use in it is `builder.build()`.
+    assert_eq!(
+        callers("build(")
+            .iter()
+            .filter_map(|site| site.strip_prefix("haven-core/src/relay/verified.rs: "))
+            .collect::<Vec<_>>(),
+        ["build", "identity_client", "verified_client"],
+        "{why}",
+    );
+    assert_body(
+        &production("haven-core/src/relay/manager.rs"),
+        "const fn publish_client(",
+        "{ &self.client }",
+        "what is sent on is not the client `verified_client` built",
+    );
+    // What sends names nothing that could answer.
+    for file in [
+        "haven-core/src/relay/runtime_transport.rs",
+        "haven-core/src/relay/send_pool.rs",
+        "haven-core/src/relay/fanout.rs",
+        "haven-core/src/nostr/mls/open.rs",
+    ] {
+        let source = production(file);
+        for named in [
+            "Nip42",
+            "identity_client",
+            "with_identity_relay",
+            "uthenticator",
+        ] {
+            assert!(
+                !source.contains(named),
+                "{file} names `{named}`: what a circle is sent would be answered for as the user",
+            );
+        }
     }
 }
 
-/// The later rollbacks of a commit nothing was ever sent for, and the one
-/// engine call under every session-level rollback.
-fn assert_an_unsent_commit_is_rolled_back_only_where_nothing_was_sent() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let plain = ".publish_failed_in(";
-    // The two rollbacks of a commit no hold could record: tried again only
-    // while it still has no record, and after a failed advance only for a
-    // commit that very advance staged.
-    let retry = squash(fn_body(&session, "async fn retry_unrecorded(").expect("checked"));
-    assert!(
-        retry.find("Self::has_fanout(session,pending).unwrap_or(true)") < retry.find(plain),
-        "the retried rollback must let go of a commit that has been given a record",
-    );
-    let failed = squash(
-        fn_body(&session, "async fn after_a_failed_advance(")
-            .expect("the session must define after_a_failed_advance"),
-    );
-    assert!(
-        failed.contains(".filter(|_|staged_before.is_none())")
-            && failed.find("staged_before.is_none()") < failed.find(".unstage_unsent("),
-        "a failed advance must roll back only a commit that advance itself staged: \
-         one staged before it may have been published",
-    );
-    assert_eq!(
-        squash(&session).matches(".unstage_unsent(").count(),
-        1,
-        "the rollback of an unsent commit is reached from somewhere other than a failed advance",
-    );
-    // The engine's own plain rollback has one call site under all of them.
-    assert_eq!(
-        squash(&session)
-            .matches("session.publish_failed(pending)")
-            .count(),
-        1,
-        "the engine's plain rollback is called outside `publish_failed_in`",
-    );
-    assert!(squash(
-        fn_body(&session, "async fn publish_failed_in(").expect("publish_failed_in exists")
-    )
-    .contains("session.publish_failed(pending)"));
-}
-
-/// The open-time repair gives a record to an admin's own removal only, and
-/// a stored record is driven only through the entries named here: the live
-/// plane while its session is in the foreground, the bridge's `*_driven`
-/// entries, and the catch-up sweep.
+/// The open gives no change back its sending but a removal, and a stored
+/// record is driven only through the holds named here: the live plane's, the
+/// bridge's `*_driven` entries, and the catch-up sweep.
 ///
-/// A record restores its commit as pending at the next open; the circle's
-/// sends wait and its inbound traffic is held unread, and only a drive ends
-/// that. So the repair stays as narrow as it was: an admin's own removal is
-/// dead on this device with or without a record, so its record costs
-/// nothing; an eviction with no record leaves a circle that another member's
-/// commit heals, and any other commit is cleared by MDK.
+/// A change left with no record was never sent, so nobody else can know of
+/// it. The open tells the user it is undone, and never sends it by itself;
+/// only an admin's own removal is asked again, because the engine lets that
+/// circle do nothing else until it is. And a record is sent again only by
+/// whoever holds the session to drive.
 ///
-/// Whoever widens the repair or adds a way to the driver rewrites this gate
-/// in that change: it fails on any change to which commits the repair
-/// covers, and on any way to the driver other than those named here. They
-/// are pinned by structure, not by a name scan a rename could pass:
+/// Whoever widens what the open repairs, or adds a way to drive, rewrites
+/// this gate in that change: it fails on any change to which changes the open
+/// asks again, and on any hold other than those named here. They are pinned
+/// by structure, not by a name scan a rename could pass:
 ///
-/// * which files may import anything of the driver's at all, and exactly
-///   what — no rename, no glob;
-/// * in the live plane, the one function that builds a `Publishing`, with
-///   the lifecycle's answer read before it;
-/// * who runs that function (the session's drive task, and nothing else), and
-///   who may ask for a run: a staging, and each caller that claims the
-///   foreground — a start, a foreground open, the heal's claim, the health
-///   tick;
+/// * every call that takes the session, by the function that makes it: a hold
+///   is the only way to anything that advances, sends or resolves;
+/// * in the live plane, that a drive asks its leash first, in the hold's own
+///   question;
+/// * who runs that drive (the session's drive task, and nothing else), and
+///   who may ask for one;
 /// * that the lifecycle answers yes for the foreground alone, that nothing
 ///   enters it but on its caller's claim (`Claim::Foreground`, which the
 ///   bridge makes from one `foreground` flag and nothing else names), and
 ///   that a pause and a stop leave it;
-/// * that the sweep the bridge calls drives in the mode that makes no
-///   commit.
+/// * that the sweep the bridge calls drives in the mode that begins no
+///   change.
 #[test]
-#[allow(clippy::too_many_lines)]
 fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_removal_only() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let repair = squash(
-        fn_body(&session, "fn try_recordless_removals(")
-            .expect("the open-time repair is try_recordless_removals"),
+    assert_the_open_asks_again_a_removal_only();
+    assert_every_hold_of_the_session_is_named();
+    assert_the_live_planes_drive_asks_its_leash_first();
+    assert_the_lifecycle_answers_for_the_foreground_alone();
+    assert_the_foreground_is_entered_on_a_claim_alone();
+    assert_an_open_and_a_start_enter_only_what_they_were_given();
+    assert_the_drive_task_and_its_timer();
+    the_drivers_public_surface_is_pinned();
+    every_driver_is_given_its_mode_by_name();
+    assert_the_bridge_and_the_sweep_drive_through_their_named_entries();
+    assert_the_refetch_and_the_stored_drive_keep_to_the_callers_word();
+}
+
+/// Asserts that the body of the function `signature` opens is `body`,
+/// whitespace aside.
+fn assert_body(source: &str, signature: &str, body: &str, why: &str) {
+    assert_eq!(
+        squash(fn_body(source, signature).unwrap_or_else(|| panic!("`{signature}` is gone"))),
+        squash(body),
+        "{why} (`{signature}`)",
+    );
+}
+
+/// Asserts who uses `token`: `file: function`, once per use, the
+/// `haven-core/src/` every core file is under left out.
+fn assert_callers(token: &str, expected: &[&str], why: &str) {
+    let found: Vec<String> = callers(token)
+        .into_iter()
+        .map(|site| site.trim_start_matches("haven-core/src/").to_owned())
+        .collect();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    let mut found: Vec<&str> = found.iter().map(String::as_str).collect();
+    found.sort_unstable();
+    assert_eq!(found, expected, "{why} (`{token}`)");
+}
+
+fn assert_the_open_asks_again_a_removal_only() {
+    let open = production("haven-core/src/nostr/mls/open.rs");
+    // What is told undone, and never made again by the open: every change
+    // left with no record but a removal at the circle's own epoch.
+    assert!(
+        squash(fn_body(&open, "fn recordless_change(").expect("recordless_change")).ends_with(
+            "Ok(store.own_commit_intent(&origin)?.is_some_and(|intent|{\
+             source!=group.epoch.0||!matches!(intent.intent,SendIntent::RemoveMembers{..})}))}"
+        ) && squash(fn_body(&open, "fn note_recordless_changes(").expect("the open's note"))
+            .contains(
+                "matchrecordless_change(cx.store,&group_id){Ok(true)=>{\
+                 cx.notes.note(&group_id,ChangeNote::ChangeUndone);}"
+            )
+            && squash(fn_body(&open, "fn cleared_commit(").expect("cleared_commit")).ends_with(
+                "Ok(source==group.epoch.0&&!store.own_commit_intent(&newest)?\
+                 .is_some_and(|intent|matches!(intent.intent,SendIntent::RemoveMembers{..})))}"
+            ),
+        "the open no longer tells a removal apart from every other change left unsent",
+    );
+    assert_callers(
+        "PendingStateRef::new(",
+        &[],
+        "a change found with no record is given one: only the runtime writes a change's record",
+    );
+    assert_callers(
+        "put_outbound_fanout(",
+        &[
+            "nostr/mls/open.rs: sweep_stale_fanouts",
+            "relay/fanout.rs: owe_now",
+            "relay/live_sync/processor.rs: wake_retained_sends",
+        ],
+        "a stored record is rewritten somewhere new",
     );
     assert!(
-        repair.contains(
-            "letremoves=source==group.epoch.0&&store.own_commit_intent(&origin)?\
-             .is_some_and(|intent|matches!(intent.intent,SendIntent::RemoveMembers{..}));\
-             if!removes{ifstore.own_commit_intent(&origin)?.is_some(){let_=notes.note(\
-             &group_id,ChangeNote::ChangeUndone);}continue;}"
-        ) && repair.find("if!removes{") < repair.find("commit_fanout(")
-            && repair.matches("continue;}").count() >= 1
-            && !repair.contains("evicts"),
-        "the open-time repair no longer covers an admin's own removal and nothing else: \
-         widening it and giving every configuration a foreground drive are one change",
-    );
-    // A trial record takes a pending ref of its own making: the one place
-    // one is made is the repair, so a second repair shows here.
-    assert_eq!(
-        squash(&session).matches("PendingStateRef::new(").count(),
-        1,
-        "a second function gives a commit found without a record one",
+        squash(fn_body(&open, "fn sweep_stale_fanouts(").expect("the open's sweep")).contains(
+            "ifstate==Some(MessageState::Processed)\
+             &&confirmed.mark_mls_confirmed().unwrap_or(false)\
+             {cx.store.put_outbound_fanout(&confirmed)?;"
+        ),
+        "the open rewrites a record other than one whose commit was applied",
     );
 
-    // Who names anything of the driver's module, and exactly what: a drive is
-    // made of nothing but what `relay::fanout` exports, so a file that names
-    // none of it cannot drive, under any name. Only the live plane's
-    // processor names `Publishing`; nothing names a drive entry.
-    let names: [(&str, &[&str]); 20] = [
-        // `Still` is what a pass decided under, read again where the act is
-        // made. The other names are its test seams'
-        // (`#[cfg(any(test, feature = "test-utils"))]`), which drive as the
-        // bridge does, over scripted transports.
-        (
-            "haven-core/src/circle/manager.rs",
-            &[
-                "DriveMode",
-                "EvolutionOutcome",
-                "EvolutionStatus",
-                "FanoutClock",
-                "FixedClock",
-                "LOCATION_SEND_MS",
-                "LocationSeal",
-                "Publishing",
-                "RecoveryCause",
-                "Refusing",
-                "RepairOutcome",
-                "Still",
-                "WallClock",
-                "fanout_row_let_go_for_test",
-                "scripted",
-                "scripted::Accepting",
-                "scripted::Inert",
-                "scripted::Refusing",
-                "scripted::{Accepting",
-                "scripted::{FixedClock",
-            ],
-        ),
-        (
-            "haven-core/src/nostr/mls/manager.rs",
-            &[
-                "BurstEnd",
-                "CONFIRM_ATTEMPTS",
-                "DriveMode",
-                "ModeSource",
-                "RESTAGE_BASE_MS",
-                "RETRY_MAX_MS",
-                "Still",
-                "interrupted",
-                "own",
-                "release",
-            ],
-        ),
-        // The sweep: read like every other file. What it may name of the
-        // driver is this, and what it does with it is counted further down.
-        (
-            "haven-core/src/relay/catchup.rs",
-            &[
-                "BUSY_RETRY_MS",
-                "DriveMode",
-                "FanoutClock",
-                "FanoutSend",
-                "Publishing",
-                "ResumeOutcome",
-                "Still",
-                "WallClock",
-            ],
-        ),
-        (
-            "haven-core/src/relay/live_sync/drive.rs",
-            &[
-                "DriveMode",
-                "FanoutClock",
-                "FanoutSend",
-                "FanoutTargetOutcome",
-                // What a drive's relay calls are counted on, for the pause.
-                "InFlight",
-                "ModeSource",
-                "Taken",
-                // A relay's typed answer to what has no record (D1b).
-                "UnrecordedAnswer",
-                "UnrecordedPublisher",
-                "WallClock",
-                "interrupted",
-            ],
-        ),
-        (
-            "haven-core/src/relay/live_sync/processor.rs",
-            &[
-                "BUSY_RETRY_MS",
-                "BurstEnd",
-                "Counted",
-                "DriveMode",
-                "FanoutClock",
-                "InFlight",
-                "ModeSource",
-                "Publishing",
-                "RESUME_BUDGET_MS",
-                "ResumeOutcome",
-                "Still",
-                "WallClock",
-                // Every wake the plane drives in is cut at its burst's end,
-                // and a network return makes unreachable relays due.
-                "wake_deadline",
-                "wake_unreachable",
-            ],
-        ),
-        (
-            "haven-core/src/relay/live_sync/session.rs",
-            &[
-                // How long a pass runs before it is said to have outlived
-                // its wake.
-                "RESUME_BUDGET_MS",
-                "ROW_BUDGET_MS",
-                "RelayMappedFanout",
-                "UnrecordedAnswer",
-                "UnrecordedPublisher",
-                "WallClock",
-            ],
-        ),
-        (
-            "haven-core/src/relay/manager.rs",
-            &[
-                // The authenticated resend of a fanout call (D1c), and a
-                // relay's typed answer to what has no record (D1b).
-                "AuthRetry",
-                "FanoutSend",
-                "FanoutTargetOutcome",
-                "GATE_WAIT_SECS",
-                "Taken",
-                "UnrecordedAnswer",
-                "is_owned",
-                "not_exposed",
-                "publish_to_target",
-                "self",
-            ],
-        ),
-        // The bridge's `*_driven` entries: each builds a `Publishing` over its
-        // manager's own client and a `Claimed` mode, and calls one of the
-        // driver's entries (`every_transport_holding_entry_drives_due_fanouts`
-        // in the bridge pins which).
-        (
-            "haven/rust_builder/src/api.rs",
-            &[
-                "Claimed",
-                "EvolutionOutcome",
-                "EvolutionStatus",
-                "EvolutionStatus as _",
-                "LeaveOutcome",
-                "LeaveStatus as _",
-                "LocationPublish",
-                "LocationPublish as _",
-                "LocationSeal as _",
-                "PollOutcome",
-                "Publishing",
-                "RESUME_BUDGET_MS",
-                "RecoveryCause",
-                "RecoveryCause as _",
-                "Reinvite",
-                "ReinviteResult as _",
-                "RepairOutcome as _",
-                "ResumeOutcome",
-                "SealOutcome",
-                "SendHeld",
-                "SendHeld as _",
-                "WallClock",
-                "wake_deadline",
-            ],
-        ),
-        // The soak rig is not shipped, and it is read all the same: what it
-        // names of the driver is what a copy of it into the product would.
-        // The schedule's location sends seal through the world's entries
-        // over the driver and read the typed seal; nothing here drives.
-        (
-            "tooling/soak/src/driver.rs",
-            &["LocationSeal", "SendHeld", "WallClock"],
-        ),
-        (
-            "tooling/soak/src/oracle/bounds.rs",
-            &[
-                "AMBIGUOUS_RETRY_BASE_MS",
-                "LOCATION_SEND_MS",
-                "MDK_CALL_CEILING_SECS",
-            ],
-        ),
-        // Every commit the rig makes goes through the product's driver
-        // (`rig/circle.rs` `DeviceDriver`, and the world's entries over it).
-        (
-            "tooling/soak/src/rig/circle.rs",
-            &[
-                "Claimed",
-                "EvolutionStatus",
-                "FanoutClock",
-                "FanoutSend",
-                "FanoutTargetOutcome",
-                "Publishing",
-                "RESUME_BUDGET_MS",
-                "RelayMappedFanout",
-                "Taken",
-                "UnrecordedAnswer",
-                "UnrecordedPublisher",
-                "WallClock",
-            ],
-        ),
-        ("tooling/soak/src/rig/device.rs", &["RelayMappedFanout"]),
-        (
-            "tooling/soak/src/rig/world.rs",
-            &[
-                "FanoutClock",
-                "LeaveStatus",
-                "LocationPublish",
-                "PollOutcome",
-                "ResumeOutcome",
-                "SealOutcome",
-                "WallClock",
-            ],
-        ),
-        // The settle loop waits for a reopened device's own drive to let a
-        // row go before stepping the clock; the seam drives nothing.
-        (
-            "tooling/soak/src/scenarios/mod.rs",
-            &["fanout_row_let_go_for_test"],
-        ),
-        (
-            "tooling/soak/src/scenarios/s05_publish_confirm.rs",
-            &["FanoutClock as _", "LocationSeal", "SendHeld", "WallClock"],
-        ),
-        (
-            "tooling/soak/src/scenarios/s14_restart_race.rs",
-            &[
-                "DriveMode",
-                "FanoutClock",
-                "FanoutStatus",
-                "WallClock",
-                "drive_due",
-                "drive_one",
-            ],
-        ),
-        (
-            "tooling/soak/src/scenarios/s18_swallowed_ok.rs",
-            &["LocationPublish", "LocationSeal", "SendHeld"],
-        ),
-        (
-            "tooling/soak/src/scenarios/s19_duplicate_reorder.rs",
-            &["FanoutClock as _", "WallClock"],
-        ),
-        (
-            "tooling/soak/src/scenarios/s22_oversized_event.rs",
-            &[
-                "FanoutClock as _",
-                "LocationSeal",
-                "RETRY_MAX_MS",
-                "SendHeld",
-                "WallClock",
-            ],
-        ),
-        (
-            "tooling/soak/src/scenarios/s24_routing_collision.rs",
-            &[
-                "DriveMode",
-                "FanoutClock as _",
-                "FanoutStatus",
-                "LeaveStatus",
-                "LocationSeal",
-                "WallClock",
-                "drive_one",
-            ],
-        ),
-    ];
-    let files = scanned_sources();
-    let root = repo_root().to_string_lossy().replace('\\', "/");
-    let mut found = Vec::new();
-    for file in &files {
-        let name = file.to_string_lossy().replace('\\', "/");
-        let name = name.trim_start_matches(&format!("{root}/")).to_string();
-        if name.ends_with("relay/fanout.rs") {
-            continue;
-        }
-        let source = production_source(file);
-        let mut uses = names_after(&source, "fanout::");
-        uses.sort();
-        uses.dedup();
-        if !uses.is_empty() {
-            found.push((name.clone(), uses));
-        }
-        // The sweep declares two of these names itself; what it does with
-        // them is counted at the end of this gate.
-        if name.ends_with("relay/catchup.rs") {
-            continue;
-        }
-        let text = squash(&source);
-        for other_way in [
-            "run_catchup_in_foreground",
-            "run_catchup_driving",
-            "ascatchup",
-            "catchup::*",
-            "fanoutas",
-        ] {
-            assert!(
-                !text.contains(other_way),
-                "{name} names `{other_way}`: a drive of stored records, or a module that has \
-                 one under another name",
-            );
-        }
-    }
-    found.sort();
-    let expected: Vec<(String, Vec<String>)> = names
-        .iter()
-        .map(|(file, items)| {
-            (
-                (*file).to_owned(),
-                items.iter().map(|item| (*item).to_owned()).collect(),
+    // What is asked again by itself is a removal, and nothing else.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    let owed = squash(fn_body(&host, "fn removals_to_ask(").expect("removals_to_ask"));
+    assert!(
+        owed.contains(".filter(|intent|matches!(intent.intent,SendIntent::RemoveMembers{..}))")
+            && owed.contains(
+                "letunsent=matchowed_removal(&*self.rt,&self.host.store,&group){\
+                 Ok(Some(unsent))=>unsent,Ok(None)=>continue,"
             )
-        })
-        .collect();
-    assert_eq!(
-        found, expected,
-        "what is found of the fanout driver's module, and by which file, has changed: a \
-         renamed or glob import shows here as itself. The open-time repair and the \
-         product's drives of stored records change together, in one change that rewrites \
-         this gate",
+            && owed.contains(
+                "Some(kept)if!unsent.members.iter().any(|member|kept.contains(member))=>{}\
+                 Some(_)=>continue,"
+            )
+            && owed.contains(
+                "asks.push(SendIntent::RemoveMembers{group_id:group,members:unsent.members,});"
+            )
+            && owed.matches("asks.push(").count() == 1
+            && owed.matches("SendIntent::").count() == 2,
+        "a change other than a removal left unsent is asked again with no user asking, or \
+         one the user let go of is",
     );
+    let ask_again = squash(fn_body(&host, "async fn ask_again(").expect("ask_again"));
+    assert!(
+        ask_again.starts_with("{letOk((asks,later))=self.0.removals_to_ask()else{returnfalse;};")
+            && ask_again
+                .contains("foraskinasks{matchsuper::changes::ask(self,host,ask,true).await{")
+            && ask_again.matches("ask(self").count() == 1,
+        "the hold asks again something other than the removals left unsent",
+    );
+    for (call, from) in [
+        (
+            "changes::ask(",
+            &["nostr/mls/host.rs: ask_again"] as &[&str],
+        ),
+        (" ask(d, host", &["nostr/mls/changes.rs: change"]),
+        (" change(d, ", &["relay/fanout.rs: make_as"]),
+        (
+            ".send_host_change(",
+            &["nostr/mls/changes.rs: ask", "relay/fanout.rs: ask_to_leave"],
+        ),
+        (".ask_again()", &["nostr/mls/host.rs: asked_again"]),
+        (
+            ".asked_again(",
+            &[
+                "nostr/mls/host.rs: receive_with",
+                "nostr/mls/host.rs: drive_background_with",
+            ],
+        ),
+    ] {
+        assert_callers(
+            call,
+            from,
+            "a change is asked of the engine from somewhere new",
+        );
+    }
+}
 
-    // The live plane: one function builds a `Publishing`, and reads the
-    // lifecycle first.
-    let processor =
-        production_source(&repo_root().join("haven-core/src/relay/live_sync/processor.rs"));
-    let flat = squash(&processor);
+/// Everything that takes the session: a `Receive` or a `Drive` is the only
+/// way to advance a circle, to send, or to resolve a change, and these are the
+/// calls that make one.
+#[allow(clippy::too_many_lines)]
+fn assert_every_hold_of_the_session_is_named() {
+    let circle = "circle/manager.rs";
+    let live = "relay/live_sync/processor.rs";
+    let sites = |file: &str, fns: &[&str]| -> Vec<String> {
+        fns.iter().map(|name| format!("{file}: {name}")).collect()
+    };
+    let expected: [(&str, Vec<String>); 11] = [
+        // A full hold: it may begin a change.
+        (
+            ".drive()",
+            [
+                sites(circle, &["full_hold"]),
+                sites("relay/catchup.rs", &["run_catchup_in_foreground"]),
+                sites(
+                    "relay/fanout.rs",
+                    &[
+                        "route_welcomes",
+                        "route_welcomes",
+                        "reinvite",
+                        "reinvite",
+                        "reinvite_one",
+                    ],
+                ),
+            ]
+            .concat(),
+        ),
+        (
+            ".full_hold()",
+            sites(
+                circle,
+                &[
+                    "create_with",
+                    "add_with",
+                    "remove_members_driven",
+                    "update_circle_relays_driven",
+                    "admin_handoff_driven",
+                    "self_demote_driven",
+                    "leave_circle_driven",
+                    "resume_leave_driven",
+                    "sweep_orphaned_groups",
+                    // The parked pass it tries again first, whose outcome is
+                    // followed between the two, then the repair it judges.
+                    "repair_epoch_rotation",
+                    "repair_epoch_rotation",
+                    "drive_foreground",
+                    "maintain_key_package",
+                ],
+            ),
+        ),
+        (
+            ".drive_with(",
+            [
+                sites("nostr/mls/host.rs", &["drive"]),
+                sites(live, &["drive_due"]),
+            ]
+            .concat(),
+        ),
+        // A background hold: full only on its caller's permission.
+        (
+            ".drive_background(",
+            [
+                sites(circle, &["resume_leave_driven", "drive_background"]),
+                sites("relay/catchup.rs", &["drive_owed"]),
+            ]
+            .concat(),
+        ),
+        (
+            ".drive_background_with(",
+            [
+                sites("nostr/mls/host.rs", &["drive_background"]),
+                sites(live, &["background_hold"]),
+            ]
+            .concat(),
+        ),
+        // A receive hold, in the mode its caller names.
+        (
+            ".receive(",
+            [
+                sites(
+                    circle,
+                    &[
+                        "retry_quarantined_circle",
+                        "circle_recovery",
+                        "accept_invitation",
+                        "finishing_hold",
+                        "persist_for_routing",
+                        "seal_location_driven",
+                    ],
+                ),
+                sites("relay/negentropy.rs", &["ordered"]),
+                sites("relay/retick.rs", &["plane_hold"]),
+            ]
+            .concat(),
+        ),
+        (
+            ".receive_with(",
+            [
+                sites("nostr/mls/host.rs", &["receive", "drive_with"]),
+                sites(live, &["hold", "drive_due"]),
+            ]
+            .concat(),
+        ),
+        (
+            "plane_hold(",
+            [
+                sites(circle, &["hand_over_kept_input", "recover_if_owed"]),
+                sites("relay/catchup.rs", &["hold"]),
+                sites("relay/fanout.rs", &["poll_one"]),
+            ]
+            .concat(),
+        ),
+        (".try_receive(", Vec::new()),
+        // The runtime itself is locked in the host alone: for a hold, for its
+        // own reads, and to be opened again.
+        (
+            "self.runtime.lock()",
+            sites(
+                "nostr/mls/host.rs",
+                &["locked", "receive_with", "reading", "reopen_if_outrun"],
+            ),
+        ),
+        ("Receive {", sites("nostr/mls/host.rs", &["hold"])),
+    ];
+    for (call, from) in &expected {
+        let from: Vec<&str> = from.iter().map(String::as_str).collect();
+        assert_callers(
+            call,
+            &from,
+            "the session is held from somewhere new: the hold's mode, and who may ask for \
+             it, are this gate's to name",
+        );
+    }
+}
+
+fn assert_the_live_planes_drive_asks_its_leash_first() {
+    let processor = production("haven-core/src/relay/live_sync/processor.rs");
     let drive = squash(
         fn_body(&processor, "pub(super) async fn drive_due(")
             .expect("processor.rs defines drive_due"),
     );
-    assert_eq!(
-        (
-            flat.matches("Publishing{").count(),
-            flat.matches(".settle_staged(").count(),
-            flat.matches(".resume(").count(),
-            drive.matches("Publishing{").count(),
-            drive.matches(".settle_staged(").count(),
-            drive.matches(".resume(").count(),
-        ),
-        (1, 1, 1, 1, 1, 1),
-        "the live plane builds or uses a driver outside `drive_due`",
-    );
     // The leash is built first and the pass begins on its word alone: the
     // lifecycle read apart from it could say yes to a pass whose leash then
-    // read finish-only and, the foreground returning, full again. Whether
-    // the pass takes what was kept for a full drive's one publish is read
-    // from that same leash, once.
-    let gate = drive
-        .find(
-            "letleash=Leash::counted(&self.lifecycle,&self.in_flight,self.halt.clone());\
-             if!leash.runs(){return;}",
-        )
-        .expect("the live plane's drive must ask its leash whether it may run");
+    // read finish-only and, the foreground returning, full again.
     assert!(
-        drive.contains("letfull=leash.mode()==DriveMode::Full;")
-            // The pass's budget, which a burst's measured end only narrows
-            // (`relay::fanout::wake_deadline`, the bridge's too).
-            && drive.contains(
-                "letdeadline_ms=crate::relay::fanout::wake_deadline(&self.circle,clock,RESUME_BUDGET_MS);"
-            )
-            // Declared once: nothing else writes it.
+        drive.starts_with(
+            "{letSome(driver)=&self.driverelse{return;};let_pass=self.pass_under_way();\
+             letleash=Leash::over(&self.lifecycle,self.halt.clone());if!leash.runs(){return;}"
+        ) && drive.matches("letleash=").count() == 1
+            && !drive.contains("self.lifecycle.get()"),
+        "the live plane's drive does something before it has asked its leash, is not \
+         counted as a pass before it reads the lifecycle, or reads the lifecycle apart \
+         from it",
+    );
+    // The pass's budget, which a burst's measured end only narrows.
+    assert!(
+        drive.contains("letdeadline_ms=self.wake_deadline_ms(clock);")
             && drive.matches("deadline_ms=").count() == 1
-            && drive.contains("deadline_ms:Some(deadline_ms),mode:&leash,")
+            && drive
+                .matches(
+                    "letretry=self.parked_retry_owed.swap(false,Ordering::SeqCst);\
+                     let(advanced,cut)=self\
+                     .drive_circles(&mutdrive,&leash,clock,deadline_ms,retry,&mutowed)",
+                )
+                .count()
+                == 1
+            && drive
+                .matches("drive_circles(&mutrx,&leash,clock,deadline_ms,false,&mutowed)")
+                .count()
+                == 1
+            && drive.matches("leash.mode()").count() == 2
             && drive.contains(
-                "letproposals=iffull{std::mem::take(&mut*self.unrecorded.lock()\
-             .unwrap_or_else(PoisonError::into_inner),)}else{Vec::new()};"
+                "=ifleash.mode()==DriveMode::Full{self.circle.recover_open_outputs().await;\
+                 letOk(mutdrive)=host.drive_with("
             )
-            && drive.matches("leash.mode()").count() == 1,
-        "a pass that only finishes takes what was kept for a full drive's one publish, \
-         or reads its mode again to widen",
+            && drive
+                .find("}else{letOk(mutrx)=host.receive_with(")
+                .is_some_and(|finishing| !drive[finishing..].contains("run_maintenance")),
+        "a pass that only finishes takes a full hold or a maintenance pass, or reads its \
+         mode again to widen",
     );
-    assert!(
-        gate < drive.find("Publishing{").expect("counted above")
-            && gate
-                < drive
-                    .find("attempt_queued_changes(")
-                    .expect("the queue's attempt")
-            && !drive.contains("self.lifecycle.get()")
-            && drive.matches("letleash=").count() == 1
-            // Four leashes in the plane, each taken where its pass begins:
-            // the drive's, which counts its relay calls; the one a staging
-            // hold keeps what it could not record under; and the ones a full
-            // advance and a staging ingest read again once they have the
-            // engine.
-            && flat.matches("Leash::over(").count() == 3
-            && flat.matches("Leash::counted(").count() == 1
-            && squash(fn_body(&processor, "async fn advance(").expect("advance")).contains(
-                "DriveMode::Full=>{letleash=Leash::over(&self.lifecycle,None);session\
-                 .advance_for_drive_while(group_id,now_ms,Still::new(&leash,DriveMode::Full))\
-                 .await}"
-            ),
-        "the live plane's drive does something before it has asked its leash, reads the \
-         lifecycle apart from it, or rebinds the leash it hands its driver; or a pass of the \
-         plane's runs on no leash of its own",
+    // One leash per pass of the plane's, taken where the pass begins.
+    assert_callers(
+        "Leash::",
+        &[
+            "relay/live_sync/processor.rs: drive_due",
+            "relay/live_sync/processor.rs: drive_burst_open",
+            "relay/live_sync/processor.rs: burst_maintenance",
+        ],
+        "a pass of the live plane runs on no leash of its own",
     );
-    assert!(
-        drive
-            .find("let_pass=self.pass_under_way();")
-            .is_some_and(|pass| pass < gate),
-        "the drive must be counted as a pass before it reads the lifecycle: a settle \
-         waits for the passes under way",
+    assert_callers(
+        "self.hold(",
+        &[
+            "nostr/mls/host.rs: receive_with",
+            "nostr/mls/host.rs: try_receive",
+            "relay/catchup.rs: order",
+            "relay/live_sync/processor.rs: process_group_event",
+            "relay/live_sync/processor.rs: drain_convergence",
+            "relay/live_sync/processor.rs: drain_convergence",
+            "relay/live_sync/processor.rs: wake_retained_sends",
+            "relay/live_sync/processor.rs: order_stored",
+        ],
+        "a plane receives somewhere new",
     );
-    let stages = squash(fn_body(&processor, "fn staging(").expect("processor.rs defines staging"));
-    assert!(
-        stages == "{(self.now_ms(),self.lifecycle.get().receives())}"
-            && flat.matches(".process_event_staging(").count() == 1
-            && flat.matches(".advance_for_drive(").count() == 0
-            && flat.matches(".advance_for_drive_while(").count() == 1
-            && flat.matches(".settle_inputs_for_drive(").count() == 1
-            && flat.matches(".fold_staged(").count() == 1
-            // The come-back after an open is the one place a mode is given
-            // that the lifecycle's own answer is not: inputs only in any
-            // lifecycle, an eviction left due being the drive's alone.
-            && squash(
-                fn_body(&processor, "pub(super) async fn come_back_if_owed(&self)")
-                    .expect("processor.rs defines the come-back"),
-            )
-            .contains("self.drain_open_advance_as((self.now_ms(),DriveMode::FinishOnly)).await;")
-            && flat.matches("DriveMode::FinishOnly").count() == 2,
-        "the live plane records what it stages somewhere the lifecycle did not decide",
+    // The come-back after an open is the one place a mode is given that the
+    // lifecycle's own answer is not: the mode that only finishes, in any
+    // lifecycle.
+    assert_body(
+        &processor,
+        "pub(super) async fn come_back_if_owed(&self)",
+        "{ if self.come_back_owed.swap(false, Ordering::SeqCst) {
+            self.drain_open_advance_as(DriveMode::FinishOnly).await; } }",
+        "the come-back after an open is made in a mode that may begin a change",
     );
-    // The mode the lifecycle answered with is the one each staging call is
-    // made in: the full advance is the full mode's alone, and the plane that
-    // makes no commit advances inputs only.
-    let advance =
-        squash(fn_body(&processor, "async fn advance(").expect("processor.rs defines advance"));
-    assert!(
-        advance.contains(
-            "matchmode{DriveMode::Full=>{letleash=Leash::over(&self.lifecycle,None);session\
-             .advance_for_drive_while(group_id,now_ms,Still::new(&leash,DriveMode::Full))\
-             .await}\
-             DriveMode::FinishOnly=>session.settle_inputs_for_drive(group_id,now_ms).await,}"
-        ) && squash(fn_body(&processor, "async fn ingest(").expect("processor.rs defines ingest"))
-            .contains(
-                "letbegan=Leash::over(&self.lifecycle,None);self.circle.session()\
-                 .process_event_staging(event,now_ms,Still::new(&began,mode)).await"
-            )
-            && squash(fn_body(&processor, "async fn resolve(").expect("resolve"))
-                .contains(".fold_staged(unrecorded,false,now_ms,Still::new(&began,mode))"),
-        "a staging call of the live plane is made in a mode other than its lifecycle's",
-    );
+}
 
-    // The lifecycle itself: the full mode for the foreground alone, in both
-    // questions. A burst and a session only started receive and drive in
-    // the mode that only finishes; a pause receives what is still in flight
-    // in it and drives nothing.
-    let lifecycle = production_source(&repo_root().join("haven-core/src/relay/live_sync/drive.rs"));
-    for (question, answer) in [
-        (
-            "pub const fn receives(self)",
-            "{matchself{Self::Foreground=>DriveMode::Full,\
-             Self::Launched|Self::Burst|Self::Background=>DriveMode::FinishOnly,}}",
-        ),
-        (
-            "pub const fn drives(self)",
-            "{matchself{Self::Foreground=>Some(DriveMode::Full),\
-             Self::Launched|Self::Burst=>Some(DriveMode::FinishOnly),\
-             Self::Background=>None,}}",
-        ),
-    ] {
-        assert_eq!(
-            squash(fn_body(&lifecycle, question).expect(question)),
-            answer,
-            "{question} no longer answers the full mode for the foreground alone: a \
-             background lifecycle that stages under a record or begins a full drive is a \
-             change to this gate, the manifest and the reviews, not to one line",
-        );
-    }
-    // The publisher of what has no record asks its leash for the full mode
-    // twice: before a publish and before an authenticated resend (D1b).
-    for (signature, refused) in [
-        ("fn publish_unrecorded<'a>(", "returnunanswered;"),
-        (
-            "fn publish_authenticated<'a>(",
-            "returnAuthSendOutcome::NotSent;",
-        ),
-    ] {
-        assert!(
-            squash(fn_body(&lifecycle, signature).expect(signature)).contains(&format!(
-                "ifself.leash.mode()!=DriveMode::Full{{{refused}}}"
-            )),
-            "{signature} hands something on outside the full mode",
-        );
-    }
-    assert_eq!(
-        squash(&lifecycle).matches("DriveMode::Full").count(),
-        6,
-        "the full mode is named in the live plane's lifecycle and leash somewhere this \
-         gate does not pin",
-    );
-    // Everything that writes the lifecycle, or reads it back: a writer whose
-    // arms were swapped would put a burst in the foreground under every pin
-    // above.
+/// The full mode for the foreground alone, in both questions. A burst and a
+/// session only started receive and drive in the mode that only finishes; a
+/// pause receives what is still in flight in it and drives nothing.
+#[allow(clippy::too_many_lines)]
+fn assert_the_lifecycle_answers_for_the_foreground_alone() {
+    let lifecycle = production("haven-core/src/relay/live_sync/drive.rs");
+    let processor = production("haven-core/src/relay/live_sync/processor.rs");
+    // Everything that reads the lifecycle, or writes it: a writer whose arms
+    // were swapped would put a burst in the foreground under every other pin.
     for (source, signature, body) in [
         (
             &lifecycle,
+            "pub const fn receives(self)",
+            "{ match self { Self::Foreground => DriveMode::Full,
+                Self::Launched | Self::Burst | Self::Background => DriveMode::FinishOnly, } }",
+        ),
+        (
+            &lifecycle,
+            "pub const fn drives(self)",
+            "{ match self { Self::Foreground => Some(DriveMode::Full),
+                Self::Launched | Self::Burst => Some(DriveMode::FinishOnly),
+                Self::Background => None, } }",
+        ),
+        (
+            &lifecycle,
             "pub(super) const fn new()",
-            "{Self{state:AtomicU8::new(Lifecycle::Launchedasu8),changes:AtomicU64::new(0),}}",
+            "{ Self { state: AtomicU8::new(Lifecycle::Launched as u8),
+                changes: AtomicU64::new(0), } }",
         ),
         (
             &lifecycle,
             "pub(super) fn get(&self)",
-            "{matchself.state.load(Ordering::SeqCst){xifx==Lifecycle::Foregroundasu8=>\
-             Lifecycle::Foreground,xifx==Lifecycle::Burstasu8=>Lifecycle::Burst,\
-             xifx==Lifecycle::Backgroundasu8=>Lifecycle::Background,\
-             _=>Lifecycle::Launched,}}",
+            "{ match self.state.load(Ordering::SeqCst) {
+                x if x == Lifecycle::Foreground as u8 => Lifecycle::Foreground,
+                x if x == Lifecycle::Burst as u8 => Lifecycle::Burst,
+                x if x == Lifecycle::Background as u8 => Lifecycle::Background,
+                _ => Lifecycle::Launched, } }",
         ),
         (
             &lifecycle,
             "pub(super) fn prove_foreground(&self)",
-            "{letproven=self.state.compare_exchange(Lifecycle::Launchedasu8,\
-             Lifecycle::Foregroundasu8,Ordering::SeqCst,Ordering::SeqCst,).is_ok();\
-             ifproven{self.changes.fetch_add(1,Ordering::SeqCst);}proven}",
+            "{ self.change(Lifecycle::Launched, Lifecycle::Foreground) }",
+        ),
+        // The foreground is ended in place only for a session that is in it:
+        // a burst and a pause keep their own lifecycle.
+        (
+            &lifecycle,
+            "pub(super) fn end_foreground(&self)",
+            "{ self.change(Lifecycle::Foreground, Lifecycle::Launched); }",
+        ),
+        (
+            &lifecycle,
+            "fn change(&self, from: Lifecycle, to: Lifecycle)",
+            "{ let changed = self.state.compare_exchange(from as u8, to as u8,
+                Ordering::SeqCst, Ordering::SeqCst).is_ok();
+                if changed { self.changes.fetch_add(1, Ordering::SeqCst); } changed }",
         ),
         // Every change counts, whichever way: a pass belongs to the stretch
         // it began in, so a burst paused, a started session claimed and a
@@ -2383,109 +2459,282 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
         (
             &lifecycle,
             "pub(super) fn set(&self, lifecycle: Lifecycle)",
-            "{letwas=self.state.swap(lifecycleasu8,Ordering::SeqCst);\
-             ifwas!=lifecycleasu8{self.changes.fetch_add(1,Ordering::SeqCst);}}",
+            "{ let was = self.state.swap(lifecycle as u8, Ordering::SeqCst);
+                if was != lifecycle as u8 { self.changes.fetch_add(1, Ordering::SeqCst); } }",
         ),
         (
             &lifecycle,
             "pub(super) fn changes(&self)",
-            "{self.changes.load(Ordering::SeqCst)}",
+            "{ self.changes.load(Ordering::SeqCst) }",
         ),
-        // The one writer on the processor: it tells the session's legacy
-        // holds where the plane now stands — FIRST on the way into a
-        // lifecycle that makes no commit and LAST on the way out of one, so
-        // no legacy hold finds the lifecycle narrowed and the session not
-        // yet told.
+        // A leash is taken in the mode its lifecycle drives in and belongs to
+        // that stretch of it: it reads full only if it began full and nothing
+        // has changed since, so it can narrow and never widen, and one taken
+        // in a burst or a started session never reads full at all.
+        (
+            &lifecycle,
+            "pub(super) fn over(",
+            "{ let changes = lifecycle.changes();
+                let began = lifecycle.get().drives().map(|mode| (mode, changes));
+                Self { lifecycle, halt, began, } }",
+        ),
+        (
+            &lifecycle,
+            "pub(super) fn opening(",
+            "{ let began = Some((DriveMode::FinishOnly, lifecycle.changes()));
+                Self { lifecycle, halt, began, } }",
+        ),
+        (
+            &lifecycle,
+            "pub(super) const fn runs(&self) -> bool",
+            "{ self.began.is_some() }",
+        ),
+        (
+            &lifecycle,
+            "fn stands(&self) -> bool",
+            "{ self.began.is_some_and(|(_, at)| at == self.lifecycle.changes())
+                && !self.halt.as_ref().is_some_and(|halt| *halt.borrow()) }",
+        ),
+        (
+            &lifecycle,
+            "fn mode(&self) -> DriveMode",
+            "{ match self.began {
+                Some((DriveMode::Full, at)) if at == self.lifecycle.changes() => DriveMode::Full,
+                _ => DriveMode::FinishOnly, } }",
+        ),
         (
             &processor,
             "fn enter(&self, lifecycle: Lifecycle)",
-            "{letstanding=matchlifecycle{Lifecycle::Launched=>PlaneStanding::Launched,\
-             Lifecycle::Foreground=>PlaneStanding::Foreground,\
-             Lifecycle::Burst|Lifecycle::Background=>PlaneStanding::MakesNone,};\
-             letnarrows=standing==PlaneStanding::MakesNone;\
-             ifnarrows{self.circle.session().plane_stands(self.plane,standing);}\
-             iflifecycle!=Lifecycle::Burst{self.circle.session().burst_ends(self.plane,None);}\
-             self.lifecycle.set(lifecycle);\
-             if!narrows{self.circle.session().plane_stands(self.plane,standing);}}",
+            "{ if lifecycle != Lifecycle::Burst { self.set_burst_end(None); }
+                self.lifecycle.set(lifecycle); }",
         ),
         (
             &processor,
             "pub(super) fn note_launched(&self)",
-            "{self.enter(Lifecycle::Launched);}",
+            "{ self.enter(Lifecycle::Launched); }",
+        ),
+        // A claim enters the foreground only if the app has not left since
+        // the claim was heard, and only then is the session let go of the
+        // token it was held to.
+        (
+            &processor,
+            "pub(super) fn prove_foreground(&self, heard: u64)",
+            "{ let mut front = self.front();
+                let proven = front.departures == heard && self.lifecycle.prove_foreground();
+                if proven { front.token = None; } proven }",
         ),
         (
             &processor,
-            "pub(super) fn prove_foreground(&self)",
-            "{letproven=self.lifecycle.prove_foreground();\
-             ifproven{self.circle.session().plane_claimed(self.plane);}proven}",
+            "pub(super) fn enter_foreground(&self, heard: u64)",
+            "{ let mut front = self.front(); let in_front = front.departures == heard;
+                if in_front { front.token = None; self.set_background_burst(false); }
+                in_front }",
+        ),
+        // A caller that says the app has left holds the session to its token
+        // and ends the foreground; a burst, and the pause after it, keep the
+        // token the burst was opened with or the one of no end.
+        (
+            &processor,
+            "pub(super) fn leave_front(&self, epoch: u64)",
+            "{ let mut front = self.front(); front.departures += 1;
+                let of_a_burst = matches!(self.lifecycle.get(),
+                    Lifecycle::Burst | Lifecycle::Background);
+                front.token = Some(if of_a_burst && front.token != Some(epoch) { u64::MAX }
+                    else { epoch });
+                self.lifecycle.end_foreground(); }",
+        ),
+        (
+            &processor,
+            "pub(super) fn set_burst_token(&self, token: Option<u64>)",
+            "{ self.front().token = token; }",
+        ),
+        (
+            &processor,
+            "pub(super) fn burst_token(&self)",
+            "{ self.front().token }",
+        ),
+        (
+            &processor,
+            "pub(super) fn departures(&self)",
+            "{ self.front().departures }",
+        ),
+        (
+            &processor,
+            "fn front(&self)",
+            "{ self.front.lock().unwrap_or_else(PoisonError::into_inner) }",
+        ),
+        (
+            &processor,
+            "struct Front",
+            "{ token: Option<u64>, departures: u64, }",
         ),
         (
             &processor,
             "pub(super) fn leave_foreground(&self)",
-            "{self.enter(Lifecycle::Background);\
-             self.forget_what_only_the_foreground_does();}",
+            "{ self.enter(Lifecycle::Background);
+                self.forget_what_only_the_foreground_does(); }",
         ),
         (
             &processor,
             "pub(super) fn set_background_burst(&self, background: bool)",
-            "{self.enter(ifbackground{Lifecycle::Burst}else{Lifecycle::Foreground});\
-             ifbackground{self.forget_what_only_the_foreground_does();}}",
+            "{ self.enter(if background { Lifecycle::Burst } else { Lifecycle::Foreground });
+                if background { self.forget_what_only_the_foreground_does(); } }",
         ),
     ] {
-        assert_eq!(
-            squash(fn_body(source, signature).expect(signature)),
+        assert_body(
+            source,
+            signature,
             body,
-            "{signature} writes or reads the session's lifecycle differently",
+            "the session's lifecycle is read or written differently: a background lifecycle \
+             that begins a change is a change to this gate, the manifest and the reviews, \
+             not to one line",
         );
     }
     assert_eq!(
         (
-            flat.matches("self.lifecycle.set(").count(),
-            flat.matches("self.enter(").count(),
-            flat.matches("self.lifecycle.prove_foreground()").count(),
             squash(&lifecycle).matches("self.state.").count(),
-            flat.matches(".plane_stands(").count() + flat.matches(".plane_claimed(").count(),
+            squash(&lifecycle).matches("began").count(),
         ),
-        (1, 3, 1, 3, 4),
-        "the session's lifecycle is written from somewhere this gate does not pin, or the \
-         session's legacy holds are told of it from somewhere else",
+        (3, 8),
+        "the lifecycle's state, or what a leash began in, is read or written past the \
+         functions pinned here",
     );
-    // The writers, and the drive, are the SESSION's: each can put a
-    // processor in the foreground, or drive one, with no claim, so none is
-    // callable from outside `live_sync` in a shipped build, and across every
-    // scanned tree each is called where this gate names and nowhere else.
-    // The one way in from outside is the test seam, which no shipped build
-    // has.
-    let writers = [
-        ("note_launched", "pub(super) fn note_launched(&self)"),
-        ("prove_foreground", "pub(super) fn prove_foreground(&self)"),
-        ("leave_foreground", "pub(super) fn leave_foreground(&self)"),
+    // The token and the count of departures are written in the functions
+    // pinned above and nowhere else.
+    let squashed = squash(&processor);
+    assert_eq!(
+        [
+            "front.departures+=1",
+            "front.token=",
+            "self.front()",
+            "self.front.lock()",
+            "self.lifecycle.prove_foreground()",
+            "self.lifecycle.end_foreground()",
+            "self.change(",
+        ]
+        .map(|written| squashed.matches(written).count()
+            + squash(&lifecycle).matches(written).count()),
+        [1, 3, 6, 1, 1, 1, 2],
+        "what the session is held to outside the foreground is written somewhere new",
+    );
+    // The writers, and the drive, are the SESSION's: each can put a processor
+    // in the foreground, or drive one, with no claim, so none is callable from
+    // outside `live_sync` in a shipped build, and each is called where this
+    // gate names and nowhere else. The one way in from outside is the test
+    // seam, which no shipped build has.
+    let session = "relay/live_sync/session.rs";
+    for (writer, declared, called) in [
+        (
+            "note_launched",
+            "pub(super) fn note_launched(&self)",
+            &["session.rs: begin_started"] as &[&str],
+        ),
+        (
+            "prove_foreground",
+            "pub(super) fn prove_foreground(&self, heard: u64)",
+            &["processor.rs: prove_foreground", "session.rs: take_claim"],
+        ),
+        (
+            "leave_foreground",
+            "pub(super) fn leave_foreground(&self)",
+            &[
+                "session.rs: stop_within",
+                "session.rs: repause",
+                "session.rs: pause_locked",
+            ],
+        ),
         (
             "set_background_burst",
             "pub(super) fn set_background_burst(&self, background: bool)",
+            &["processor.rs: enter_foreground", "session.rs: enter_burst"],
         ),
-        ("request_drive", "pub(super) fn request_drive(&self)"),
-        ("drive_due", "pub(super) async fn drive_due(&self)"),
-    ];
-    let root = repo_root().to_string_lossy().replace('\\', "/");
-    let mut called: Vec<(String, &str, usize)> = Vec::new();
-    for (writer, declared) in writers {
+        // A drive is asked for by what a receive left to send, by a network's
+        // return in a lifecycle that drives on a timer, by a pass that was cut
+        // short or had a change taken, by a start, an open, a claim, a health
+        // tick, and by each way a circle's coverage completes, which is when
+        // an eviction left due may first be made.
+        (
+            "request_drive",
+            "pub(super) fn request_drive(&self)",
+            &[
+                "processor.rs: take_in",
+                "processor.rs: network_back",
+                "processor.rs: drive_due",
+                "session.rs: cover",
+                "session.rs: start_in",
+                "session.rs: begin_started",
+                "session.rs: serve_the_foreground",
+                "session.rs: resume_burst",
+                "session.rs: maintain_subscription_health",
+                "session.rs: release_silent_relays",
+                "supervisor.rs: anchor_end_of_stored_events",
+            ],
+        ),
+        (
+            "drive_due",
+            "pub(super) async fn drive_due(&self)",
+            &["session.rs: drive_once"],
+        ),
+    ] {
         assert!(
             processor.contains(declared)
                 && processor.matches(&format!("fn {writer}(")).count() == 2,
             "`{writer}` is callable from outside the live-sync module, or declared \
              somewhere but on the processor and its test seam",
         );
-        for file in scanned_sources() {
-            let name = file.to_string_lossy().replace('\\', "/");
-            let name = name.trim_start_matches(&format!("{root}/")).to_owned();
-            let calls = squash(&production_source(&file))
-                .matches(&format!(".{writer}("))
-                .count();
-            if calls > 0 {
-                called.push((name, writer, calls));
-            }
-        }
+        let called: Vec<String> = called
+            .iter()
+            .map(|site| format!("relay/live_sync/{site}"))
+            .collect();
+        assert_callers(
+            &format!(".{writer}("),
+            &called.iter().map(String::as_str).collect::<Vec<_>>(),
+            "a writer of the session's lifecycle, or its drive, is called from somewhere \
+             this gate does not name",
+        );
+    }
+    // What holds the session outside the foreground is written by the session
+    // alone, for its caller, and the bridge is the one that says the app has
+    // left.
+    for (token, called) in [
+        (
+            ".leave_front(",
+            &[
+                "relay/live_sync/session.rs: leave_front",
+                "haven/rust_builder/src/api.rs: leave_front",
+                "haven/rust_builder/src/api.rs: session_to_pause",
+                "haven/rust_builder/src/api.rs: start_session_as",
+            ] as &[&str],
+        ),
+        (
+            ".enter_foreground(",
+            &["relay/live_sync/session.rs: enter_burst"],
+        ),
+        (
+            ".set_burst_token(",
+            &["relay/live_sync/session.rs: enter_burst"],
+        ),
+        (
+            ".burst_token()",
+            &[
+                "relay/live_sync/processor.rs: finishing",
+                "relay/live_sync/session.rs: start_in",
+            ],
+        ),
+        (
+            ".departures()",
+            &[
+                "relay/live_sync/session.rs: hear",
+                "relay/live_sync/session.rs: still_asked",
+            ],
+        ),
+    ] {
+        assert_callers(
+            token,
+            called,
+            "what holds the session outside the foreground is read or written from \
+             somewhere this gate does not name",
+        );
     }
     let seam = processor
         .find("pub const fn for_test(&self) -> SessionsPart<'_>")
@@ -2501,465 +2750,320 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
                 == 1,
         "the session's part of the processor is handed out in a shipped build",
     );
+    // The foreground kind is made in one place, from a claim and the count of
+    // departures read as the claim is heard; every other use reads it.
+    assert_callers(
+        "BurstKind::Foreground",
+        &[
+            &format!("{session}: hear"),
+            &format!("{session}: take_claim"),
+            &format!("{session}: still_asked"),
+            &format!("{session}: enter_burst"),
+            &format!("{session}: resume_burst"),
+            &format!("{session}: issues_inbox"),
+        ],
+        "the foreground kind of a burst is named somewhere new",
+    );
     assert_eq!(
-        called,
-        // In the processor: the test seam's own hand-on of each, the
-        // lifecycle cell's compare-and-swap, the worker's request for a
-        // drive once it has staged something, and a network return's, at most
-        // once a minute and only in a lifecycle that drives on a timer
-        // (`network_back`). In the session: the start's
-        // tail; the one place a claim is taken; a stop, a pause and a failed
-        // open; the one open; the seven who ask for a drive — a start, a start
-        // into a burst, a session served as the foreground's, a background
-        // open, a health tick whose claim promoted nothing, and a release of
-        // relays silent past `EOSE_WAIT` or a narrowing to the relays that
-        // took a REQ connected, either completing a circle's coverage as an
-        // `EOSE` does; and the drive task. In
-        // the worker: the drive asked for once every relay of a group
-        // subscription has sent its end of stored events, which is when an
-        // eviction left due may first be staged.
-        [
-            ("processor.rs", "note_launched", 1),
-            ("session.rs", "note_launched", 1),
-            ("processor.rs", "prove_foreground", 2),
-            ("session.rs", "prove_foreground", 1),
-            ("processor.rs", "leave_foreground", 1),
-            ("session.rs", "leave_foreground", 3),
-            ("processor.rs", "set_background_burst", 1),
-            ("session.rs", "set_background_burst", 1),
-            ("processor.rs", "request_drive", 3),
-            ("session.rs", "request_drive", 7),
-            ("supervisor.rs", "request_drive", 1),
-            ("processor.rs", "drive_due", 1),
-            ("session.rs", "drive_due", 1),
-        ]
-        .map(|(file, writer, calls)| {
-            (
-                format!("haven-core/src/relay/live_sync/{file}"),
-                writer,
-                calls,
-            )
-        }),
-        "a writer of the session's lifecycle, or its drive, is called from somewhere this \
-         gate does not name",
+        squash(&production("haven-core/src/relay/live_sync/session.rs"))
+            .matches("BurstKind::Foreground{heard:")
+            .count(),
+        1,
+        "the foreground kind of a burst is made somewhere but where a claim is heard",
     );
-    // A leash is taken in the mode its lifecycle drives in and belongs to
-    // that stretch of it: it reads full only if it began full and nothing
-    // has changed since, so it can narrow and never widen, and one taken in
-    // a burst or a started session never reads full at all. Once its
-    // lifecycle has changed the pass takes no relay and has no budget left
-    // (`ModeSource::stands`, pinned with the driver below); what has no
-    // record is published only while it reads full; and the attempt of a
-    // queued change reads it before each circle's advance.
-    let leash = squash(&lifecycle);
-    assert!(
-        leash.contains(
-            "implModeSourceforLeash<'_>{fnmode(&self)->DriveMode{matchself.began{\
-             Some((DriveMode::Full,at))ifat==self.lifecycle.changes()=>DriveMode::Full,\
-             _=>DriveMode::FinishOnly,}}\
-             fnstands(&self)->bool{self.began.is_some_and(|(_,at)|at==self.lifecycle.changes())}\
-             fnin_flight(&self)->Option<&InFlight>{self.in_flight}}"
-        ) && leash.contains(
-            "pub(super)fnover(lifecycle:&'aLifecycleCell,halt:Option<watch::Receiver<bool>>)->Self{\
-             letchanges=lifecycle.changes();\
-             letbegan=lifecycle.get().drives().map(|mode|(mode,changes));\
-             Self{lifecycle,halt,in_flight:None,began,}}"
-        ) && leash.contains("pub(super)constfnruns(&self)->bool{self.began.is_some()}")
-            && leash.contains(
-                "asyncfntake(&self,target:&str)->Option<Taken>{\
-                 if!self.leash.stands(){returnNone;}"
-            )
-            && leash.contains("taken.filter(|_|self.leash.stands())")
-            && leash
-                .matches("ifself.leash.mode()!=DriveMode::Full{returnunanswered;}")
-                .count()
-                == 1
-            && leash
-                .matches("ifself.leash.mode()!=DriveMode::Full{returnAuthSendOutcome::NotSent;}")
-                .count()
-                == 1
-            && leash.matches("began").count() == 6
-            && drive.contains(
-                "letleash=Leash::counted(&self.lifecycle,&self.in_flight,self.halt.clone());"
-            )
-            && drive.contains("mode:&leash,")
-            && drive.contains("self.attempt_queued_changes(clock.now_ms(),&leash).await;"),
-        "a pass under way when its lifecycle changes still takes a relay or publishes what \
-         has no record, or a leash can widen",
-    );
-    // And the driver gives a pass that no longer stands no budget: no
-    // confirm of a stored acknowledgement and no call is begun by it.
-    let fanout = production_source(&repo_root().join("haven-core/src/relay/fanout.rs"));
-    let drive_one_row =
-        squash(fn_body(&fanout, "async fn drive<T: FanoutSend + ?Sized>(").expect("fanout drive"));
-    assert!(
-        squash(fn_body(&fanout, "fn budget(").expect("fanout.rs defines budget"))
-            == "{ifmode.stands(){deadline_ms}else{Some(0)}}"
-            && squash(&fanout).contains("fnstands(&self)->bool{true}")
-            && drive_one_row.matches("budget(mode,deadline_ms)").count() == 3
-            && drive_one_row
-                .matches(
-                    "send_what_is_due(circle,transport,clock,deadline_ms,mode,before,&mutfanout,)"
-                )
-                .count()
-                == 1
-            // Three times through `budget`, twice as a step's field name,
-            // and once raw: the calls already out keep their wake's end.
-            && drive_one_row.matches("deadline_ms").count() == 6
-            // Each step carries where its mode was read, for the act it
-            // decides on to read again with the engine held.
-            && drive_one_row.matches("source:mode,").count() == 2,
-        "a step of the drive reads the wake's end past the pass's standing: a pass that \
-         outlived its lifecycle would begin a confirm or a call",
-    );
-    // No act that may not outlive the lifecycle it was decided under is made
-    // on a mode read before the wait for the engine: the bound, a confirm, a
-    // rollback and a Welcome's hand-over each read it again with the engine
-    // held, and are not made when it no longer holds.
-    let fanout_flat = squash(&fanout);
-    let session_flat = squash(&production_source(
-        &repo_root().join("haven-core/src/nostr/mls/manager.rs"),
-    ));
-    let settle = squash(fn_body(&fanout, "async fn settle(").expect("fanout.rs defines settle"));
-    assert!(
-        fanout_flat.contains(
-            "pub(crate)fnholds(&self)->bool{self.source.stands()&&self.source.mode()==self.decided}"
-        ) && settle.contains("letstill=Still::new(step.source,mode);")
-            && settle.contains(
-                "ifat_its_bound&&!end_untaken_targets(session,fanout,clock,still).await?{\
-                 returnOk(Settled::Inert);}"
-            )
-            && squash(
-                fn_body(&fanout, "async fn end_untaken_targets(")
-                    .expect("fanout.rs defines end_untaken_targets"),
-            )
-            .contains("if!session.put_fanout_while(fanout,still).await?{returnOk(false);}")
-            && settle.contains(
-                "letSome(resolution)=circle.confirm_fanout(fanout,clock.now_ms(),mode,still)\
-                 .awaitelse{returnOk(Settled::Inert);};"
-            )
-            && settle.contains(
-                "letSome(resolution)=circle.roll_back_fanout(fanout,clock.now_ms(),still)\
-                 .awaitelse{returnOk(Settled::Inert);};"
-            )
-            && settle.contains(
-                "letSome(handed)=session.hand_over_welcomes(fanout,clock.now_ms(),still)\
-                 .await?else{returnOk(Settled::Inert);};"
-            )
-            && session_flat.matches("if!still.holds(){").count() == 5
-            && [
-                "pub(crate) async fn put_fanout_while(",
-                "pub(crate) async fn confirm_fanout(",
-                "pub(crate) async fn roll_back_fanout(",
-                "pub(crate) async fn hand_over_welcomes(",
-                "pub(crate) async fn advance_for_drive_while(",
-            ]
-            .iter()
-            .all(|entry| {
-                let body = squash(
-                    fn_body(
-                        &production_source(
-                            &repo_root().join("haven-core/src/nostr/mls/manager.rs"),
-                        ),
-                        entry,
-                    )
-                    .unwrap_or_else(|| panic!("manager.rs defines {entry}")),
-                );
-                // Held first — the engine, or the session's lock — then read.
-                body.find("self.engine().await")
-                    .or_else(|| body.find("self.reading().await"))
-                    .zip(body.find("if!still.holds(){"))
-                    .is_some_and(|(held, read)| held < read)
-            }),
-        "an act of a pass is made on a mode read before it waited for the engine: a \
-         rollback, the bound, a confirm, a Welcome's hand-over or a full advance could be \
-         made behind a pause",
-    );
-    // What a hold hands back for the drive is kept only while the foreground
-    // it began under stands, read under the lock the end of the foreground
-    // clears under.
-    let resolve =
-        squash(fn_body(&processor, "async fn resolve(").expect("processor.rs defines resolve"));
-    assert!(
-        resolve.find("letbegan=Leash::over(&self.lifecycle,None);") < resolve.find(".fold_staged(")
-            && resolve.contains("self.keep_for_the_drive(&began,handed_back.proposals);")
-            && squash(fn_body(&processor, "fn keep_for_the_drive(").expect("keep_for_the_drive"))
-                == "{letmutkept=self.unrecorded.lock().unwrap_or_else(PoisonError::into_inner);\
-                  ifbegan.mode()==DriveMode::Full{kept.extend(proposals);}}"
-            && flat.matches("self.unrecorded.lock()").count() == 3,
-        "a proposal handed back after the foreground ended is kept for a later one, or \
-         something else writes what is kept for the drive",
-    );
-    let attempt = squash(
-        fn_body(&processor, "async fn attempt_queued_changes(")
-            .expect("processor.rs defines attempt_queued_changes"),
-    );
-    assert!(
-        attempt.find("ifpass.mode()!=DriveMode::Full{break;}")
-            < attempt.find(".drain_convergence("),
-        "a queued change is attempted without the pass's mode being read first",
-    );
+}
 
-    // Who runs a drive, who asks for one, and who claims the foreground.
-    let core = production_source(&repo_root().join("haven-core/src/relay/live_sync/session.rs"));
-    let core_flat = squash(&core);
-    assert_eq!(
+/// The foreground is entered on a caller's claim and on nothing else: by a
+/// session that was only started, by the health tick, and by a foreground
+/// open, each behind `Claim::Foreground`.
+#[allow(clippy::too_many_lines)]
+fn assert_the_foreground_is_entered_on_a_claim_alone() {
+    let core = production("haven-core/src/relay/live_sync/session.rs");
+    for (signature, body, why) in [
         (
-            core_flat.matches(".drive_due()").count(),
-            squash(fn_body(&core, "async fn drive_once(").expect("session.rs defines drive_once"))
-                .matches(".drive_due()")
-                .count(),
-            core_flat.matches("drive_once(").count(),
-            squash(fn_body(&core, "async fn run_drive(").expect("session.rs defines run_drive"))
-                .matches("drive_once(&processor)")
-                .count(),
-            core_flat.matches("run_drive(").count(),
-            squash(fn_body(&core, "fn spawn_supervisor(").expect("spawn_supervisor"))
-                .matches("tokio::spawn(run_drive(")
-                .count(),
+            "fn take_claim(",
+            "{ matches!(claimed, Some(BurstKind::Foreground { heard })
+                if !self.shutdown.load(Ordering::Acquire)
+                    && self.processor.prove_foreground(heard)) }",
+            "a claim is taken without the claim, or behind a stop",
         ),
-        (1, 1, 2, 1, 2, 1),
-        "a drive is run from somewhere other than the session's one drive task",
-    );
-    let resume =
-        squash(fn_body(&core, "async fn resume_burst(").expect("session.rs defines resume_burst"));
+        // Nothing in it waits: it runs under the lifecycle lock, which a pause
+        // and a stop take first.
+        (
+            "fn serve_the_foreground(",
+            "{ self.processor.owe_negentropy(); self.processor.owe_parked_retry();
+                self.processor.request_drive(); }",
+            "a session that has become the foreground's is not served as one, or it \
+             publishes under the lifecycle lock",
+        ),
+        (
+            "pub async fn claim_foreground(",
+            "{ let claimed = self.hear(claim); let _lifecycle = self.lifecycle.lock().await;
+                if self.take_claim(claimed) { self.serve_the_foreground(); } }",
+            "a claim is taken outside the lifecycle lock, or heard only once it is held: \
+             the app may leave while the entry waits for it",
+        ),
+        // A claim is heard with the count of departures read at that moment,
+        // so one the app has left since enters nothing.
+        (
+            "fn hear(",
+            "{ (claim == Claim::Foreground).then(|| BurstKind::Foreground {
+                heard: self.processor.departures(), }) }",
+            "the foreground kind of an open is made without a claim",
+        ),
+        (
+            "pub fn leave_front(",
+            "{ self.processor.leave_front(epoch); }",
+            "the session is told the app has left by something other than its caller's token",
+        ),
+        (
+            "fn still_asked(",
+            "{ match kind { BurstKind::Foreground { heard }
+                    if self.processor.departures() != heard => {
+                        Err(LiveSyncError::NotForeground) }
+                _ => Ok(()), } }",
+            "a foreground open goes on for an app that has left since it was asked",
+        ),
+        (
+            "pub async fn resume_after_background(",
+            "{ let Some(kind) = self.hear(claim) else {
+                    return Err(LiveSyncError::NotForeground); };
+                let lifecycle = self.lifecycle.lock().await;
+                self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None).await }",
+            "the foreground re-anchor is made for a caller that claimed nothing, or touches \
+             the session before it has refused one",
+        ),
+        // Refused before the lock for a caller that claims nothing; then ONE
+        // acquisition covers the read of the pause, the pause a live session
+        // needs before its sockets may be rebuilt, and the foreground open —
+        // so nothing slips between them — and the network is said to be back
+        // only once that open has succeeded.
+        (
+            "pub async fn reconnect_after_network_change(",
+            "{ let Some(kind) = self.hear(claim) else {
+                    return Err(LiveSyncError::NotForeground); };
+                let lifecycle = self.lifecycle.lock().await;
+                self.still_asked(kind)?;
+                log::info!(\"[live_sync] the network changed: re-dialling every live socket\");
+                if !self.paused.load(Ordering::Acquire) { self.pause_locked(&lifecycle).await?; }
+                self.circle.host().send_pool().close_when_idle(CloseUntil::Closed).await;
+                self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None).await?;
+                self.repair.note_network_back(); Ok(()) }",
+            "the network change is made for a caller that claimed nothing, touches the \
+             session before it has refused one, re-dials without a pause or over a send \
+             pool still open, lets go of the lock between its pause and its open, or says \
+             the network is back before the open succeeded",
+        ),
+    ] {
+        assert_body(&core, signature, body, why);
+    }
+    let session = |sites: &[&str]| -> Vec<String> {
+        sites
+            .iter()
+            .map(|site| format!("relay/live_sync/session.rs: {site}"))
+            .collect()
+    };
+    for (call, from) in [
+        (
+            ".take_claim(",
+            session(&["claim_foreground", "maintain_subscription_health"]),
+        ),
+        (
+            ".serve_the_foreground(",
+            session(&[
+                "claim_foreground",
+                "resume_burst",
+                "maintain_subscription_health",
+            ]),
+        ),
+        (".owe_negentropy(", session(&["serve_the_foreground"])),
+        (".owe_parked_retry(", session(&["serve_the_foreground"])),
+        (
+            ".hear(",
+            session(&[
+                "claim_foreground",
+                "resume_after_background",
+                "reconnect_after_network_change",
+                "maintain_subscription_health",
+            ]),
+        ),
+        (
+            ".still_asked(",
+            session(&["reconnect_after_network_change", "resume_burst"]),
+        ),
+        (
+            ".resume_burst(",
+            session(&[
+                "resume_after_background",
+                "reconnect_after_network_change",
+                "open_background_burst",
+                "open_background_burst_within",
+                "maintain_subscription_health",
+            ]),
+        ),
+        // Every other reading of a claim compares one: the only place that
+        // makes one is the bridge's, from its caller's flag.
+        (
+            "Claim::Foreground",
+            [
+                vec!["haven/rust_builder/src/api.rs: foreground_claim".to_owned()],
+                session(&["hear"]),
+            ]
+            .concat(),
+        ),
+    ] {
+        assert_callers(
+            call,
+            &from.iter().map(String::as_str).collect::<Vec<_>>(),
+            "the foreground is claimed, entered or served somewhere this gate does not name",
+        );
+    }
+
     let health = squash(
         fn_body(&core, "pub async fn maintain_subscription_health(")
             .expect("session.rs defines maintain_subscription_health"),
     );
-    let take_claim =
-        squash(fn_body(&core, "fn take_claim(").expect("session.rs defines take_claim"));
-    let serve = squash(
-        fn_body(&core, "fn serve_the_foreground(")
-            .expect("session.rs defines serve_the_foreground"),
-    );
-    let start = squash(fn_body(&core, "async fn start_in(").expect("session.rs defines start_in"));
-    let begin =
-        squash(fn_body(&core, "fn begin_started(").expect("session.rs defines begin_started"));
-    // The release's own body: the method hands it to the free function the
-    // repair task and a burst's wait share.
-    let release = squash(
-        fn_body(&core, "async fn release_silent_relays(\n")
-            .expect("session.rs defines release_silent_relays"),
-    );
-    // A narrowing to the relays that took a REQ connected, when every one of
-    // them had already answered: no later `EOSE` asks for that drive.
-    let cover = squash(fn_body(&core, "async fn cover(").expect("session.rs defines cover"));
-    assert_eq!(
-        (
-            core_flat.matches(".request_drive()").count(),
-            release.matches(".request_drive()").count(),
-            cover.matches(".request_drive()").count(),
-            begin.matches(".request_drive()").count(),
-            serve.matches(".request_drive()").count(),
-            resume.matches(".request_drive()").count(),
-            health.matches(".request_drive()").count(),
-            start.matches(".request_drive()").count(),
-            core_flat.matches(".prove_foreground()").count(),
-            take_claim.matches(".prove_foreground()").count(),
-            core_flat.matches(".set_background_burst(").count(),
-        ),
-        (7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1),
-        "a drive is asked for, or the foreground entered, somewhere this gate does not \
-         name",
-    );
-    // The foreground is entered on a caller's claim and on nothing else. The
-    // three ways in, each behind `Claim::Foreground`:
-    //
-    // 1. a session that was only started, by the claim its caller makes once
-    //    the start has returned — and never one a stop has overtaken. The
-    //    claim that promotes is served as the foreground's, once: a circle
-    //    that can no longer move is named, and a drive is asked for;
-    assert_eq!(
-        take_claim,
-        "{claim==Claim::Foreground&&!self.shutdown.load(Ordering::Acquire)\
-         &&self.processor.prove_foreground()}",
-        "a claim is taken without the claim, or behind a stop",
-    );
-    // Nothing in it waits: it runs under the lifecycle lock, which a pause
-    // and a stop take first. The publishes it owes are the drive's to make,
-    // and so is the entry's one NIP-77 pass, owed here and nowhere else.
-    assert_eq!(
-        core_flat.matches(".owe_negentropy()").count(),
-        1,
-        "a NIP-77 pass is owed somewhere other than a foreground entry",
-    );
-    assert_eq!(
-        serve, "{self.processor.owe_negentropy();self.processor.request_drive();}",
-        "a session that has become the foreground's is not served as one: no drive is asked \
-         for — or it publishes under the lifecycle lock",
-    );
-    assert_eq!(
-        (
-            core_flat.matches("self.take_claim(claim)").count(),
-            core_flat.matches("self.serve_the_foreground()").count(),
-            squash(fn_body(&core, "pub async fn claim_foreground(").expect("claim_foreground")),
-        ),
-        (
-            2,
-            3,
-            "{let_lifecycle=self.lifecycle.lock().await;\
-             ifself.take_claim(claim){self.serve_the_foreground();}}"
-                .to_owned(),
-        ),
-        "a claim is taken somewhere other than the claim's own entry and the health tick, \
-         or outside the lifecycle lock, or a session is served as the foreground's with no \
-         claim behind it",
-    );
-    // 2. the health tick, for the session and for its drive: a tick whose
-    //    claim promoted nothing asks for a drive and nothing more;
     assert!(
         health.contains(
-            "ifself.take_claim(claim){self.serve_the_foreground();}\
-             elseifclaim==Claim::Foreground{self.processor.request_drive();}drop(lifecycle);"
+            "ifself.take_claim(claimed){self.serve_the_foreground();}\
+             elseifclaimed.is_some(){self.processor.request_drive();}drop(lifecycle);"
         ),
         "the health tick enters the foreground, or asks for a drive, without its \
          caller's claim",
     );
-    // 3. a foreground open, whose kind exists only for a caller that claims:
-    //    nothing names it but the one constructor and the open's own reads.
-    assert_eq!(
-        (
-            squash(fn_body(&core, "const fn claimed(").expect("BurstKind::claimed")),
-            core_flat.matches("BurstKind::claimed(claim)").count(),
-            core_flat.matches("Self::Foreground").count(),
-            core_flat.matches("BurstKind::Background,").count(),
-            core_flat.matches("self.resume_burst(").count(),
-        ),
-        (
-            "{matchclaim{Claim::Foreground=>Some(Self::Foreground),Claim::Nothing=>None,}}"
-                .to_owned(),
-            // The re-anchor, the network change, and the health tick's two.
-            4,
-            1,
-            // The two background opens, a start into a burst entering it, and
-            // that start's read of the inbox fold.
-            4,
-            // The re-anchor, the network change, the two background opens and
-            // the health tick's two.
-            6,
-        ),
-        "the foreground kind of an open is made without a claim, or an open has a \
-         caller this gate does not name",
-    );
-    // The third reading of a claim's kind opens nothing: the health tick moves a
-    // circle onto its routing only for a caller that claims the foreground, under
-    // the acquisition that has read the pause, never ahead of its probe.
-    let follow =
-        "ifBurstKind::claimed(claim).is_some(){self.repair_plane().follow_routing_locked().await;}";
-    assert!(
-        health.matches(follow).count() == 1
-            && health
-                .find(
-                    "letlifecycle=self.lifecycle.lock().await;\
-                     ifself.paused.load(Ordering::Acquire){returnOk(SubscriptionHealthOutcome::paused());}"
-                )
-                .zip(health.find(follow))
-                .is_some_and(|(read, followed)| read < followed)
-            && !health.contains("self.follow_routing()"),
-        "the routing is followed by a health tick whose caller claims nothing, outside \
-         the lock a pause takes, or ahead of the probe",
-    );
-    // The burst opens: the old one gives no budget; the one that carries the
-    // caller's measured budget measures it from the call and sets it as the
-    // burst is entered, under the lock — a pause holding the lock first
-    // writes a lifecycle that would clear it.
-    assert_eq!(
-        (
-            squash(fn_body(&core, "pub async fn open_background_burst(").expect("open")),
-            squash(fn_body(&core, "pub async fn open_background_burst_within(").expect("within")),
-            squash(fn_body(&core, "fn enter_burst(").expect("enter_burst"))
-                .starts_with("{self.processor.set_burst_end(ends);"),
-            core_flat.matches("set_burst_end(").count(),
-        ),
-        (
-            "{letlifecycle=self.lifecycle.lock().await;\
-             self.resume_burst(&lifecycle,BurstKind::Background,INBOX_BURSTS_PER_REQ,None,).await}"
-                .to_owned(),
-            "{letends=self.processor.burst_end(Some(budget_ms));\
-             letlifecycle=self.lifecycle.lock().await;\
-             self.resume_burst(&lifecycle,BurstKind::Background,INBOX_BURSTS_PER_REQ,ends,).await}"
-                .to_owned(),
-            true,
-            1,
-        ),
-        "a background open is made other than as a burst, with another burst's budget, or \
-         with its budget set outside the lock",
-    );
-    assert_eq!(
-        squash(
-            fn_body(&core, "pub async fn resume_after_background(")
-                .expect("session.rs defines resume_after_background")
-        ),
-        "{letSome(kind)=BurstKind::claimed(claim)else{returnErr(LiveSyncError::NotForeground);};\
-         letlifecycle=self.lifecycle.lock().await;\
-         self.resume_burst(&lifecycle,kind,INBOX_BURSTS_PER_REQ,None).await}",
-        "the foreground re-anchor is made for a caller that claimed nothing, or touches \
-         the session before it has refused one",
-    );
-    // The network change: refused before the lock for a caller that claims
-    // nothing; then ONE acquisition covers the read of the pause, the pause
-    // a live session needs before its sockets may be rebuilt, and the
-    // foreground open — so nothing slips between them — and the network is
-    // said to be back only once that open has succeeded.
-    assert_eq!(
-        squash(
-            fn_body(&core, "pub async fn reconnect_after_network_change(")
-                .expect("session.rs defines reconnect_after_network_change")
-        ),
-        "{letSome(kind)=BurstKind::claimed(claim)else{returnErr(LiveSyncError::NotForeground);};\
-         letlifecycle=self.lifecycle.lock().await;\
-         log::info!(\"[live_sync]thenetworkchanged:re-diallingeverylivesocket\");\
-         if!self.paused.load(Ordering::Acquire){self.pause_locked(&lifecycle).await?;}\
-         self.resume_burst(&lifecycle,kind,INBOX_BURSTS_PER_REQ,None).await?;\
-         self.repair.note_network_back();Ok(())}",
-        "the network change is made for a caller that claimed nothing, touches the session \
-         before it has refused one, re-dials without a pause, lets go of the lock between \
-         its pause and its open, or says the network is back before the open succeeded",
-    );
     assert!(
         health.contains(
-            "matchBurstKind::claimed(claim){Some(kind)=>{self.resume_burst(&lifecycle,kind,\
-             INBOX_BURSTS_PER_REQ,None).await?;HealthAction::Resubscribed}\
+            "matchclaimed{Some(kind)=>{self.resume_burst(&lifecycle,kind,\
+             INBOX_BURSTS_PER_REQ,None,None).await?;HealthAction::Resubscribed}\
              None=>HealthAction::AwaitingForeground,}"
         ),
         "the health tick's whole-session repair is made without its caller's claim, or \
          reports a health it did not find",
     );
+    // The health tick moves a circle onto its routing only for a caller that
+    // claims the foreground, under the acquisition that has read the pause,
+    // never ahead of its probe.
+    let paused =
+        "ifself.paused.load(Ordering::Acquire){returnOk(SubscriptionHealthOutcome::paused());}";
+    let locked = health
+        .find(&format!(
+            "letlifecycle=self.lifecycle.lock().await;{paused}"
+        ))
+        .expect("the health tick reads the pause again under the lock");
+    let follow = "ifclaimed.is_some(){self.repair_plane().follow_routing_locked().await;}";
+    assert!(
+        health.matches(follow).count() == 1
+            && health
+                .find(follow)
+                .is_some_and(|followed| locked < followed)
+            && health
+                .find("self.take_claim(claimed)")
+                .is_some_and(|claimed| locked < claimed)
+            // Heard once, before the lock: an app that left while the tick
+            // waited for it enters nothing.
+            && health.matches("self.hear(claim)").count() == 1
+            && health
+                .find("letclaimed=self.hear(claim);")
+                .is_some_and(|heard| heard < locked)
+            && health.matches("self.lifecycle.lock().await").count() == 1
+            && !health.contains("self.follow_routing()"),
+        "the health tick claims the foreground, or follows the routing, for a paused \
+         session, for a caller that claims nothing, or outside the lock a pause takes",
+    );
+}
+
+/// The opens, the start, the pause and the stop: each leaves the lifecycle it
+/// was given, set where the next event will read it.
+#[allow(clippy::too_many_lines)]
+fn assert_an_open_and_a_start_enter_only_what_they_were_given() {
+    let core = production("haven-core/src/relay/live_sync/session.rs");
+    for (signature, body, why) in [
+        // The burst opens: the old one gives no budget; the one that carries
+        // the caller's measured budget measures it from the call and sets it
+        // as the burst is entered, under the lock — a pause holding the lock
+        // first writes a lifecycle that would clear it.
+        (
+            "pub async fn open_background_burst(",
+            "{ let lifecycle = self.lifecycle.lock().await;
+                self.resume_burst(&lifecycle, BurstKind::Background, INBOX_BURSTS_PER_REQ,
+                    None, None,).await }",
+            "a background open is made other than as a burst",
+        ),
+        (
+            "pub async fn open_background_burst_within(",
+            "{ let ends = self.processor.burst_end(Some(budget_ms));
+                let lifecycle = self.lifecycle.lock().await;
+                self.resume_burst(&lifecycle, BurstKind::Background, INBOX_BURSTS_PER_REQ,
+                    ends, Some(BackgroundSends { permitted: sends_permitted, window: None,
+                        epoch: sends_epoch, }),).await }",
+            "a background open is made other than as a burst, or with another burst's budget",
+        ),
+        (
+            "pub async fn start(",
+            "{ self.start_in(circles, inbox_relays, false, None).await }",
+            "`start` is given a lifecycle",
+        ),
+        (
+            "pub async fn start_into_burst(",
+            "{ let ends = self.processor.burst_end(budget_ms);
+                self.start_in(circles, inbox_relays, true, ends).await }",
+            "a start into a burst enters something else",
+        ),
+        (
+            "fn begin_started(",
+            "{ self.processor.note_launched(); self.processor.request_drive(); }",
+            "a session only started is more than started",
+        ),
+        // `stop` is its bounded body, and nothing else.
+        (
+            "pub async fn stop(",
+            "{ self.stop_within(Self::STOP_LOCK_BUDGET).await }",
+            "a stop does something its bounded body does not",
+        ),
+    ] {
+        assert_body(&core, signature, body, why);
+    }
+    let resume =
+        squash(fn_body(&core, "async fn resume_burst(").expect("session.rs defines resume_burst"));
     // An open is served as the foreground's only when its kind is the
     // foreground's; a background burst's open asks for its drive, which the
     // leash holds to the mode that only finishes.
     assert!(
         resume.ends_with(
-            "ifmatches!(kind,BurstKind::Foreground){self.serve_the_foreground();}\
+            "ifmatches!(kind,BurstKind::Foreground{..}){self.serve_the_foreground();}\
              else{self.processor.request_drive();}Ok(())}"
-        ) && !resume.contains("report_unrecoverable_circles"),
-        "a background burst's open reports a circle, or a foreground open is not served as \
-         one",
+        ) && resume.starts_with("{self.still_asked(kind)?;"),
+        "a foreground open is not served as one, a background one is, or an open touches \
+         the session for an app that has left since it was asked",
     );
-    assert!(
-        health.find(
-            "ifself.paused.load(Ordering::Acquire){returnOk(SubscriptionHealthOutcome::paused());}"
-        ) < health.find("self.take_claim(claim)")
-            && health.rfind("self.lifecycle.lock().await") < health.find("self.take_claim(claim)"),
-        "the health tick claims the foreground for a paused session, or outside the lock \
-         a pause takes",
-    );
+    let start = squash(fn_body(&core, "async fn start_in(").expect("session.rs defines start_in"));
     // The come-back an open owes is owed before its first REQ: the worker
     // takes it at the open's first relay EOSE, which can beat the subscribe.
+    let order = |body: &str, first: &str, then: &str| {
+        body.find(first)
+            .zip(body.find(then))
+            .is_some_and(|(first, then)| first < then)
+    };
     assert!(
-        start
-            .find("ifburst{self.processor.owe_come_back();}")
-            .zip(start.find("self.register_and_subscribe("))
-            .is_some_and(|(owed, issued)| owed < issued)
-            && resume
-                .find("self.processor.owe_come_back();")
-                .zip(resume.find("self.register_and_subscribe("))
-                .is_some_and(|(owed, issued)| owed < issued)
-            && start.matches("owe_come_back").count() == 1
-            && resume.matches("owe_come_back").count() == 1,
+        order(
+            &start,
+            "ifburst{self.processor.owe_come_back();}",
+            ".register_and_subscribe("
+        ) && order(
+            &resume,
+            "self.processor.owe_come_back();",
+            ".register_and_subscribe("
+        ),
         "an open owes its come-back after its REQs went out: a relay's EOSE that comes \
          first finds none owed, and the circle is not come back for",
+    );
+    assert_callers(
+        ".owe_come_back(",
+        &[
+            "relay/live_sync/session.rs: start_in",
+            "relay/live_sync/session.rs: resume_burst",
+        ],
+        "a come-back is owed somewhere new",
     );
     assert!(
         start.ends_with(
@@ -2967,25 +3071,17 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
              elseif!self.shutdown.load(Ordering::Acquire){self.begin_started();}Ok(())}"
         )
             // A start into a burst is in the burst from before its first socket.
-            && start
-                .find("ifburst{self.enter_burst(BurstKind::Background,ends)?;}")
-                .zip(start.find("self.dial_both().await;"))
-                .is_some_and(|(burst, connect)| burst < connect)
-            && squash(fn_body(&core, "pub async fn start(").expect("start"))
-                == "{self.start_in(circles,inbox_relays,false,None).await}"
-            && squash(fn_body(&core, "pub async fn start_into_burst(").expect("start_into_burst"))
-                == "{letends=self.processor.burst_end(budget_ms);\
-                    self.start_in(circles,inbox_relays,true,ends).await}"
-            && begin == "{self.processor.note_launched();self.processor.request_drive();}"
-            && core_flat.matches("self.begin_started()").count() == 1
+            && order(
+                &start,
+                "ifburst{self.enter_burst(BurstKind::Background,ends,\
+                 self.processor.burst_token())?;}",
+                "self.dial_both().await;",
+            )
+            && core.matches("self.begin_started()").count() == 1
             && !start.contains("set_background_burst")
             && !start.contains("prove_foreground")
             && !start.contains("serve_the_foreground")
-            && !start.contains("laim")
-            && squash(&core).contains(
-                "pubasyncfnstart(&self,circles:&[CircleSpec],inbox_relays:&[String],)\
-                 ->LiveSyncResult<()>{"
-            ),
+            && !start.contains("laim"),
         "`start` enters the foreground, is served as one or takes a claim: it takes \
          seconds, cannot tell a foreground launch from a background wake that \
          cold-launched the process, and leaves a session only started — whose one \
@@ -2993,224 +3089,375 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
     );
     let pause = squash(&pause_body(&core));
     assert!(
-        pause.find("self.processor.leave_foreground();")
-            < pause.find("self.processor.wait_publishes_drained().await;")
-            && pause.find("self.terminate_all_relays().await;")
-                < pause.find("self.close_drive_pool().await;"),
+        order(
+            &pause,
+            "self.processor.leave_foreground();",
+            "self.processor.wait_publishes_drained().await;",
+        ) && order(
+            &pause,
+            "self.terminate_all_relays().await;",
+            "self.close_drive_pool().await;",
+        ),
         "a pause must end the foreground before it waits for the drive under way, and \
          close the drive's pool only after that wait",
-    );
-    // `stop` is its bounded body (`stop_within`), and nothing else.
-    assert_eq!(
-        squash(fn_body(&core, "pub async fn stop(").expect("session.rs defines stop")),
-        "{self.stop_within(Self::STOP_LOCK_BUDGET).await}",
     );
     let stop =
         squash(fn_body(&core, "async fn stop_within(").expect("session.rs defines stop_within"));
     assert!(
-        stop.contains("self.processor.leave_foreground();")
-            && stop.find("self.processor.leave_foreground();")
-                < stop.find("self.cancel_tx.send_replace(true);"),
-        "a stop must end the foreground before it cancels the drive under way",
+        order(
+            &stop,
+            "self.processor.leave_foreground();",
+            "self.cancel_tx.send_replace(true);",
+        ) && order(
+            &stop,
+            "self.cancel_tx.send_replace(true);",
+            "self.circle.host().gate().stop_sends();",
+        ),
+        "a stop must end the foreground before it cancels the drive under way, and close \
+         the gate after it",
     );
-    assert_eq!(
-        core_flat.matches("BurstKind::Foreground,").count(),
-        0,
-        "a caller opens the session as the foreground by naming the kind itself",
+}
+
+/// The drive runs on the session's one drive task, which wakes on a request
+/// and on the last drive's own hint alone.
+fn assert_the_drive_task_and_its_timer() {
+    let session = "relay/live_sync/session.rs";
+    assert_callers(
+        "drive_once(",
+        &[&format!("{session}: run_drive")],
+        "a drive is run from somewhere other than the session's one drive task",
     );
-    // Wherever the foreground kind can be named at all.
-    let foreground_kinds: Vec<(String, usize)> = scanned_sources()
-        .iter()
-        .filter_map(|file| {
-            let count = production_source(file)
-                .matches("BurstKind::Foreground")
-                .count();
-            let name = file.to_string_lossy().replace('\\', "/");
-            (count > 0).then(|| {
-                (
-                    name.trim_start_matches(&format!("{root}/")).to_owned(),
-                    count,
-                )
-            })
-        })
-        .collect();
-    assert_eq!(
-        foreground_kinds,
-        [("haven-core/src/relay/live_sync/session.rs".to_owned(), 2)],
-        "the foreground kind of a burst is named somewhere new",
+    assert_callers(
+        "run_drive(",
+        &[&format!("{session}: spawn_supervisor")],
+        "a second drive task runs beside the session's",
     );
-    // The timer: the drive task wakes itself on the last drive's own hint.
-    let run = squash(fn_body(&core, "async fn run_drive(").expect("checked"));
+    let core = production("haven-core/src/relay/live_sync/session.rs");
+    let run = squash(fn_body(&core, "async fn run_drive(").expect("session.rs defines run_drive"));
     assert!(
-        run.contains("()=processor.drive_requested()=>{}()=processor.drive_due_again()=>{}}Box::pin(drive_once(&processor)).await;"),
+        run.contains(
+            "()=processor.drive_requested()=>{}()=processor.drive_due_again()=>{}}\
+             Box::pin(drive_once(&processor)).await;"
+        ),
         "the drive task no longer wakes on a request and on its own hint alone",
     );
+    // In the foreground and inside a burst, which a pause ends: a session only
+    // started runs the one drive its start asks for, and a timer there would
+    // be a standing contact with a relay from a process nobody may be looking
+    // at.
+    let processor = production("haven-core/src/relay/live_sync/processor.rs");
     let timer = squash(
         fn_body(&processor, "pub async fn drive_due_again(")
             .expect("processor.rs defines drive_due_again"),
     );
+    let drive = squash(
+        fn_body(&processor, "pub(super) async fn drive_due(")
+            .expect("processor.rs defines drive_due"),
+    );
     assert!(
-        // In the foreground and inside a burst, which a pause ends: a session
-        // only started runs the one drive its start asks for, and a timer
-        // there would be a standing contact with a relay from a process
-        // nobody may be looking at.
         timer.contains(
             "(Some(driver),Some(at_ms))ifmatches!(self.lifecycle.get(),\
              Lifecycle::Foreground|Lifecycle::Burst)=>"
         ) && drive.contains(
-                ".filter(|wait|*wait>0).map(|wait|{clock.now_ms().saturating_add(wait.max(DRIVE_TIMER_FLOOR_MS))});"
-            ),
-        "the drive timer arms in a session only started or in a pause, on a hint of zero, or \
-         below its floor",
+            "letwait_ms=retry_after_ms.filter(|wait|*wait>0)\
+             .or_else(||still_owed.then_some(0)).map(|wait|wait.max(DRIVE_TIMER_FLOOR_MS));"
+        ) && drive.contains("letcopy_ms=copy_wait_ms.map(|wait|wait.max(COPY_TIMER_FLOOR_MS));")
+            && processor.matches("drive_due_at_ms:").count() == 2,
+        "the drive timer arms in a session only started or in a pause, or below its floor",
     );
+}
 
-    the_drivers_public_surface_is_pinned();
-    every_driver_is_given_its_mode_by_name();
-    the_rig_drives_as_the_bridge_does();
-    // The poll plane's and the location send's entries on the driver are
-    // called by the bridge's `*_driven` entries alone, once each, on the
-    // `Claimed` mode their caller's word makes — and by nothing else, in any
-    // spelling, in any tree.
-    for file in scanned_sources() {
-        let name = file.to_string_lossy().replace('\\', "/");
-        if name.ends_with("relay/fanout.rs") {
-            continue;
-        }
-        let text = squash(&production_source(&file));
-        if name.ends_with("haven/rust_builder/src/api.rs") {
-            assert!(
-                text.matches(".ingest_for_poll(").count() == 1
-                    && text.matches(".seal_location(").count() == 1
-                    && !text.contains("::ingest_for_poll")
-                    && !text.contains("::seal_location"),
-                "the bridge reaches the driver's poll or send entry beside its `*_driven` one",
-            );
-            continue;
-        }
-        // The circle manager's test seams, over scripted transports.
-        if name.ends_with("haven-core/src/circle/manager.rs") {
-            let plain = production_source(&file);
-            for call in [".ingest_for_poll(", ".seal_location("] {
-                for (at, _) in plain.match_indices(call) {
-                    let body = enclosing_fn(&plain, at);
-                    assert!(
-                        body.lines()
-                            .next()
-                            .unwrap_or_default()
-                            .contains("_for_test"),
-                        "{name} reaches `{call}` outside a test seam",
-                    );
-                }
-            }
-            assert!(
-                !text.contains("::ingest_for_poll") && !text.contains("::seal_location"),
-                "{name} names the driver's poll or send entry by its path",
-            );
-            continue;
-        }
-        // The soak rig (never shipped): its world's one poll entry and one
-        // send entry, over its one driver builder's full mode.
-        if name.ends_with("tooling/soak/src/rig/world.rs") {
-            assert!(
-                text.matches(".ingest_for_poll(").count() == 1
-                    && text.matches(".seal_location(").count() == 1
-                    && !text.contains("::ingest_for_poll")
-                    && !text.contains("::seal_location"),
-                "the soak world reaches the driver's poll or send entry beside its own one",
-            );
-            continue;
-        }
-        for call in [
-            ".ingest_for_poll(",
-            "::ingest_for_poll",
-            ".seal_location(",
-            "::seal_location(",
-            "::seal_location,",
-            "::seal_location)",
+/// The bridge makes no background permission and raises none: every entry
+/// hands on the one its caller gave, from its first statement.
+fn assert_the_bridge_hands_on_its_callers_permission(bridge: &str) {
+    assert_eq!(
+        callers("BackgroundSendsFfi {"),
+        // Its declaration and its `Debug`: the bridge makes none.
+        [
+            "haven/rust_builder/src/api.rs",
+            "haven/rust_builder/src/api.rs"
+        ],
+        "the bridge makes a background permission of its own",
+    );
+    for (signature, body) in [
+        (
+            "pub async fn run_catchup_all_circles(",
+            "{letoutcome=haven_core::relay::catchup::run_catchup_in_background(&circle.inner,\
+             &self.inner,max_duration_secs,sends.into(),).await;\
+             Ok(CatchupResultFfi::from(outcome))}",
+        ),
+        (
+            "pub async fn resume_leave_driven(",
+            "{letgroup=GroupId::from_slice(&mls_group_id);\
+             lethold=drive_hold(foreground,background);\
+             letcarried=circle.inner.resume_leave_driven(&group,drive_now_ms(),hold);\
+             letintent_stands=||leave_intent_stands(circle,&group);\
+             letmutoutcome=LeaveOutcomeFfi::answer_standing(carried.await,intent_stands)?;\
+             outcome.change_newly_accepted=newly_accepted(circle,outcome.clock_rejected);\
+             Ok(outcome)}",
+        ),
+        (
+            "pub async fn seal_location_driven(",
+            "{letgroup=GroupId::from_slice(&mls_group_id);\
+             letsealed=circle.inner.seal_location_driven(&group,&location.inner,\
+             drive_mode(foreground),sends_epoch,);\
+             letmutoutcome=SealOutcomeFfi::answer(sealed.await)?;\
+             outcome.change_newly_accepted=newly_accepted(circle,outcome.clock_rejected);\
+             Ok(outcome)}",
+        ),
+        (
+            "pub async fn ingest_driven(",
+            "{letevent=serde_json::from_str(&event_json).ok()\
+             .and_then(haven_core::relay::VerifiedEvent::verify)\
+             .ok_or_else(||\"Invalidevent\".to_string())?;\
+             letgate=sends_token(foreground,background)\
+             .map_or(HoldGate::Mode(DriveMode::Full),|epoch|{\
+             BackgroundSends::receive_only(epoch).into()});\
+             letingested=circle.inner.ingest_polled(gate,&event);\
+             letmutoutcome=IngestOutcomeFfi::answer(ingested.await)?;\
+             outcome.change_newly_accepted=newly_accepted(circle,outcome.clock_rejected);\
+             Ok(outcome)}",
+        ),
+        (
+            "pub async fn run_refused_refetch(",
+            "{usehaven_core::relay::catchup;let(circle,relays)=(&circle.inner,&self.inner);\
+             letoutcome=matchsends_token(foreground,background){\
+             None=>catchup::run_refused_refetch(circle,relays,max_duration_secs).await,\
+             Some(epoch)=>{catchup::run_refused_refetch_in_background(\
+             circle,relays,max_duration_secs,epoch).await}};\
+             Ok(CatchupResultFfi::from(outcome))}",
+        ),
+        // A burst's opening and its maintenance are given the word of the
+        // caller that read the permission, and nothing else.
+        (
+            "pub async fn run_burst_maintenance(",
+            "{ifletSome(core)=live_session_core()?{\
+             core.run_burst_maintenance(sends_permitted,sends_epoch).await;}Ok(())}",
+        ),
+        (
+            "pub async fn open_background_burst_within(",
+            "{letSome(core)=live_session_core()?else{returnOk(BurstOpenFfi::NoSession);};\
+             BurstOpenFfi::answer(core.open_background_burst_within(\
+             budget_ms,sends_permitted,sends_epoch).await,)}",
+        ),
+    ] {
+        assert_eq!(
+            squash(fn_body(bridge, signature).expect("a bridge entry")),
+            body,
+            "`{signature}` hands on something other than its caller's word",
+        );
+    }
+    // A permission is never raised in place either.
+    for (name, source) in shipped_sources() {
+        assert!(
+            !squash(source)
+                .replace(".permitted==", "")
+                .contains(".permitted="),
+            "{name} writes a background permission",
+        );
+    }
+}
+
+/// The account's own lists, away from the foreground, are published only
+/// while the caller's permission stands, with room left for one whole send
+/// (the one widening is the inbox read the user asked for in front), and a
+/// burst's maintenance runs only on its caller's word.
+fn assert_the_lists_and_a_bursts_maintenance_keep_to_the_permission(bridge: &str) {
+    let lists =
+        squash(fn_body(bridge, "pub async fn maintain_relay_list(").expect("maintain_relay_list"));
+    assert!(
+        lists.starts_with(
+            "{letasked=std::time::Instant::now();lethold=drive_hold(foreground,background);\
+             letmay_send=move||matchhold{DriveHold::Foreground=>true,\
+             DriveHold::Background(sends)=>{sends.permitted\
+             &&sends.epoch==sends_latch().epoch()\
+             &&sends.window.is_none_or(|window|{\
+             window.saturating_sub(asked.elapsed())>=FIRST_SEND_ROOM})}};"
+        ),
+        "the account's lists are published on something other than their caller's permission",
+    );
+    let pass = squash(fn_body(bridge, "async fn relay_list_pass(").expect("relay_list_pass"));
+    assert_eq!(
+        (
+            pass.matches("letmay_send=&||read_inbox||may_send();")
+                .count(),
+            pass.matches("may_send").count(),
+        ),
+        (1, 4),
+        "a relay-list pass widens what it may send",
+    );
+    let category = squash(
+        fn_body(bridge, "async fn maintain_relay_list_category(")
+            .expect("maintain_relay_list_category"),
+    );
+    assert!(
+        category.contains(
+            "RelayListSnapshot,};if!may_send(){returnRelayListCategoryOutcome::no_publish(\
+             RelayListAction::AwaitingForeground);}letown_pk="
+        ) && category.matches("if!may_send(){").count() == 2,
+        "a relay list is read or published before its pass is asked whether it may send",
+    );
+    // The latch is read where a permission is made or ended, never by an
+    // entry that was handed its caller's token.
+    assert_callers(
+        "sends_latch(",
+        &[
+            "haven/rust_builder/src/api.rs: new",
+            "haven/rust_builder/src/api.rs: background_sends_epoch",
+            "haven/rust_builder/src/api.rs: end_background_sends",
+            "haven/rust_builder/src/api.rs: maintain_relay_list",
+            "haven/rust_builder/src/api.rs: start_session",
+        ],
+        "the bridge reads the latch where it was handed its caller's token",
+    );
+    // The session's own: maintenance runs only on that word.
+    let session = production("haven-core/src/relay/live_sync/session.rs");
+    assert_body(
+        &session,
+        "pub async fn run_burst_maintenance(",
+        "{ if sends_permitted {
+            let _ran = self.processor.burst_maintenance(true, sends_epoch).await; } }",
+        "a burst's maintenance runs for a caller that was not permitted to send",
+    );
+    assert_callers(
+        ".burst_maintenance(",
+        &["relay/live_sync/session.rs: run_burst_maintenance"],
+        "a burst's maintenance is reached beside the entry that asks its caller's word",
+    );
+}
+
+/// What makes a token cut a hold: the transport's own reading of the latch,
+/// the three values a background hold stores, and the host's one match.
+fn assert_a_token_cuts_the_hold_it_was_given() {
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    for (signature, body) in [
+        (
+            "pub fn cut_short(",
+            "{ self.state() == BACKGROUND && locked(&self.background)
+                .is_none_or(|window| window.epoch != self.latch.epoch()) }",
+        ),
+        (
+            "pub fn ended_since(",
+            "{ self.latch.epoch() != sends_epoch }",
+        ),
+        (
+            "pub fn set_background(",
+            "{ *locked(&self.background) = Some(Window { permitted: sends.permitted,
+                epoch: sends.epoch, ends_at: sends.window.map(|window|
+                self.uptime.elapsed().saturating_add(window)), });
+                self.begin(BACKGROUND); }",
+        ),
+    ] {
+        assert_body(
+            &transport,
+            signature,
+            body,
+            "a hold outlives the token it was given",
+        );
+    }
+    assert!(
+        squash(
+            fn_body(
+                &production("haven-core/src/nostr/mls/host.rs"),
+                "fn hold<'a>("
+            )
+            .expect("the host's hold")
+        )
+        .contains(
+            "matchgate{HoldGate::Mode(mode)=>self.gate.set(mode),\
+             HoldGate::Background(sends)=>self.gate.set_background(sends),}"
+        ),
+        "a hold is given something other than the gate it was asked with",
+    );
+}
+
+/// The bridge drives stored records through its `*_driven` entries, on the
+/// word its caller gave, and through the wake's sweep, whose receive holds
+/// begin nothing and whose one drive sends only what its caller's permission
+/// allows: nothing in it can tell a background wake from the foreground.
+fn assert_the_bridge_and_the_sweep_drive_through_their_named_entries() {
+    let bridge = "haven/rust_builder/src/api.rs";
+    let circle = "circle/manager.rs";
+    for (entry, from) in [
+        (".resume(", format!("{circle}: resume_in")),
+        (".ingest_for_poll(", format!("{circle}: ingest_polled")),
+        (".seal_location(", format!("{circle}: seal_location_driven")),
+        (".ingest_polled(", format!("{bridge}: ingest_driven")),
+        (".drive_foreground(", format!("{bridge}: resume_driven")),
+        ("::drive_background(", format!("{bridge}: resume_driven")),
+        (
+            ".repair_epoch_rotation(",
+            format!("{bridge}: repair_rotation_driven"),
+        ),
+        (
+            "run_catchup_in_background(",
+            format!("{bridge}: run_catchup_all_circles"),
+        ),
+        (
+            "::run_refused_refetch(",
+            format!("{bridge}: run_refused_refetch"),
+        ),
+        (
+            "::run_refused_refetch_in_background(",
+            format!("{bridge}: run_refused_refetch"),
+        ),
+    ] {
+        assert_callers(
+            entry,
+            &[from.as_str()],
+            "an entry that drives is reached beside the one caller that gives it its mode",
+        );
+    }
+    // The poll's one ingest beside its answer: the poll's own entry, which
+    // hands on the mode it was given, and the test build's settling ingest,
+    // which can only finish.
+    assert_callers(
+        ".poll_one(",
+        &[
+            "relay/fanout.rs: ingest_for_poll",
+            "test_seams/mod.rs: ingest_and_settle_for_test",
+        ],
+        "the poll's ingest is reached beside the entry that gives it its mode",
+    );
+    // The sweep that begins a change is the foreground's, and no product code
+    // calls it.
+    assert_callers(
+        "run_catchup_in_foreground",
+        &[],
+        "the sweep that drives in full is reached from a shipped entry",
+    );
+    for (name, source) in shipped_sources() {
+        let text = squash(source);
+        for hidden in [
+            "ascatchup",
+            "catchup::*",
+            "fanoutas",
+            "fanout::*",
+            "host::*",
         ] {
             assert!(
-                !text.contains(call),
-                "{name} reaches `{call}`: the poll and send entries on the driver are \
-                 wired to a caller in the change that gives that caller its mode, and \
-                 rewrites this gate",
+                !text.contains(hidden),
+                "{name} names `{hidden}`: a module that drives, under another name",
             );
         }
     }
-
-    // The bridge: the sweep every wake runs, which drives nothing, and its
-    // `*_driven` entries, whose drives run on their caller's `Claimed` word
-    // (`every_driver_is_given_its_mode_by_name`).
-    let bridge = squash(&production_source(
-        &repo_root().join("haven/rust_builder/src/api.rs"),
-    ));
-    assert!(
-        bridge.contains("catchup::run_catchup_all_circles(")
-            && !bridge.contains("run_catchup_in_foreground")
-            && !bridge.contains("run_catchup_driving")
-            && !bridge.contains("drive_due(")
-            && !bridge.contains("drive_one("),
-        "the bridge reaches a drive of stored records other than through a `*_driven` \
-         entry's `Publishing`: nothing in its sweep can tell a background wake from the \
-         foreground",
-    );
-    // The sweep that drives is called by nothing in its own file but itself;
-    // the refetch builds its own plane, in the mode that only finishes.
-    let sweep = squash(&production_source(
-        &repo_root().join("haven-core/src/relay/catchup.rs"),
-    ));
-    assert_eq!(
-        (
-            sweep.matches("run_catchup_driving(").count(),
-            sweep.matches("run_catchup_in_foreground(").count(),
-            sweep.matches("Plane::driving(").count(),
-        ),
-        (2, 1, 2),
-        "the sweep that drives is reached from another entry of the catch-up plane",
-    );
-    // Everything the sweep's file does with the driver, counted: two
-    // literals (the sweep's, in the mode its entry names, and the
-    // refetch's), one full mode handed (the foreground entry's) besides the
-    // arm of the sweep's own advance and the decision that arm asks again
-    // with the engine held, three that only finish (the wake's entry, the
-    // refetch, the advance's other arm), one resume and one settlement (both
-    // on a driver it was HANDED), and no drive entry called by name — a
-    // `drive_due(…)` dropped into it shows here.
+    let sweep = production("haven-core/src/relay/catchup.rs");
     let unattended = squash(
-        fn_body(
-            &production_source(&repo_root().join("haven-core/src/relay/catchup.rs")),
-            "pub async fn run_catchup_all_circles(",
-        )
-        .expect("catchup.rs defines run_catchup_all_circles"),
+        fn_body(&sweep, "pub async fn run_catchup_in_background(")
+            .expect("catchup.rs defines the wake's sweep"),
     );
-    assert_eq!(
-        (
-            sweep.matches("Publishing{").count(),
-            sweep.matches("&DriveMode::Full").count(),
-            sweep.matches("DriveMode::Full").count(),
-            sweep.matches("DriveMode::FinishOnly").count(),
-            sweep.matches(".resume(").count(),
-            sweep.matches(".settle_staged(").count(),
-            sweep.matches("drive_due(").count(),
-            sweep.matches("drive_one(").count(),
-            sweep.matches("drive_rows(").count(),
-        ),
-        (2, 1, 3, 3, 1, 1, 0, 0, 0),
-        "the catch-up plane builds, or is handed, a driver somewhere new",
-    );
-    // The sweep every wake runs drives in the mode that only finishes:
-    // nothing in it can tell a background wake from the foreground.
     assert!(
-        unattended.contains(
-            "run_catchup_in(circle_mgr,relay_mgr,max_duration_secs,&DriveMode::FinishOnly,)"
-        ),
-        "the sweep every wake runs drives in a mode that can make a commit",
+        unattended
+            .contains("letplane=Plane::new(relay_mgr,BackgroundSends::receive_only(sends.epoch),")
+            && unattended.contains("drive_owed(host,state,sends,entered,may_maintain,&mutout)"),
+        "the sweep every wake runs receives in a hold that can begin a change, or drives \
+         on something other than its caller's permission",
     );
     for driven in [
         "DriveMode::Full",
-        "Publishing",
-        "driving(",
-        ".resume(",
-        ".settle_staged(",
+        ".drive()",
+        ".drive_with(",
+        "drive_circles(",
     ] {
         assert!(
             !unattended.contains(driven),
@@ -3218,12 +3465,82 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
              background wake from the foreground",
         );
     }
+    assert_callers(
+        "Plane::new(",
+        &[
+            "relay/catchup.rs: run_catchup_in_background",
+            "relay/catchup.rs: run_catchup_in_foreground",
+            "relay/catchup.rs: refetch_plane",
+            "relay/catchup.rs: run_refused_refetch_in_background",
+        ],
+        "the catch-up plane is given a mode somewhere new",
+    );
+}
+
+/// The refetch begins no change, in front of the user or away, and the
+/// bridge drives what is stored in full only on its caller's word.
+fn assert_the_refetch_and_the_stored_drive_keep_to_the_callers_word() {
+    let bridge = "haven/rust_builder/src/api.rs";
+    let sweep = production("haven-core/src/relay/catchup.rs");
+    // The bridge's drive of what is stored: in full only on its caller's word
+    // that the app is in front, else on what that caller says the background
+    // may send.
+    assert!(
+        squash(fn_body(&production(bridge), "pub async fn resume_driven(").expect("resume_driven"))
+            .starts_with(
+                "{letmutdriven=matchdrive_hold(foreground,background){\
+             DriveHold::Foreground=>{ResumeOutcomeFfi::answer(\
+             circle.inner.drive_foreground(drive_now_ms()).await)}\
+             DriveHold::Background(sends)=>ResumeOutcomeFfi::answer(\
+             CoreCircleManager::drive_background(&circle.inner,sends).await,),};"
+            ),
+        "the bridge drives in full for a caller that did not say the app is in front",
+    );
+    // The refetch begins no change in front of the user either; away from it
+    // its holds are held to the caller's token as well.
+    for (signature, body) in [
+        (
+            "fn refetch_plane(",
+            "{ Plane::new(relay_mgr, DriveMode::FinishOnly, deadline) }",
+        ),
+        (
+            "pub async fn run_refused_refetch(",
+            "{ let plane = refetch_plane(relay_mgr, sweep_deadline(max_duration_secs));
+                refused_refetch(circle_mgr, &plane).await }",
+        ),
+        (
+            "pub async fn run_refused_refetch_in_background(",
+            "{ let plane = Plane::new(relay_mgr, BackgroundSends::receive_only(sends_epoch),
+                    sweep_deadline(max_duration_secs),);
+                refused_refetch(circle_mgr, &plane).await }",
+        ),
+    ] {
+        assert_body(
+            &sweep,
+            signature,
+            body,
+            "the refetch receives in a mode that can begin a change",
+        );
+    }
+    assert!(
+        squash(
+            fn_body(&production(bridge), "pub async fn run_refused_refetch(")
+                .expect("the bridge's refetch")
+        )
+        .contains(
+            "letoutcome=matchsends_token(foreground,background){\
+             None=>catchup::run_refused_refetch(circle,relays,max_duration_secs).await,\
+             Some(epoch)=>{catchup::run_refused_refetch_in_background(\
+             circle,relays,max_duration_secs,epoch).await}};"
+        ),
+        "the bridge's refetch is held to something other than its caller's token",
+    );
 }
 
 /// The foreground is a claim the app makes, and one thing makes it on this
 /// side of the bridge: `foreground_claim`, from the `foreground` flag of the
 /// FFI entry it was called by. So `Claim::Foreground` is named by that one
-/// function, by the three places the session acts on it, and by the soak
+/// function, by the one place the session hears it (`hear`), and by the soak
 /// rig, which stands in for an app whose lifecycle reads `resumed` — and by
 /// nothing else, in any tree. A core entry that enters the foreground has one
 /// caller in the bridge, which hands it that function's answer and whose
@@ -3233,13 +3550,10 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
 #[test]
 #[allow(clippy::too_many_lines)]
 fn the_foreground_is_claimed_through_the_bridge_alone() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let root = repo_root().to_string_lossy().replace('\\', "/");
     let mut claims: Vec<(String, usize)> = Vec::new();
     let mut entries: Vec<(String, String)> = Vec::new();
     for file in scanned_sources() {
-        let name = file.to_string_lossy().replace('\\', "/");
-        let name = name.trim_start_matches(&format!("{root}/")).to_owned();
+        let name = repo_path(&file);
         let text = squash(&production_source(&file));
         let count = text.matches("Claim::Foreground").count();
         if count > 0 {
@@ -3267,7 +3581,7 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
         claims,
         [
             ("haven/rust_builder/src/api.rs", 1),
-            ("haven-core/src/relay/live_sync/session.rs", 3),
+            ("haven-core/src/relay/live_sync/session.rs", 1),
             ("tooling/soak/src/rig/device.rs", 2),
             ("tooling/soak/src/scenarios/s03_lost_commit.rs", 1),
             ("tooling/soak/src/scenarios/s17_closed_prefixes.rs", 1),
@@ -3323,7 +3637,7 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
         "an entry that can put a session in the foreground has a caller this gate does \
          not name, or one that does not hand it the bridge's claim",
     );
-    let bridge_source = production_source(&repo_root().join("haven/rust_builder/src/api.rs"));
+    let bridge_source = production("haven/rust_builder/src/api.rs");
     let bridge = squash(&bridge_source);
     assert_eq!(
         (
@@ -3354,10 +3668,78 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
         squash(&enclosing_fn(&bridge_source, at))
     };
     assert!(
-        !entry("pub async fn start_session(").contains("foreground")
-            && !entry("pub async fn start_session(").contains("Claim"),
+        !entry("async fn start_session_as(").contains("foreground")
+            && !entry("async fn start_session_as(").contains("Claim")
+            && !entry("pub async fn start_session(").contains("Claim")
+            && !entry("pub async fn start_session_into_burst(").contains("Claim"),
         "a session start carries a claim again: it is read seconds before the start acts \
          on it, and a pause in between never reaches the core",
+    );
+    // A start's `foreground` flag chooses the token the new session is held
+    // to, and nothing else: the session is told it is not in front before it
+    // is installed, and only a claim puts it there.
+    for (signature, whole) in [
+        (
+            "pub async fn start_session(",
+            "pubasyncfnstart_session(&self,groups:Vec<FfiGroupSpec>,inbox_relays:Vec<String>,\
+             foreground:bool,background:Option<BackgroundSendsFfi>,)->Result<(),String>{\
+             lettoken=sends_token(foreground,background)\
+             .unwrap_or_else(||sends_latch().epoch());\
+             self.start_session_as(groups,inbox_relays,token,None).await}",
+        ),
+        (
+            "pub async fn start_session_into_burst(",
+            "pubasyncfnstart_session_into_burst(&self,groups:Vec<FfiGroupSpec>,\
+             inbox_relays:Vec<String>,budget_ms:u64,sends_permitted:bool,sends_epoch:u64,)\
+             ->Result<(),String>{lettoken=ifsends_permitted{sends_epoch}else{NO_SENDS};\
+             self.start_session_as(groups,inbox_relays,token,Some(budget_ms)).await}",
+        ),
+        (
+            "fn session_to_pause(",
+            "fnsession_to_pause(foreground:bool,background:Option<BackgroundSendsFfi>,)\
+             ->Result<Option<Arc<LiveSyncCore>>,String>{letcore=live_session_core()?;\
+             iflet(Some(core),Some(epoch))=(&core,sends_token(foreground,background)){\
+             core.leave_front(epoch);}Ok(core)}",
+        ),
+        (
+            "pub async fn pause_subscriptions(",
+            "pubasyncfnpause_subscriptions(&self,foreground:bool,\
+             background:Option<BackgroundSendsFfi>,)->Result<(),String>{\
+             letSome(core)=session_to_pause(foreground,background)?else{\
+             returnErr(\"noactivelive-syncsession\".to_string());};\
+             core.pause_subscriptions().await.map_err(|e|e.to_string())}",
+        ),
+        (
+            "pub async fn settle_before_pause(",
+            "pubasyncfnsettle_before_pause(&self,foreground:bool,\
+             background:Option<BackgroundSendsFfi>,)->Result<(),String>{\
+             letSome(core)=session_to_pause(foreground,background)?else{\
+             returnErr(\"noactivelive-syncsession\".to_string());};\
+             core.settle_before_pause().await;Ok(())}",
+        ),
+        (
+            "pub fn leave_front(&self)",
+            "pubfnleave_front(&self){letsession=SESSION.read()\
+             .unwrap_or_else(std::sync::PoisonError::into_inner);\
+             ifletSome(core)=session.as_ref(){core.leave_front(NO_SENDS);}}",
+        ),
+    ] {
+        assert_eq!(
+            entry(signature),
+            squash(whole),
+            "`{signature}` holds its session to something other than its caller's token",
+        );
+    }
+    let started = entry("async fn start_session_as(");
+    assert!(
+        started
+            .find("core.leave_front(token);")
+            .zip(started.find("*guard=Some(Arc::clone(&core));"))
+            .is_some_and(|(held, installed)| held < installed)
+            && bridge.matches("core.leave_front(").count() == 3
+            && bridge.matches("session_to_pause(").count() == 3,
+        "a session is installed before it is held to its caller's token, or is held to \
+         one somewhere new",
     );
     // Each of the four, WHOLE: the flag is the entry's own parameter, handed
     // on once and never assigned on the way.
@@ -3406,1094 +3788,1024 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
     }
 }
 
-/// The Rust sources the driver gates read: the core, the bridge, and the
-/// soak rig.
-fn scanned_sources() -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    for tree in [
-        "haven-core/src",
-        "haven/rust_builder/src",
-        "tooling/soak/src",
-    ] {
-        sources_under(&repo_root().join(tree), "rs", &mut files);
-    }
-    files.retain(|file| !file.to_string_lossy().contains("frb_generated"));
-    files.sort();
-    files
-}
-
 /// Everything `relay/fanout.rs` declares that code outside it can reach, in
-/// the order it declares it: a wrapper added there — a public
-/// `drive_stored` on the relay manager, say, that calls the resume — is
-/// named by no import and by no banned word anywhere else, and shows here.
+/// the order it declares it: a wrapper added there — a function that takes a
+/// hold of its own and resumes what is stored, say — is named by no import
+/// and by no banned word anywhere else, and shows here.
 #[allow(clippy::too_many_lines)]
 fn the_drivers_public_surface_is_pinned() {
-    let driver = production_source(&repo_root().join("haven-core/src/relay/fanout.rs"));
+    let driver = production("haven-core/src/relay/fanout.rs");
     let mut surface: Vec<String> = Vec::new();
     for line in driver.lines() {
         let line = line.trim();
-        let declared = [
-            "pub async fn ",
-            "pub fn ",
-            "pub const fn ",
-            "pub(crate) async fn ",
-            "pub(crate) const fn ",
-            "pub(crate) fn ",
-            "pub(super) async fn ",
-            "pub(super) fn ",
-            "pub(super) const fn ",
-            "pub(in ",
-            "pub struct ",
-            "pub enum ",
-            "pub trait ",
-            "pub const ",
-            "pub static ",
-            "pub type ",
-            "pub mod ",
-            "pub use ",
-        ]
-        .iter()
-        .find_map(|kind| line.strip_prefix(kind).map(|rest| (*kind, rest)));
-        if let Some((kind, rest)) = declared {
-            let name: String = rest
+        let Some(rest) = line.strip_prefix("pub") else {
+            if line.starts_with("impl") {
+                surface.push(line.trim_end_matches('{').trim().to_owned());
+            }
+            continue;
+        };
+        // `(crate)`, `(super)`, or nothing: a wider door is a change here too.
+        let (seen_by, rest) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
+        // A field is not an item: only what declares one is kept.
+        let words: Vec<&str> = rest
+            .split_whitespace()
+            .skip_while(|word| matches!(*word, "async" | "unsafe"))
+            .collect();
+        let item = match words.as_slice() {
+            ["const", "fn", name, ..] => Some(("fn", name)),
+            [kind @ ("fn" | "struct" | "enum" | "trait" | "const" | "static" | "type" | "mod"
+            | "use"), name, ..] => Some((*kind, name)),
+            _ => None,
+        };
+        if let Some((kind, name)) = item {
+            let name: String = name
                 .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
                 .collect();
-            surface.push(format!("{}{name}", kind.trim_start_matches("pub ")));
-        } else if line.starts_with("impl") {
-            surface.push(line.trim_end_matches('{').trim().to_owned());
+            surface.push(format!("{kind}{seen_by} {}", name.trim_end_matches(':')));
         }
     }
-    let expected = [
-        "const MDK_ATTEMPTS_PER_CALL",
-        "const MDK_CALL_CEILING_SECS",
-        "enum FanoutTargetOutcome",
-        "pub(crate) async fn publish_to_target",
-        "const NOT_RESENT",
-        "impl Answers",
-        "pub(crate) fn possibly_exposed",
-        "const INTERRUPTED",
-        "pub(crate) fn interrupted",
-        "pub(super) fn not_exposed",
-        "enum DriveMode",
-        "trait ModeSource",
-        "impl ModeSource for DriveMode",
-        // The count a live plane's pause waits on: no drive of its own.
-        "struct InFlight",
-        "impl InFlight",
-        "pub(crate) fn count",
-        "pub(crate) fn now",
-        "pub(crate) async fn drained",
-        "struct Counted",
-        "impl Drop for Counted<'_>",
-        "struct Claimed",
-        "impl<'a> Claimed<'a>",
-        "fn new",
-        "impl Drop for Claimed<'_>",
-        "impl ModeSource for Claimed<'_>",
-        "impl<'a> Still<'a>",
-        "pub(crate) const fn new",
-        "pub(crate) const fn always",
-        "pub(crate) fn holds",
-        "pub(crate) const fn decided",
-        "pub(crate) fn own",
-        "pub(crate) fn release",
-        "fn is_owned",
-        "impl Driving",
-        "impl Drop for Driving",
-        // Test seams: a held row, the wait on its release, and a hook before
-        // a change's own drive. None drives anything.
-        "struct RowHoldForTest",
-        "fn hold_fanout_row_for_test",
-        "async fn a_row_is_waited_for_test",
-        "async fn fanout_row_let_go_for_test",
-        "fn before_next_change_drive_for_test",
-        "trait FanoutSend",
-        "struct Taken",
-        "impl Taken",
-        "pub(super) const fn holding",
-        "const fn nothing",
-        "trait FanoutClock",
-        "struct WallClock",
-        "impl FanoutClock for WallClock",
-        "const AMBIGUOUS_RETRY_BASE_MS",
-        "const RETRY_MAX_MS",
-        "const UNAVAILABLE_RETRY_DELAY_MS",
-        "const UNAVAILABLE_PROMPT_CALLS",
-        "const RATE_LIMITED_RETRY_BASE_MS",
-        "const RATE_LIMITED_JITTER_DIVISOR",
-        "const CONFIRM_ATTEMPTS",
-        "const FANOUT_BOUND_MS",
-        "const RESTAGE_BASE_MS",
-        "const GATE_WAIT_SECS",
-        "const ROW_BUDGET_MS",
-        "const FOLD_BUDGET_MS",
-        "const PUBLISHER_BUDGET_MS",
-        // How long a delivered pass still waits for its other Welcome sends.
-        "const WELCOME_COPY_WINDOW_MS",
-        "const BUSY_RETRY_MS",
-        "enum FanoutStatus",
-        "struct DriveOutcome",
-        "impl DriveOutcome",
-        "async fn drive_one",
-        "struct DueOutcome",
-        "async fn drive_due",
-        "const LOCATION_SEND_MS",
-        "enum LocationPublish",
-        "async fn wake_unreachable",
-        "enum EvolutionStatus",
-        "struct EvolutionOutcome",
-        // A driven create's answer (R1a): its founding Welcomes sent from
-        // their records.
-        "struct CreateOutcome",
-        "impl std::fmt::Debug for EvolutionOutcome",
-        "enum RepairOutcome",
-        "enum SendHeld",
-        // The recovery read: a fact and its ranking, no drive.
-        "enum RecoveryCause",
-        "struct RecoveryFacts",
-        "const fn worst_recovery",
-        "const LEAVE_BOUND_MS",
-        "enum LeaveStatus",
-        "struct LeaveOutcome",
-        "impl LeaveOutcome",
-        "enum LocationSeal",
-        "impl std::fmt::Debug for LocationSeal",
-        "struct SealOutcome",
-        "impl std::fmt::Debug for SealOutcome",
-        "impl std::fmt::Debug for RepairOutcome",
-        "struct ResumeOutcome",
-        "enum ReinviteResult",
-        "struct Reinvite",
-        "trait ReinviteLookup",
-        "impl ReinviteLookup for super::RelayManager",
-        "struct PollOutcome",
-        "impl PollOutcome",
-        "const RESUME_BUDGET_MS",
-        // A burst's end and the deadline it cuts a wake to: no drive of its
-        // own, read by every wake that drives (`wake_deadline`).
-        "struct BurstEnd",
-        "impl BurstEnd",
-        "pub(crate) fn after",
-        "pub(crate) fn on",
-        "fn wake_deadline",
-        // A relay's typed answer to what has no record (D1b).
-        "enum UnrecordedAnswer",
-        "impl UnrecordedAnswer",
-        "pub(crate) fn heard",
-        "const fn merge",
-        "fn all",
-        "trait UnrecordedPublisher",
-        "impl UnrecordedPublisher for super::RelayManager",
-        "struct Publishing",
-        "impl From<Pass> for ResumeOutcome",
-        "impl<T: FanoutSend + ?Sized> Publishing<'_, T>",
-        "async fn remove_members",
-        "async fn update_relays",
-        "async fn admin_handoff",
-        "async fn self_demote",
-        "async fn leave",
-        "async fn resume_leave",
-        "async fn repair_rotation",
-        "async fn create_circle",
-        "async fn add_members",
-        "async fn resume",
-        "async fn reinvite",
-        "async fn settle_staged",
-        "async fn circle_recovery",
-        "async fn ingest_for_poll",
-        "async fn seal_location",
-        "async fn publish_location",
-        "mod scripted",
-        "enum Answer",
-        "struct Call",
-        "enum LocationAnswer",
-        "struct LocationCall",
-        "struct ScriptedFanout",
-        "impl Default for ScriptedFanout",
-        "impl ScriptedFanout",
-        "fn answer",
-        "fn calls",
-        "fn park_next_location",
-        "fn location_call_count",
-        "fn answer_locations",
-        "fn location_calls",
-        "fn call_count",
-        "fn most_at_once",
-        "fn park",
-        "fn unpark",
-        "async fn parked",
-        "fn release",
-        // The scripted transports the circle manager's test seams drive over.
-        "struct FixedClock",
-        "impl super::FanoutClock for FixedClock",
-        "struct Accepting",
-        "impl Accepting",
-        "fn sent",
-        "fn handed",
-        "impl FanoutSend for Accepting",
-        "impl crate::relay::fanout::UnrecordedPublisher for Accepting",
-        "fn not_resent",
-        "struct Refusing",
-        "impl FanoutSend for Refusing",
-        "impl crate::relay::fanout::UnrecordedPublisher for Refusing",
-        "struct Inert",
-        "impl FanoutSend for Inert",
-        "impl crate::relay::fanout::UnrecordedPublisher for Inert",
-        "impl FanoutSend for ScriptedFanout",
-        "struct RelayMappedFanout",
-        "impl<T> RelayMappedFanout<T>",
-        "fn new",
-        "impl<T: FanoutSend> FanoutSend for RelayMappedFanout<T>",
-        "fn disown_for_test",
-    ];
     assert_eq!(
-        surface, expected,
+        surface,
+        [
+            "use crate::relay::runtime_transport::DriveMode",
+            "trait ModeSource",
+            "impl ModeSource for DriveMode",
+            "struct InFlight",
+            "impl InFlight",
+            "fn(crate) count",
+            "fn(crate) now",
+            "fn(crate) drained",
+            "struct Counted",
+            "impl Drop for Counted<'_>",
+            // Clocks and budgets: no drive of their own.
+            "trait FanoutClock",
+            "struct WallClock",
+            "impl FanoutClock for WallClock",
+            "struct BurstEnd",
+            "impl BurstEnd",
+            "fn(crate) after",
+            "fn(crate) on",
+            "const LOCATION_SEND_MS",
+            "const FOLD_BUDGET_MS",
+            "const ROW_BUDGET_MS",
+            "const RESUME_BUDGET_MS",
+            "const BUSY_RETRY_MS",
+            "const LEAVE_BOUND_MS",
+            "enum SendHeld",
+            "enum RecoveryCause",
+            "struct RecoveryFacts",
+            "fn worst_recovery",
+            "enum EvolutionStatus",
+            "impl From<Made> for EvolutionStatus",
+            "struct EvolutionOutcome",
+            "impl std::fmt::Debug for EvolutionOutcome",
+            "struct CreateOutcome",
+            "enum WelcomeState",
+            "enum LeaveStatus",
+            "struct LeaveOutcome",
+            "enum LocationPublish",
+            "enum LocationSeal",
+            "impl std::fmt::Debug for LocationSeal",
+            "struct SealOutcome",
+            "impl std::fmt::Debug for SealOutcome",
+            "struct ResumeOutcome",
+            "enum ReinviteResult",
+            "struct Reinvite",
+            "type RecordRelays",
+            "type MemberFound",
+            "trait ReinviteLookup",
+            "const ROUTE_LOOKUPS_PER_CALL",
+            "trait InboxLookup",
+            "struct PollOutcome",
+            "struct RowsUnread",
+            "trait CircleRows",
+            "struct RoutingClaim",
+            "impl Drop for LeaveRoute<'_>",
+            "fn(crate) reroute",
+            "fn(crate) reroute_named",
+            "fn(crate) route_at_open",
+            "impl Pass",
+            "struct Publishing",
+            "fn welcome_states",
+            "impl Publishing<'_>",
+            // One circle's advance, in the full hold its caller took.
+            "fn(crate) settle",
+            "fn send_held",
+            "fn circle_recovery",
+            "fn remove_members",
+            "fn add_members",
+            "fn update_relays",
+            "fn admin_handoff",
+            "fn self_demote",
+            "fn hand_over_and_leave",
+            "fn create_circle",
+            "fn leave",
+            "fn resume_leave",
+            "fn(crate) over",
+            "fn(crate) end_here",
+            "fn(crate) leave_unsent",
+            "fn resume",
+            "fn withdraw_unwanted_welcomes",
+            "fn(crate) may_run_maintenance",
+            "fn route_welcomes",
+            "fn reinvite",
+            "fn ingest_for_poll",
+            "fn(crate) poll_one",
+            "fn seal_location",
+            "fn(crate) admin_policy_payload_for_test",
+            "fn(crate) queue_admin_policy_intent_for_test",
+            "fn(crate) queued_admin_policy_payloads_for_test",
+        ],
         "what `relay/fanout.rs` declares for the rest of the crate has changed: a new way \
          to a drive is added here before anything can call it",
     );
 }
 
-/// Every driver is built with its mode written out. The compiler requires
-/// the field; what it cannot require is that nobody inherits it — a
-/// `..other` in the literal, a `Default`, a constructor that picks one — or
-/// that a site keeps the mode it was reviewed with.
-/// The soak rig's driver is built as the bridge's is: the `Claimed` mode its
-/// caller's `true` and the live plane's standing make, under the bridge's
-/// budget — so what the soak grades is the bridge's drive.
-fn the_rig_drives_as_the_bridge_does() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let rig = squash(&production_source(
-        &repo_root().join("tooling/soak/src/rig/circle.rs"),
-    ));
-    assert!(
-        rig.matches("mode:Claimed::new(device.manager()?,true),")
-            .count()
-            == 1
-            && rig.matches("Claimed::new(").count() == 1
-            && rig
-                .matches("deadline_ms:Some(self.clock.now_ms().saturating_add(RESUME_BUDGET_MS)),")
-                .count()
-                == 1,
-        "the soak rig drives in a mode or under a budget the bridge does not",
-    );
-}
-
+/// Every hold is taken in a mode somebody named. The full mode is written out
+/// where it is chosen, the bridge chooses it from its caller's one flag, and
+/// nothing hands a mode on under another name — no `Default`, no new source of
+/// one — but the hold's own gate (`HoldGate`), which carries a named mode or a
+/// background caller's token, and whose two sources, and every place that
+/// spells one, are listed here.
 #[allow(clippy::too_many_lines)]
 fn every_driver_is_given_its_mode_by_name() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let root = repo_root().to_string_lossy().replace('\\', "/");
-    let mut built = Vec::new();
-    for file in scanned_sources() {
-        let name = file.to_string_lossy().replace('\\', "/");
-        let name = name.trim_start_matches(&format!("{root}/")).to_owned();
-        let source = squash(&production_source(&file));
-        assert!(
-            !source.contains("DefaultforPublishing") && !source.contains("->Publishing<"),
-            "{name} builds a driver somewhere other than a literal that names its mode",
+    assert_callers(
+        "DriveMode::Full",
+        &[
+            // Chosen: from the caller's flag, for the foreground's own sweep,
+            // for a full hold, and by the lifecycle.
+            "haven/rust_builder/src/api.rs: drive_mode",
+            "haven/rust_builder/src/api.rs: ingest_driven",
+            "nostr/mls/host.rs: drive_with",
+            // Compared: whether the hold may begin a change.
+            "circle/manager.rs: seal_location_driven",
+            "nostr/mls/host.rs: is_full",
+            "relay/catchup.rs: run_catchup_in_foreground",
+            "relay/catchup.rs: drive_circles",
+            "relay/catchup.rs: drive_circles",
+            "relay/fanout.rs: reroute",
+            "relay/fanout.rs: send_held",
+            "relay/fanout.rs: held_before_seal",
+            "relay/fanout.rs: may_change",
+            "relay/fanout.rs: hand_over_and_leave",
+            "relay/fanout.rs: create_circle",
+            "relay/fanout.rs: leave",
+            "relay/fanout.rs: resume_leave",
+            "relay/fanout.rs: ask_to_leave",
+            "relay/fanout.rs: resume",
+            "relay/fanout.rs: advance_due",
+            "relay/live_sync/drive.rs: receives",
+            "relay/live_sync/drive.rs: drives",
+            "relay/live_sync/drive.rs: mode",
+            "relay/live_sync/drive.rs: mode",
+            "relay/live_sync/processor.rs: process_group_event",
+            "relay/live_sync/processor.rs: hold",
+            "relay/live_sync/processor.rs: hold",
+            "relay/live_sync/processor.rs: drive_due",
+            "relay/live_sync/processor.rs: drive_due",
+            "relay/live_sync/processor.rs: drive_due",
+            "relay/live_sync/processor.rs: drive_burst_open",
+            "relay/live_sync/processor.rs: burst_maintenance",
+            "relay/retick.rs: next_receive_retick",
+            "relay/runtime_transport.rs: set",
+            "relay/runtime_transport.rs: mode",
+            "relay/runtime_transport.rs: mode",
+            "relay/runtime_transport.rs: open_for_pass",
+            "relay/runtime_transport.rs: key_packages_may_publish",
+            "relay/runtime_transport.rs: is_leave_commit",
+            "relay/runtime_transport.rs: barred",
+            "relay/runtime_transport.rs: refusal_at",
+        ],
+        "the full mode is named somewhere new: it is for a caller whose claim that the app \
+         is `resumed` stands",
+    );
+    // A hold's gate carries a mode somebody named, or a background caller's
+    // token: it is made from one of the two and from nothing else, and only a
+    // named full mode reads as full.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    for (signature, body) in [
+        (
+            "pub const fn is_full(self) -> bool",
+            "{ matches!(self, Self::Mode(DriveMode::Full)) }",
+        ),
+        (
+            "impl From<DriveMode> for HoldGate",
+            "{ fn from(mode: DriveMode) -> Self { Self::Mode(mode) } }",
+        ),
+        (
+            "impl From<BackgroundSends> for HoldGate",
+            "{ fn from(sends: BackgroundSends) -> Self { Self::Background(sends) } }",
+        ),
+    ] {
+        assert_body(
+            &host,
+            signature,
+            body,
+            "a hold's gate is made from something other than a named mode or a caller's token",
         );
-        for (at, _) in source.match_indices("Publishing{") {
-            let literal = block_after(&source[at..], "Publishing{");
-            assert!(
-                !literal.contains(".."),
-                "{name} builds a driver that inherits fields: {literal}",
-            );
-            let mode = literal
-                .split("mode:")
-                .nth(1)
-                .unwrap_or_else(|| panic!("{name} builds a driver with no mode"))
-                .trim_end_matches('}')
-                .trim_end_matches(',')
-                .to_owned();
-            built.push((name.clone(), mode));
-        }
     }
-    built.sort();
-    let expected = [
-        // The circle manager's test seams (`#[cfg(any(test, feature =
-        // "test-utils"))]`), each over a scripted transport: never shipped.
-        ("haven-core/src/circle/manager.rs", "&DriveMode::FinishOnly"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::FinishOnly"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        ("haven-core/src/circle/manager.rs", "&DriveMode::Full"),
-        // The recovery read's seam, over `Inert`: it drives nothing, and the
-        // mode is the caller's `foreground`, as the bridge's `Claimed`.
-        ("haven-core/src/circle/manager.rs", "&mode"),
-        // The refetch, which a burst asks for too, and the sweep in the mode
-        // its entry names: the wake's in the one that only finishes.
-        ("haven-core/src/relay/catchup.rs", "&DriveMode::FinishOnly"),
-        ("haven-core/src/relay/catchup.rs", "drive_mode"),
-        ("haven-core/src/relay/live_sync/processor.rs", "&leash"),
-        // The bridge's driver entries: the `Claimed` mode their caller's word
-        // and the live plane's standing make, held by its one builder.
-        ("haven/rust_builder/src/api.rs", "&self.mode"),
-        // The soak rig's one builder (never shipped): the `Claimed` mode a
-        // caller's `true` and the live plane's standing make, as the bridge's.
-        ("tooling/soak/src/rig/circle.rs", "&self.mode"),
-    ]
-    .map(|(file, mode)| (file.to_owned(), mode.to_owned()));
-    let bridge = squash(&production_source(
-        &repo_root().join("haven/rust_builder/src/api.rs"),
-    ));
+    for (token, called) in [
+        (
+            "HoldGate::Mode(",
+            &[
+                "haven/rust_builder/src/api.rs: ingest_driven",
+                "nostr/mls/host.rs: try_receive",
+                "nostr/mls/host.rs: hold",
+                "relay/live_sync/processor.rs: finishing",
+                "relay/live_sync/processor.rs: hold",
+            ] as &[&str],
+        ),
+        (
+            "HoldGate::Background(",
+            &[
+                "nostr/mls/host.rs: drive_background_with",
+                "nostr/mls/host.rs: hold",
+            ],
+        ),
+        ("for HoldGate", &["nostr/mls/host.rs", "nostr/mls/host.rs"]),
+        // Read: whether an ingest may observe what it took in as a full hold.
+        (
+            ".is_full()",
+            &[
+                "relay/catchup.rs: ingest_judged",
+                "relay/fanout.rs: poll_one",
+            ],
+        ),
+    ] {
+        assert_callers(
+            token,
+            called,
+            "a hold's gate is made, or read, somewhere new",
+        );
+    }
+    let bridge = production("haven/rust_builder/src/api.rs");
+    // A poll's hold is full only in front of the user; away from it the hold
+    // only receives, under the token its caller was given.
     assert!(
-        bridge
-            .matches("mode:haven_core::relay::fanout::Claimed::new(&circle.inner,foreground),")
-            .count()
-            == 1
-            && bridge.matches("Claimed::new(").count() == 1,
-        "the bridge's driver takes its mode from something other than its caller's word",
+        squash(fn_body(&bridge, "pub async fn ingest_driven(").expect("ingest_driven")).contains(
+            "letgate=sends_token(foreground,background)\
+             .map_or(HoldGate::Mode(DriveMode::Full),|epoch|{\
+             BackgroundSends::receive_only(epoch).into()});\
+             letingested=circle.inner.ingest_polled(gate,&event);"
+        ),
+        "a poll's hold is full for a caller that did not say the app is in front",
     );
+    assert_body(
+        &bridge,
+        "const fn drive_mode(foreground: bool) -> DriveMode",
+        "{ if foreground { DriveMode::Full } else { DriveMode::FinishOnly } }",
+        "the bridge's mode is something other than its caller's word",
+    );
+    // The bridge's own spelling of a mode is that function's, handed the
+    // entry's own parameter each time.
+    let flat = squash(&bridge);
     assert_eq!(
-        built, expected,
-        "a driver is built somewhere new, or with a different mode: the full mode is for \
-         a caller whose claim that the app is `resumed` stands",
+        (
+            flat.matches("drive_mode(").count(),
+            flat.matches("drive_mode(foreground)").count(),
+            flat.matches("DriveMode::").count(),
+            flat.matches("DriveHold::Foreground").count(),
+            flat.matches("ifforeground{DriveHold::Foreground}else{DriveHold::Background(")
+                .count(),
+            // Made once and matched twice, each on `drive_hold`'s answer for
+            // the entry's own two parameters; the token likewise.
+            flat.matches("drive_hold(").count(),
+            flat.matches("drive_hold(foreground,background)").count(),
+            flat.matches("HoldGate::").count(),
+            flat.matches("sends_token(").count(),
+            flat.matches("sends_token(foreground,background)").count(),
+        ),
+        (3, 2, 3, 3, 1, 4, 3, 1, 5, 4),
+        "the bridge takes a mode from something other than its caller's word",
     );
-    // The NAME each literal is handed must be the binding this gate reads:
-    // a second source of a mode, or a `let` that shadows the one above the
-    // literal, passes every text pin there is.
-    let mut sources: Vec<(String, usize)> = Vec::new();
-    for file in scanned_sources() {
-        let name = file.to_string_lossy().replace('\\', "/");
-        let name = name.trim_start_matches(&format!("{root}/")).to_owned();
-        let count = squash(&production_source(&file))
-            .matches("implModeSourcefor")
-            .count();
-        if count > 0 {
-            sources.push((name, count));
+    // Who answers for a mode that can change under a pass: the live plane's
+    // leash, and the plain mode itself.
+    let mut sources = Vec::new();
+    for (name, source) in shipped_sources() {
+        let text = squash(source);
+        assert!(
+            !text.contains("DefaultforDriveMode")
+                && !text.contains("DefaultforPublishing")
+                && !text.contains("DefaultforHoldGate"),
+            "{name} gives a hold a mode nobody named",
+        );
+        for (at, _) in text.match_indices("ModeSourcefor") {
+            let on: String = text[at..].chars().take_while(|c| *c != '{').collect();
+            sources.push(format!("{name}: {on}"));
         }
     }
     assert_eq!(
         sources,
         [
-            // A mode, and the bridge's `Claimed`, which can only narrow.
-            ("haven-core/src/relay/fanout.rs", 2),
-            ("haven-core/src/relay/live_sync/drive.rs", 1),
-        ]
-        .map(|(file, count)| (file.to_owned(), count)),
-        "something new can answer for a driver's mode: a mode is its own source, and the \
-         live plane's leash is the one that can change",
+            "haven-core/src/relay/fanout.rs: ModeSourceforDriveMode",
+            "haven-core/src/relay/live_sync/drive.rs: ModeSourceforLeash<'_>",
+        ],
+        "something new can answer for a hold's mode",
     );
-    let processor =
-        production_source(&repo_root().join("haven-core/src/relay/live_sync/processor.rs"));
-    let live = squash(fn_body(&processor, "pub(super) async fn drive_due(").expect("drive_due"));
+    // What drives over a hold is built in one place, over the manager's own
+    // session and receive state; the recovery read builds one to ask, never to
+    // drive, and the test build's settling ingest builds one over the same
+    // manager for its one poll, which can only finish.
+    assert_callers(
+        "Publishing {",
+        &[
+            "circle/manager.rs: circle_recovery",
+            "circle/manager.rs: publishing",
+            "test_seams/mod.rs: ingest_and_settle_for_test",
+        ],
+        "a driver is built somewhere new",
+    );
     assert!(
-        live.matches("letleash=").count() == 1
-            && live.contains(
-                "letleash=Leash::counted(&self.lifecycle,&self.in_flight,self.halt.clone());"
-            ),
-        "the live plane hands its driver a leash other than the one taken over the \
-         session's lifecycle when the pass began",
+        squash(
+            fn_body(
+                &production("haven-core/src/test_seams/mod.rs"),
+                "pub async fn ingest_and_settle_for_test(",
+            )
+            .expect("the settling ingest"),
+        )
+        .contains(
+            "Publishing{host:self.host(),state:self.receive_state(),circles:self,}\
+             .poll_one(DriveMode::FinishOnly,&event,step).await?;"
+        ),
+        "the settling ingest drives over another manager's state, or in a mode that can \
+         begin a change",
     );
-}
-
-/// The item names that follow `prefix` in `source`: `fanout::Name`, each of
-/// `fanout::{A, B, self}`, and `fanout::*`. A renamed item comes back whole
-/// (`"B as C"`), so its caller can refuse it.
-fn names_after(source: &str, prefix: &str) -> Vec<String> {
-    let ident = |c: char| c.is_alphanumeric() || c == '_';
-    let mut names = Vec::new();
-    for (at, _) in source.match_indices(prefix) {
-        // `fanout::` as a path segment only, never the tail of a longer name.
-        if source[..at].chars().next_back().is_some_and(ident) {
-            continue;
-        }
-        let rest = source[at + prefix.len()..].trim_start();
-        if let Some(list) = rest.strip_prefix('{') {
-            let end = list.find('}').unwrap_or(list.len());
-            names.extend(
-                list[..end]
-                    .split(',')
-                    .map(|name| name.split_whitespace().collect::<Vec<_>>().join(" "))
-                    .filter(|name| !name.is_empty()),
-            );
-        } else {
-            let end = rest
-                .find(|c: char| !ident(c) && c != '*')
-                .unwrap_or(rest.len());
-            let renamed = rest[end..].trim_start().starts_with("as ");
-            names.push(if renamed {
-                format!("{} as _", &rest[..end])
-            } else {
-                rest[..end].to_owned()
-            });
-        }
+    let recovery = squash(
+        fn_body(
+            &production("haven-core/src/circle/manager.rs"),
+            "pub async fn circle_recovery(",
+        )
+        .expect("the recovery read"),
+    );
+    for drives in [".resume(", ".advance(", ".run_maintenance(", ".drive()"] {
+        assert!(
+            !recovery.contains(drives),
+            "the recovery read reaches `{drives}`: it is a read",
+        );
     }
-    names
 }
 
-/// Every product caller of an entry that records what the engine stages as a
-/// durable fanout, by file and function.
+/// Every product caller of an entry that makes the engine record a send, by
+/// file and function.
 ///
-/// A record nothing drives is the hazard: its commit is restored as pending
+/// A record nothing drives is the hazard: its change is restored as pending
 /// at every open, its circle's sends wait and its inbound traffic is held
-/// unread. So a staging entry may be called only from a path that also
-/// reaches a drive — the driver's own send-side entries, the sweep that
-/// drives, and the live plane in the lifecycle that drives — and a new
-/// caller shows here before it ships. `advance_for_drive` has a guard of its
-/// own (`scripts/ci/check_advance_convergence_sites.sh` A4).
+/// unread. So an entry that can record one may be called only from a path
+/// that also drives what is stored — the send-side entries over a full hold,
+/// the sweep, the live plane — and a new caller shows here before it ships.
+/// Each takes the hold it records in, so what is listed is who asks, and
+/// `assert_every_hold_of_the_session_is_named` lists who may hold.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn every_caller_of_a_staging_entry_is_a_path_that_drives() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let entries = [
-        ".process_event_staging(",
-        ".send_staging(",
-        ".send_staging_keeping(",
-        ".requeue_removal_staging(",
-        ".add_members_staging(",
-        ".remove_members_staging(",
-        ".update_relays_staging(",
-        ".repair_self_update_staging(",
-        ".post_join_self_update_staging(",
-        ".change_admin_policy_staging(",
-        ".admin_change(",
-        ".update_circle_relays_staging(",
-        ".propose_admin_handoff_staging(",
-        ".propose_self_demote_staging(",
-        ".repair_epoch_rotation_staging(",
-        ".fold_staged(",
-        ".serve_deadlines(",
-        ".seal_location_staging(",
-        ".send_location_staging(",
-        ".repair_deferred_send_staging(",
-        ".settle_inputs_for_drive(",
-        ".stage_due_eviction(",
-    ];
-    let root = repo_root().to_string_lossy().replace('\\', "/");
-    let mut callers = Vec::new();
-    for file in scanned_sources() {
-        let name = file.to_string_lossy().replace('\\', "/");
-        let name = name.trim_start_matches(&format!("{root}/")).to_string();
-        let source = production_source(&file);
-        for entry in entries {
-            for (at, _) in source.match_indices(entry) {
-                let body = enclosing_fn(&source, at);
-                let header = body.lines().next().unwrap_or_default();
-                let function = header
-                    .split("fn ")
-                    .nth(1)
-                    .and_then(|rest| rest.split(['(', '<']).next())
-                    .unwrap_or_default();
-                callers.push(format!(
-                    "{name}: {function} -> {}",
-                    &entry[1..entry.len() - 1]
-                ));
-            }
-        }
-        // A staging entry taken as a value, or called by its path
-        // (`Type::entry(&x, …)`), is a call the scan above cannot follow.
-        let flat = squash(&source);
-        for entry in entries {
-            let bare = format!("::{}", &entry[1..entry.len() - 1]);
-            for spelling in [",", ")", "("] {
+    let why = "an entry that records a send has a caller this gate does not name: a record \
+               nothing drives holds its circle's sends and its inbound traffic";
+    for (entry, from) in [
+        // A change asked for.
+        (
+            ".send_host_change(",
+            &["nostr/mls/changes.rs: ask", "relay/fanout.rs: ask_to_leave"] as &[&str],
+        ),
+        ("prepare_create_group(", &["relay/fanout.rs: create_circle"]),
+        (".publish_prepared(", &["relay/fanout.rs: create_circle"]),
+        (
+            ".schedule_manual_self_update(",
+            &["circle/manager.rs: repair_epoch_rotation"],
+        ),
+        // What an advance makes: a departed member's eviction, a change the
+        // engine queued, and every stored send that is due.
+        (
+            ".advance(",
+            &[
+                "nostr/mls/receive.rs: advance_once",
+                "relay/catchup.rs: drain_convergence",
+                "relay/catchup.rs: drive_circles",
+                "relay/fanout.rs: advance",
+                "relay/fanout.rs: settle",
+                "relay/fanout.rs: make_as",
+                "relay/fanout.rs: advance_leave",
+                "relay/fanout.rs: resume",
+                "relay/fanout.rs: reissue",
+                "relay/fanout.rs: poll_one",
+                "relay/fanout.rs: seal_location",
+                "relay/live_sync/processor.rs: drain_convergence",
+                "relay/live_sync/processor.rs: drive_circles",
+            ],
+        ),
+        (".settle(", &["circle/manager.rs: repair_epoch_rotation"]),
+        // What maintenance makes: the self-update a joiner owes, a key
+        // package's replacement.
+        (
+            ".run_maintenance(",
+            &[
+                "circle/manager.rs: maintain_key_package",
+                "relay/catchup.rs: drive_circles",
+                "relay/live_sync/processor.rs: drive_due",
+                "relay/live_sync/processor.rs: burst_maintenance",
+            ],
+        ),
+        (".run_due_maintenance(", &["relay/fanout.rs: resume"]),
+        (
+            ".run_due_maintenance_holding(",
+            &[
+                // The runtime's own call, under the hold's.
+                "nostr/mls/host.rs: run_due_maintenance_holding",
+                "nostr/mls/maintenance.rs: run_spaced",
+            ],
+        ),
+        // A location's record, which its own send ends.
+        (".sealing(", &["nostr/mls/changes.rs: send_location_read"]),
+        (
+            "send_location_read(",
+            &[
+                "nostr/mls/changes.rs: send_location",
+                "relay/fanout.rs: seal_location",
+            ],
+        ),
+    ] {
+        assert_callers(entry, from, why);
+    }
+    // What Repair's advance records is sent in its own full hold, and what a
+    // relay is still owed after it is the live session's drive to send.
+    let circle = production("haven-core/src/circle/manager.rs");
+    assert!(
+        squash(fn_body(&circle, "pub async fn repair_epoch_rotation(").expect("Repair")).contains(
+            "letmutd=self.full_hold().await?;ifd.retry_parked_pass(group){\
+             letreplayed=self.publishing().settle(&mutd,group).await;drop(d);\
+             self.wake_for_what_is_owed();"
+        ),
+        "Repair advances a circle outside its full hold, or leaves what that recorded to \
+         nobody",
+    );
+    // An entry taken as a value, or called by its path (`Type::entry(…)`), is
+    // a call the lists above cannot follow.
+    for (name, source) in shipped_sources() {
+        let text = squash(source);
+        for entry in [
+            "send_host_change",
+            "publish_prepared",
+            "schedule_manual_self_update",
+            "advance",
+            "run_maintenance",
+            "run_due_maintenance",
+            "run_due_maintenance_holding",
+            "sealing",
+            "drive",
+            "drive_with",
+            "drive_background",
+            "drive_background_with",
+            "receive",
+            "receive_with",
+        ] {
+            for path in ["Drive::", "Receive::", "SessionHost::", "ReceiveState::"] {
                 assert!(
-                    !flat.contains(&format!("{bare}{spelling}")),
-                    "{name} names {bare} by its path: its caller cannot be pinned",
+                    !text.contains(&format!("{path}{entry}")),
+                    "{name} names `{path}{entry}` by its path: its caller cannot be pinned",
                 );
             }
         }
     }
-    callers.sort();
-    let expected = [
-        // The session's own staging forms of its sends.
-        "haven-core/src/circle/manager.rs: add_members_staging -> add_members_staging",
-        // A change of the circle's admins, which stages nothing when the
-        // circle already has them.
-        "haven-core/src/circle/manager.rs: admin_change -> change_admin_policy_staging",
-        // The fold's own advance, for a call that makes no new commit.
-        "haven-core/src/circle/manager.rs: advance_as -> settle_inputs_for_drive",
-        "haven-core/src/circle/manager.rs: fold_into -> fold_staged",
-        // The post-join self-update MDK's obligation owes, in a full resume.
-        "haven-core/src/circle/manager.rs: post_join_self_update_staging -> fold_staged",
-        "haven-core/src/circle/manager.rs: post_join_self_update_staging -> post_join_self_update_staging",
-        "haven-core/src/circle/manager.rs: propose_admin_handoff_staging -> admin_change",
-        "haven-core/src/circle/manager.rs: propose_self_demote_staging -> admin_change",
-        "haven-core/src/circle/manager.rs: removal_staging -> remove_members_staging",
-        "haven-core/src/circle/manager.rs: removal_staging -> requeue_removal_staging",
-        "haven-core/src/circle/manager.rs: repair_deferred_send_staging -> serve_deadlines",
-        "haven-core/src/circle/manager.rs: repair_epoch_rotation_staging -> fold_staged",
-        "haven-core/src/circle/manager.rs: repair_epoch_rotation_staging -> repair_deferred_send_staging",
-        "haven-core/src/circle/manager.rs: repair_epoch_rotation_staging -> repair_deferred_send_staging",
-        "haven-core/src/circle/manager.rs: repair_epoch_rotation_staging -> repair_self_update_staging",
-        "haven-core/src/circle/manager.rs: seal_location_staging -> send_location_staging",
-        "haven-core/src/circle/manager.rs: serve_deadlines -> fold_staged",
-        "haven-core/src/circle/manager.rs: stage_due_eviction -> fold_staged",
-        "haven-core/src/circle/manager.rs: update_circle_relays_staging -> update_relays_staging",
-        // A test seam that lands what it stages through the driver's own
-        // drive (`land_staged_for_test`).
-        "haven-core/src/circle/manager.rs: update_relays_for_test -> update_relays_staging",
-        "haven-core/src/nostr/mls/manager.rs: add_members_staging -> send_staging",
-        // The full advance that finds the foreground ended once it has the
-        // engine: it settles as the plane that makes no commit does.
-        "haven-core/src/nostr/mls/manager.rs: advance_for_drive_while -> settle_inputs_for_drive",
-        "haven-core/src/nostr/mls/manager.rs: process_event_staging_for_test -> process_event_staging",
-        "haven-core/src/nostr/mls/manager.rs: remove_members_staging -> send_staging",
-        "haven-core/src/nostr/mls/manager.rs: requeue_removal_staging -> send_staging_keeping",
-        "haven-core/src/nostr/mls/manager.rs: send_location_staging_for_test -> send_location_staging",
-        "haven-core/src/nostr/mls/manager.rs: send_staging -> send_staging_keeping",
-        "haven-core/src/nostr/mls/manager.rs: update_relays_staging -> send_staging",
-        // The sweep that drives.
-        "haven-core/src/relay/catchup.rs: advance -> settle_inputs_for_drive",
-        "haven-core/src/relay/catchup.rs: ingest -> process_event_staging",
-        "haven-core/src/relay/catchup.rs: resolve -> fold_staged",
-        // The driver's send-side entries, its poll and send entries, and
-        // its resume.
-        "haven-core/src/relay/fanout.rs: add_members -> add_members_staging",
-        "haven-core/src/relay/fanout.rs: hand_over -> propose_admin_handoff_staging",
-        "haven-core/src/relay/fanout.rs: ingest_for_poll -> fold_staged",
-        "haven-core/src/relay/fanout.rs: ingest_for_poll -> process_event_staging",
-        "haven-core/src/relay/fanout.rs: post_join -> post_join_self_update_staging",
-        "haven-core/src/relay/fanout.rs: reinvite_one -> stage_due_eviction",
-        "haven-core/src/relay/fanout.rs: reissue_withdrawn -> stage_due_eviction",
-        "haven-core/src/relay/fanout.rs: remove_members -> remove_members_staging",
-        "haven-core/src/relay/fanout.rs: repair_rotation -> repair_epoch_rotation_staging",
-        "haven-core/src/relay/fanout.rs: requeue_removal -> requeue_removal_staging",
-        "haven-core/src/relay/fanout.rs: resume -> serve_deadlines",
-        "haven-core/src/relay/fanout.rs: resume -> stage_due_eviction",
-        "haven-core/src/relay/fanout.rs: seal_location -> repair_deferred_send_staging",
-        "haven-core/src/relay/fanout.rs: seal_location -> seal_location_staging",
-        "haven-core/src/relay/fanout.rs: step_down -> propose_self_demote_staging",
-        "haven-core/src/relay/fanout.rs: update_relays -> update_circle_relays_staging",
-        // The live plane, where the lifecycle has said how it receives:
-        // the inputs-only advance is the plane's that makes no commit.
-        "haven-core/src/relay/live_sync/processor.rs: advance -> settle_inputs_for_drive",
-        "haven-core/src/relay/live_sync/processor.rs: ingest -> process_event_staging",
-        "haven-core/src/relay/live_sync/processor.rs: resolve -> fold_staged",
-        // The bridge's directory test, in a module this reader keeps (its
-        // `#[cfg(test)]` is followed by a second attribute): it stages an add
-        // and refuses it, so its circle reads a change in flight.
-        "haven/rust_builder/src/api.rs: the_picker_reconcile_never_asks_for_the_withdrawing_mode -> add_members_staging",
-        // The soak rig's arms that stage one commit under its record and then
-        // have the product's driver drive it (never shipped): S05's failed
-        // confirm, S14's restart race, S19's commit gap, S22's oversized
-        // commit and S24's routing collision.
-        "tooling/soak/src/scenarios/s05_publish_confirm.rs: confirm_err -> update_circle_relays_staging",
-        "tooling/soak/src/scenarios/s14_restart_race.rs: stage_and_drive_unacknowledged -> update_relays_staging",
-        "tooling/soak/src/scenarios/s19_duplicate_reorder.rs: commit_gap -> update_circle_relays_staging",
-        "tooling/soak/src/scenarios/s22_oversized_event.rs: stage -> update_circle_relays_staging",
-        "tooling/soak/src/scenarios/s24_routing_collision.rs: rotate_onto -> send_staging",
-    ];
-    assert_eq!(
-        callers,
-        expected.map(str::to_owned),
-        "an entry that records a durable fanout has a caller this gate does not name: a \
-         record nothing drives holds its circle's sends and its inbound traffic",
-    );
-
-    // Two ways to the same recording that the list above does not see,
-    // because neither is a method named in it: the fold a staging send folds
-    // into, and the DISPOSITION a fold is handed — one that records, handed
-    // on somewhere new, would write a record on a path nothing drives.
-    let manager = production_source(&repo_root().join("haven-core/src/circle/manager.rs"));
-    let by_fn = |token: &str| -> Vec<String> {
-        let mut found: Vec<String> = manager
-            .match_indices(token)
-            .map(|(at, _)| {
-                let body = enclosing_fn(&manager, at);
-                let header = body.lines().next().unwrap_or_default();
-                header
-                    .split("fn ")
-                    .nth(1)
-                    .and_then(|rest| rest.split(['(', '<']).next())
-                    .unwrap_or_default()
-                    .to_owned()
-            })
-            .collect();
-        found.sort();
-        found
-    };
-    assert_eq!(
-        (
-            by_fn(".fold_into("),
-            by_fn("Disposition::recording("),
-            by_fn("Disposition::Stage {"),
-            by_fn("Disposition::Settle {"),
-            squash(fn_body(&manager, "const fn recording(").expect("Disposition::recording")),
-            squash(&manager)
-                .matches("Self::Stage{now_ms,still}")
-                .count()
-                + squash(&manager).matches("Self::Settle{now_ms}").count(),
-        ),
-        (
-            vec![
-                "seal_location_staging".to_owned(),
-                "seal_location_staging".to_owned(),
-                "seal_location_staging".to_owned(),
-            ],
-            vec!["fold_staged".to_owned(), "settle_fanout".to_owned()],
-            // Matched in the advance, and made in one place besides the
-            // constructor: the full drive's own re-staging of a due eviction.
-            vec!["advance_as".to_owned(), "stage_due_eviction".to_owned()],
-            // And the inputs-only one a seal drains parked rows with.
-            vec!["advance_as".to_owned(), "seal_location_staging".to_owned()],
-            "{matchstill.decided(){DriveMode::Full=>Self::Stage{now_ms,still},\
-             DriveMode::FinishOnly=>Self::Settle{now_ms},}}"
-                .to_owned(),
-            2,
-        ),
-        "the fold of a staging send is reached from a new path, or a disposition that \
-         records is made or handed on somewhere new",
+    // The sends under the two guards: a receive hold's own is a location's
+    // alone, and everything else is the drive's.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    let admits = squash(fn_body(&host, "fn admits(").expect("Drive::admits"));
+    assert!(
+        admits.starts_with(
+            "{ifmatches!(intent,SendIntent::AppMessage{..}){returnErr(NotMade::Location);}"
+        ) && admits.contains(
+            "Ok(None)=>Ok(()),Ok(Some(unsent))ifasks_again(intent,&unsent.members)=>Ok(()),\
+             _=>Err(NotMade::RemovalUnsent),"
+        ) && squash(fn_body(&host, "pub async fn send_host_change(").expect("send_host_change"))
+            .contains("self.admits(&intent)"),
+        "a location is sent as a change, or a change is asked for over a removal left unsent",
     );
 }
 
-/// Two dispositions run side by side in the catch-up plane and in the live
-/// plane, and one commit or proposal is never sent by both.
+/// The sweep and the live plane record what they make and send none of it
+/// beside the runtime, so one commit or proposal never leaves the device
+/// twice over.
 ///
-/// Every plane the sweep runs drives what it records: no sweep has a
-/// ladder. What keeps a recorded commit or proposal the driver's alone is
-/// pinned here at source, and by behaviour in `catchup_sweep_e2e` and
-/// `live_plane_drive_e2e`:
-///
-/// * the sweep's disposition folds what no record could be written for and
-///   hands everything to the driver's `settle_staged`; the wake's sweep and
-///   the refetch drive in the mode that makes no commit;
-/// * staging takes every commit and proposal it records OUT of the work it
-///   hands back, and registers the event as the driver's in the same hold;
-/// * the publish client refuses a fanout-owned event first, in
-///   `relay::manager`'s own
-///   `every_method_that_publishes_a_callers_event_refuses_a_fanout_owned_one_first`.
+/// Neither plane holds anything that could publish: the sweep's relay client
+/// only fetches, and the live plane's driver is the circle manager's session,
+/// whose transport is the one way out. By behaviour, in `catchup_sweep_e2e`
+/// and `live_plane_drive_e2e`; the publish client refuses an event the runtime
+/// owns first, in `relay::manager`'s own
+/// `every_method_that_publishes_a_callers_event_refuses_a_fanout_owned_one_first`.
 #[test]
 fn a_commit_or_proposal_a_sweep_records_is_sent_by_the_driver_alone() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let sweep = production_source(&repo_root().join("haven-core/src/relay/catchup.rs"));
-    let resolve = squash(
-        fn_body(&sweep, "async fn resolve(").expect("catchup.rs must define Plane::resolve"),
+    // Everything that publishes an event of its caller's, wherever it is.
+    assert_callers(
+        ".publish_event(",
+        &["haven/rust_builder/src/api.rs: publish_event"],
+        "a plane publishes an event itself",
     );
-    assert!(
-        resolve.contains(".fold_staged(unrecorded,false,")
-            && resolve.ends_with(
-                ".settle_staged(circle_mgr,recorded,handed_back).await;driven.report(&outcome);}"
-            ),
-        "the sweep disposes of a batch other than through the driver",
+    assert_callers(
+        ".publish_event_background(",
+        &[],
+        "a plane publishes an event itself",
     );
-    let refetch = squash(
-        fn_body(&sweep, "pub async fn run_refused_refetch(")
-            .expect("catchup.rs must define run_refused_refetch"),
-    );
-    assert!(
-        refetch.contains("mode:&DriveMode::FinishOnly,}")
-            && refetch.contains("Plane::driving(relay_mgr,&publishing,deadline)"),
-        "the refetch, which a background wake runs, makes a commit",
-    );
-
-    let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    for (signature, own) in [
-        (
-            "fn put_commit_fanout(",
-            "crate::relay::fanout::own(fanout.message_id());",
-        ),
-        (
-            "fn put_proposal_fanout(",
-            "crate::relay::fanout::own(fanout.message_id());",
-        ),
-    ] {
-        let body = squash(fn_body(&session, signature).unwrap_or_else(|| panic!("{signature}")));
-        assert!(
-            body.find("session.put_outbound_fanout(&fanout)") < body.find(own),
-            "{signature} must make a recorded event the driver's alone in the hold \
-             that records it",
-        );
-    }
-    let stage = squash(fn_body(&session, "async fn stage_commits(").expect("stage_commits"));
-    assert!(
-        stage.contains("Ok(id)=>proposals.push(id),") && stage.contains("Err(_)=>kept.push(item),"),
-        "a recorded proposal must leave the work handed back, and only an \
-         unrecorded one stay in it",
-    );
-
-    the_live_plane_sends_what_it_records_from_its_drive_alone();
-    the_driver_and_its_entries_hand_no_commit_to_a_publisher();
-}
-
-/// The driver's own half: nothing it folds is handed to a ladder. Every
-/// engine call behind its entries records what it stages, so the one thing
-/// its publisher of unrecorded things is handed besides a Welcome is a
-/// proposal no record could be written for — never a commit — and the
-/// staging forms of the location send and of its repair surface nothing to
-/// the legacy obligation table.
-fn the_driver_and_its_entries_hand_no_commit_to_a_publisher() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let driver = production_source(&repo_root().join("haven-core/src/relay/fanout.rs"));
-    let flat = squash(&driver);
-    assert!(
-        !flat.contains("publish_then_resolve")
-            && !flat.contains("RESOLVE_RUNAWAY_CAP")
-            && !flat.contains(".confirm_published(")
-            && !flat.contains(".publish_failed(")
-            && flat.matches(".publish_unrecorded(").count() == 1,
-        "the driver runs a publish-and-resolve ladder again, or hands its publisher \
-         something from a second place",
-    );
-    let unrecorded =
-        squash(fn_body(&driver, "async fn send_unrecorded(").expect("fanout.rs: send_unrecorded"));
-    // The admission is asked by each caller before the send — once for a pass
-    // of Welcomes, whose sends begin at one instant — and by nothing else.
-    let admitted = "ifself.may_send_unrecorded(){";
-    let callers = ["async fn dispose(", "async fn send_welcomes("].map(|caller| {
-        squash(fn_body(&driver, caller).unwrap_or_else(|| panic!("fanout.rs: {caller}")))
+    let planes = shipped_sources().iter().filter(|(name, _)| {
+        name.contains("/relay/live_sync/")
+            || [
+                "relay/catchup.rs",
+                "relay/retick.rs",
+                "relay/negentropy.rs",
+                "relay/fanout.rs",
+            ]
+            .iter()
+            .any(|plane| name.ends_with(plane))
     });
-    assert!(
-        squash(
-            fn_body(&driver, "fn may_send_unrecorded(").expect("fanout.rs: may_send_unrecorded")
-        ) == "{self.mode.mode()==DriveMode::Full&&self.allows(PUBLISHER_BUDGET_MS)}"
-            && unrecorded.contains(".publish_unrecorded(")
-            && flat.matches(".send_unrecorded(").count() == 2
-            && callers.iter().all(|body| {
-                body.find(admitted)
-                    .zip(body.find(".send_unrecorded("))
-                    .is_some_and(|(asked, sent)| asked < sent)
-                    && body.matches(".send_unrecorded(").count() == 1
-            }),
-        "something with no record is published outside the full mode, or outside \
-         `send_unrecorded`",
-    );
-    let dispose = squash(fn_body(&driver, "async fn dispose(").expect("fanout.rs: dispose"));
-    assert!(
-        dispose.contains("letDecryptedIngest{results:replayed,proposals,}=handed_back;")
-            && !dispose.contains("pending"),
-        "the driver's disposition takes a commit up again",
-    );
-    let manager = production_source(&repo_root().join("haven-core/src/circle/manager.rs"));
-    for signature in [
-        "pub(crate) async fn seal_location_staging(",
-        "pub(crate) async fn repair_deferred_send_staging(",
-        "pub(crate) async fn stage_due_eviction(",
-        "async fn fold_into(",
-    ] {
-        let body = squash(fn_body(&manager, signature).unwrap_or_else(|| panic!("{signature}")));
-        for legacy in [
-            "surface_co_drained_auto_commits",
-            "owe_removal_publish",
-            "collect_deferred_work",
-            "surface_auto_commit",
-            ".advance_convergence(",
-            ".advance_for_receive(",
-            "fold_resolved_publish(",
-            ".send_location(",
-            "Disposition::HandBack",
+    let mut read = 0;
+    for (name, source) in planes {
+        read += 1;
+        for sender in [
+            "publish_event",
+            "offer_event_to(",
+            "offer_profile_event(",
+            "publish_profile_event(",
+            "write_event(",
+            ".send_event",
+            ".send_msg",
+            "ClientMessage::event(",
+            ".confirm_published(",
+            ".publish_failed(",
         ] {
             assert!(
-                !body.contains(legacy),
-                "{signature} reaches `{legacy}`: a staging form hands nothing to a ladder \
-                 and writes nothing into the legacy obligation table",
+                !source.contains(sender),
+                "{name} reaches `{sender}`: what a plane records is the runtime's alone \
+                 to send",
             );
         }
     }
+    assert!(read > 8, "the planes this gate reads have moved");
+
+    // One transport, over the publish client of the session's own manager.
+    assert_callers(
+        "runtime_transport(",
+        &["nostr/mls/open.rs: open_host"],
+        "a second transport is built",
+    );
+    assert_callers(
+        ".publish_client()",
+        &["circle/manager.rs: new"],
+        "the publish client is handed out somewhere new",
+    );
+    // The live plane's driver is that manager's session, and the pool it
+    // closes for a gap is the one that session sends on.
+    let session = production("haven-core/src/relay/live_sync/session.rs");
+    assert_body(
+        &session,
+        "pub fn new_local(",
+        "{ let drive_pool = circle.drive_pool(); let driver = LiveDriver::of(&circle);
+            Self::assemble(circle, driver, Some(drive_pool)) }",
+        "the live plane drives over something other than its circle manager's session",
+    );
 }
 
-/// No product path leaves a change of a group queued unsaid — which is what
-/// lets a session open retire every one it finds
-/// (`retire_queued_group_changes`). Each legacy entry that can queue one
-/// takes it back in the hold that queued it, and the entries that answer
-/// "queued" — the driver's send-side ones — are called only by the bridge's
-/// `*_driven` entries, once each, whose typed outcome says `Queued` to the
-/// app: a change left queued there is retired, told, at the next open, a cost
-/// the app's screens state (W9n).
+/// The send pool is closed with ONE `disconnect`, which stops a relay's
+/// connection task reliably only when that task has no retry schedule.
+fn assert_one_disconnect_closes_the_drive_pool(session: &str) {
+    let relays = production("haven-core/src/relay/manager.rs");
+    assert_body(
+        session,
+        "async fn close_drive_pool(",
+        "{ if self.drive_pool.is_some() {
+            self.circle.host().send_pool().close_when_idle(CloseUntil::Reopened).await; } }",
+        "a pause closes the pool the session's sends ride past its own count",
+    );
+    assert_callers(
+        "close_pool(",
+        &[
+            "relay/manager.rs: shutdown",
+            "relay/send_pool.rs: close_if_owed",
+        ],
+        "a send pool is closed from somewhere new",
+    );
+    assert_body(
+        &relays,
+        "async fn close_pool(",
+        "{ client.disconnect().await; let _ = client.remove_all_relays().force().await; }",
+        "closing the pool is one `disconnect`, then drops every relay: a relay object a \
+         `disconnect` found without a connection task ends its next dial",
+    );
+    assert!(
+        fn_body(&relays, "fn publish_relay_options")
+            .expect("manager.rs must define publish_relay_options")
+            .contains(".reconnect(false)"),
+        "a publish relay must be registered with reconnection off: the pool is closed with \
+         one `disconnect`, which leaves a reconnecting relay's task armed on the crate's \
+         retry schedule, so it would re-open a socket inside a background gap",
+    );
+}
+
+/// A change of a group the user asked for that cannot be made now is queued,
+/// and never unsaid (Security Rule 13, invariant 3). The engine keeps the
+/// queue, a later full hold makes it, and no plane drops it without telling
+/// its circle.
+///
+/// Pinned: a change is asked for only over a hold that may begin one, by the
+/// one road that keeps what it was asked before it asks; what the engine
+/// answers crosses to the app as a typed outcome that has a `Queued`; a full
+/// hold's resume counts a circle with a queue as due, and the live plane's
+/// drive starts from every live circle but those the user left; and each
+/// deletion from the queue comes after the note that tells it. That the drive
+/// then advances each of them is `live_sync::processor`'s
+/// `a_drive_begins_no_circle_once_its_lifecycle_has_ended_or_its_deadline_has_come`.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn no_product_path_leaves_a_group_change_queued() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let root = repo_root().to_string_lossy().replace('\\', "/");
-    for file in scanned_sources() {
-        let name = file.to_string_lossy().replace('\\', "/");
-        let name = name.trim_start_matches(&format!("{root}/")).to_owned();
-        if name.ends_with("relay/fanout.rs") || name.starts_with("tooling/soak/") {
-            continue;
-        }
-        let text = squash(&production_source(&file));
-        // The driver's send-side entries, by the three names nothing else
-        // has, and the other three in the only files that can name a driver.
-        let names_a_driver =
-            name.ends_with("relay/catchup.rs") || name.ends_with("relay/live_sync/processor.rs");
-        let the_bridge = name.ends_with("haven/rust_builder/src/api.rs");
-        // The circle manager's test seams drive as the bridge does, over
-        // scripted transports; nothing else of it may.
-        let seams_only = name.ends_with("haven-core/src/circle/manager.rs");
-        let plain = production_source(&file);
-        for entry in [".admin_handoff(", ".self_demote(", ".repair_rotation("] {
-            if the_bridge {
-                assert_eq!(
-                    text.matches(entry).count(),
-                    1,
-                    "{name} calls the driver's `{entry}` beside its one `*_driven` entry",
-                );
-                continue;
-            }
-            if seams_only {
-                for (at, _) in plain.match_indices(entry) {
-                    let header = enclosing_fn(&plain, at);
-                    let header = header.lines().next().unwrap_or_default();
-                    assert!(
-                        header.contains("_for_test("),
-                        "{name} calls the driver's `{entry}` outside a test seam",
-                    );
-                }
-                continue;
-            }
-            assert!(!text.contains(entry), "{name} calls the driver's `{entry}`");
-        }
-        for entry in [".remove_members(", ".add_members(", ".update_relays("] {
-            assert!(
-                !names_a_driver || !text.contains(entry),
-                "{name} calls the driver's `{entry}`",
-            );
-        }
-        // The session's own sends that keep what the engine queues, by
-        // METHOD NAME: whatever the receiver is called, and by path as well as
-        // by dot. The circle manager's entries of the same names take a
-        // queued change back, so each file's calls are counted, and a new one
-        // — whichever it reaches — is named here before it ships.
-        if name.ends_with("nostr/mls/manager.rs") {
-            continue;
-        }
-        // Today: the bridge's `*_driven` entries' one call each of the
-        // driver's `add_members`, `remove_members` and `update_relays`, and
-        // the circle manager's test seams' one call each of the driver's
-        // `add_members` and `remove_members`.
-        for (method, allowed) in [
-            (
-                "add_members",
-                usize::from(seams_only) + usize::from(the_bridge),
-            ),
-            (
-                "remove_members",
-                usize::from(seams_only) + usize::from(the_bridge),
-            ),
-            ("update_relays", usize::from(the_bridge)),
-        ] {
-            assert_eq!(
-                text.matches(&format!(".{method}(")).count()
-                    + text.matches(&format!("::{method}(")).count(),
-                allowed,
-                "{name} calls `{method}` somewhere new: on the session it leaves a queued \
-                 change queued",
-            );
-            if seams_only {
-                for (at, _) in plain.match_indices(&format!(".{method}(")) {
-                    let header = enclosing_fn(&plain, at);
-                    assert!(
-                        header
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .contains("_for_test("),
-                        "{name} calls `{method}` outside a test seam",
-                    );
-                }
-            }
-        }
-        // And the plain send, which takes any intent: only the session's own
-        // file builds one, so nothing else has a change to hand it.
-        assert!(
-            !text.contains("SendIntent::")
-                && !text.contains(".send(intent")
-                && !text.contains("SessionManager::send("),
-            "{name} builds or sends an intent itself: the session's entries are the only \
-             way to one, and each is counted above",
+    // A change's one road: the send-side entries, each through `make`.
+    for (call, from) in [
+        (
+            ".make(",
+            &[
+                "relay/fanout.rs: remove_members",
+                "relay/fanout.rs: add_members",
+                "relay/fanout.rs: update_relays",
+                "relay/fanout.rs: admin_handoff",
+                "relay/fanout.rs: self_demote",
+            ] as &[&str],
+        ),
+        (
+            "make_as(",
+            &["relay/fanout.rs: make", "relay/fanout.rs: hand_over"],
+        ),
+        (" change(d, ", &["relay/fanout.rs: make_as"]),
+        (
+            ".may_change(",
+            &[
+                "relay/fanout.rs: make_as",
+                "relay/fanout.rs: hand_over_and_leave",
+            ],
+        ),
+        (
+            ".remove_members(",
+            &["circle/manager.rs: remove_members_driven"],
+        ),
+        (".add_members(", &["circle/manager.rs: add_with"]),
+        (
+            ".update_relays(",
+            &["circle/manager.rs: update_circle_relays_driven"],
+        ),
+        (
+            ".admin_handoff(",
+            &["circle/manager.rs: admin_handoff_driven"],
+        ),
+        (".self_demote(", &["circle/manager.rs: self_demote_driven"]),
+        (".create_circle(", &["circle/manager.rs: create_with"]),
+    ] {
+        assert_callers(
+            call,
+            from,
+            "a change of a group is asked for on a road whose answer this gate does not \
+             follow to the app",
         );
     }
-    // The epoch-rotation repair is a self-update the session asks for, and
-    // the hold that asks retires the one the engine queued in its place; no
-    // plain admin-policy send is left to keep one.
-    let manager = production_source(&repo_root().join("haven-core/src/circle/manager.rs"));
-    let flat = squash(&manager);
-    let repair = squash(
-        fn_body(
-            &manager,
-            "pub(crate) async fn repair_epoch_rotation_staging(",
+    // Who builds an intent that can change a group.
+    for (intent, from) in [
+        ("SendIntent::Invite {", vec!["relay/fanout.rs: add_members"]),
+        (
+            "SendIntent::UpdateAppComponents {",
+            vec![
+                "relay/fanout.rs: admin_change",
+                "relay/fanout.rs: update_relays",
+            ],
+        ),
+        (
+            "SendIntent::RemoveMembers {",
+            vec![
+                "nostr/mls/host.rs: removals_to_ask",
+                "relay/fanout.rs: remove_members",
+            ],
+        ),
+        ("SendIntent::Leave {", vec!["relay/fanout.rs: ask_to_leave"]),
+        (
+            "SendIntent::StepDownAndLeave {",
+            vec!["relay/fanout.rs: ask_to_leave"],
+        ),
+        ("SendIntent::UpdateGroupData {", vec![]),
+        ("SendIntent::Disband {", vec![]),
+        ("SendIntent::EnableDisbanding {", vec![]),
+    ] {
+        assert_eq!(
+            built(intent),
+            from.iter()
+                .map(|site| format!("haven-core/src/{site}"))
+                .collect::<Vec<_>>(),
+            "`{intent} …}}` is built somewhere new",
+        );
+    }
+    let fanout = production("haven-core/src/relay/fanout.rs");
+    let refused = "ifself.host.gate().mode()!=Some(DriveMode::Full)\
+                   {returnErr(CircleError::ForegroundOnly);}";
+    assert!(
+        squash(fn_body(&fanout, "fn may_change(").expect("may_change"))
+            .starts_with(&format!("{{{refused}")),
+        "a change is asked for over a hold that may not begin one",
+    );
+    let made = squash(fn_body(&fanout, "async fn make_as(").expect("make_as"));
+    assert!(
+        made.find("self.may_change(d,group,for_leave)?;")
+            .zip(made.find("change(d,self.host,intent).await"))
+            .is_some_and(|(asked, made)| asked < made)
+            && made.contains("status:made.into(),"),
+        "a change is made before it is asked whether it may be, or its outcome is dropped",
+    );
+    for signature in ["async fn ask_to_leave(", "pub async fn create_circle("] {
+        let body = squash(fn_body(&fanout, signature).unwrap_or_else(|| panic!("{signature}")));
+        let call = [".send_host_change(", ".prepare_create_group("]
+            .iter()
+            .find_map(|call| body.find(call))
+            .expect("the engine call");
+        assert!(
+            body.find(refused).is_some_and(|asked| asked < call),
+            "`{signature}` asks the engine over a hold that may not begin a change",
+        );
+    }
+
+    // What was asked is kept before the engine is asked, or it is not asked.
+    let changes = production("haven-core/src/nostr/mls/changes.rs");
+    let ask = squash(fn_body(&changes, "pub(super) async fn ask(").expect("ask"));
+    let kept = ask
+        .find(
+            "letkept=notes.set_removes_nobody(&group,removes.is_empty())\
+             &&notes.keep_asked_change(&group,&unstaged(),&removes);\
+             if!kept{notes.forget_asked_change(&group,&unstaged());\
+             returnErr(ChangeError::Unkept);}",
         )
-        .expect("repair_epoch_rotation_staging"),
-    );
-    let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let ask =
-        squash(fn_body(&session, "async fn send_self_update_now(").expect("send_self_update_now"));
+        .expect("what a change asks is kept, or the change is not asked for");
     assert!(
-        !flat.contains(".update_admin_policy(")
-            && repair.contains(".repair_self_update_staging(")
-            && ask
-                .find(".send(SendIntent::SelfUpdate{")
-                .is_some_and(|send| Some(send)
-                    < ask.find("self.retire_queued_self_updates(session,group_id)")),
-        "a self-update the engine queued is kept past the hold that asked for it",
+        ask.find("d.send_host_change(")
+            .is_some_and(|sent| kept < sent),
+        "the engine is asked for a change before what it asks is kept",
     );
-    let open = squash(
-        fn_body(&session, "fn settle_fanouts_before_open(").expect("settle_fanouts_before_open"),
-    );
-    let sweep = squash(
-        fn_body(&session, "fn retire_queued_group_changes(").expect("retire_queued_group_changes"),
-    );
-    assert!(
-        open.ends_with(
-            "letswept=ifnotes_are_kept{retire_queued_group_changes(store,notes)}else{Ok(())};\
-             repaired.and(swept)}"
-        ) && open
-            .find(
-                "letrepaired=try_recordless_removals(store,own_identity,&settled_groups,\
-                 highest_ref,notes);"
-            )
-            .is_some_and(|repair| Some(repair) < open.find("retire_queued_group_changes("))
-            && session.matches("try_recordless_removals(").count() == 2
-            && session.matches("retire_queued_group_changes(").count() == 2
-            // A removal is said as one, and everybody it names is kept
-            // beside the note — what holds the circle's sends away from the
-            // foreground while one of them is still listed: both written
-            // before the change is deleted.
-            && sweep.contains(
-                "letnamed:&[MemberId]=match&queued.intent{\
-                 SendIntent::RemoveMembers{members,..}=>members,_=>&[],};\
-                 letdropped=ifnamed.is_empty(){ChangeNote::QueuedChangeDropped}\
-                 else{ChangeNote::QueuedRemovalDropped};"
-            )
-            && sweep
-                .find(
-                    "iftold&&((!named.is_empty()\
-                     &&!notes.keep_removal_targets(&group_id,named,set_aside_epoch,\
-                     asks_spent(&queued),))||!notes.note(&group_id,dropped)){break;}"
-                )
-                .zip(sweep.find("store.delete_queued_outbound_intent("))
-                .is_some_and(|(told, deleted)| told < deleted)
-            // And read again once the engine can say who is listed, in the
-            // open itself: a removal of nobody still in the circle holds
-            // nothing.
-            && squash(fn_body(&session, "fn open_session(").expect("open_session"))
-                .find("settle_fanouts_after_open(&message_store,&session);")
-                .zip(
-                    squash(fn_body(&session, "fn open_session(").expect("open_session")).find(
-                        "forgroup_idinmessage_store.list_groups().unwrap_or_default(){\
-                         let_=removal_unmade(&message_store,commit_notes.as_ref(),&session,\
-                         &group_id);}"
-                    )
-                )
-                .is_some_and(|(settled, read)| settled < read)
-            && sweep.contains(
-                "ifletErr(e)=store.delete_queued_outbound_intent(&queued.id){\
-                 iftold&&!told_before{notes.clear(&group_id,dropped);}\
-                 returnErr(e);}"
-            ),
-        "the open no longer retires a queued change; retires one before its circle is \
-         told, ahead of the removal repair or behind a note that dies with the process; \
-         does not say a removal as one, or lets its circle be sealed for from the \
-         background; or leaves a note standing for a change it could not delete",
-    );
-    // The driver's one product caller of a removal, decision 180's re-queue,
-    // reaches the engine only through the staging form that takes back what
-    // the engine queues, in the hold that queued it.
-    let fanout = production_source(&repo_root().join("haven-core/src/relay/fanout.rs"));
-    let requeue = squash(
-        fn_body(&fanout, "async fn requeue_set_aside_removals(")
-            .expect("requeue_set_aside_removals"),
-    );
-    let ask = squash(fn_body(&fanout, "async fn requeue_removal(").expect("requeue_removal"));
-    let keeping =
-        squash(fn_body(&session, "async fn send_staging_keeping(").expect("send_staging_keeping"));
-    assert!(
-        requeue.contains("self.requeue_removal(circle,&group_id,&named)")
-            && !requeue.contains(".remove_members(")
-            && ask.contains(".requeue_removal_staging(")
-            && !ask.contains(".remove_members_staging(")
-            && squash(
-                fn_body(&session, "pub(crate) async fn requeue_removal_staging(")
-                    .expect("requeue_removal_staging")
-            )
-            .contains("now_ms,false,)")
-            && keeping.contains(
-                "iflet(false,Ok(staged))=(keep_queued,&staged){\
-                 self.take_back_queued(&mutsession,&staged.effects);}drop(session);"
-            ),
-        "decision 180's re-queue can leave a removal queued: it no longer reaches the engine \
-         only through the staging form that takes back what the engine queues",
-    );
-}
 
-/// The live plane's half of
-/// `a_commit_or_proposal_a_sweep_records_is_sent_by_the_driver_alone`: its
-/// disposition of a batch sends nothing, and its drive sends through the
-/// drive pool alone.
-fn the_live_plane_sends_what_it_records_from_its_drive_alone() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let processor =
-        production_source(&repo_root().join("haven-core/src/relay/live_sync/processor.rs"));
-    let resolve =
-        squash(fn_body(&processor, "async fn resolve(").expect("processor.rs must define resolve"));
+    // The answer crosses typed, `Queued` among the arms.
     assert!(
-        !squash(&processor).contains("resolve_publish_work("),
-        "the live plane has a ladder again",
+        squash(&fanout).contains(
+            "implFrom<Made>forEvolutionStatus{fnfrom(made:Made)->Self{matchmade{\
+             Made::Confirmed=>Self::Confirmed,Made::RolledBack=>Self::RolledBack,\
+             Made::Unresolved=>Self::Unresolved,Made::Queued=>Self::Queued,\
+             Made::AlreadySo=>Self::AlreadySo,}}}"
+        ),
+        "a queued change is answered as something else",
     );
-    for sender in ["publisher", "publish_proposals(", "publish_unrecorded("] {
+    let bridge = production("haven/rust_builder/src/api.rs");
+    let flat = squash(&bridge);
+    assert!(
+        flat.contains("S::Queued=>Self::Queued,"),
+        "the bridge does not tell the app a change is queued",
+    );
+    // The bridge asks for each change once, through the entry its caller's
+    // word opens.
+    for (entry, core) in [
+        ("create_circle_driven", "create_circle_driven("),
+        ("add_members_driven", "add_members_driven("),
+        ("remove_members_driven", "remove_members_driven("),
+        (
+            "update_circle_relays_driven",
+            "update_circle_relays_driven(",
+        ),
+        ("admin_handoff_driven", "admin_handoff_driven("),
+        ("self_demote_driven", "self_demote_driven("),
+        ("repair_rotation_driven", "repair_epoch_rotation("),
+    ] {
+        let body = squash(
+            fn_body(&bridge, &format!("pub async fn {entry}("))
+                .unwrap_or_else(|| panic!("the bridge declares {entry}")),
+        );
         assert!(
-            !resolve.contains(sender),
-            "the live plane's disposition reaches `{sender}`: what it records is the \
-             drive's alone to send",
+            body.matches("in_front(foreground,").count() == 1
+                && body.matches(&format!(".{core}")).count() == 1,
+            "`{entry}` asks for a change its caller did not make from the foreground, or \
+             asks twice",
+        );
+        assert_eq!(
+            flat.matches(&format!(".{core}")).count(),
+            1,
+            "`{core}…)` is reached beside its one `*_driven` entry",
         );
     }
-    let drive = squash(
-        fn_body(&processor, "pub(super) async fn drive_due(")
-            .expect("processor.rs defines drive_due"),
+    assert_body(
+        &bridge,
+        "async fn in_front<T>(",
+        "{ if foreground { change.await } else { Err(CoreCircleError::ForegroundOnly) } }",
+        "a change is made for a caller that is not in the foreground",
     );
+
+    // The queue is made by the next full hold: a resume counts a circle that
+    // has one as due, and the live plane's drive starts from every circle but
+    // those the user left.
     assert!(
-        drive.contains("Leashed{inner:driver.fanout.as_ref(),")
-            && drive.contains("LeashedPublisher{inner:driver.publisher.as_ref(),")
-            && drive.contains("Publishing{fanout:&fanout,publisher:&publisher,")
-            && !drive.contains("self.publisher"),
-        "the live plane's drive must send through the drive pool alone, never through the \
-         engine's own client",
-    );
-    let core = squash(&production_source(
-        &repo_root().join("haven-core/src/relay/live_sync/session.rs"),
-    ));
-    assert!(
-        core.contains(
-            "letdriver=LiveDriver::over(&drive_pool,circle.nip42_signer());\
-             Self::assemble(circle,driver,Some(drive_pool))"
+        squash(fn_body(&fanout, "pub async fn resume(").expect("resume")).contains(
+            "letdue=was_owed||parked||self.advance_due(d,group);\
+             owed.retain(|other|other!=group);if!due{continue;}"
         ),
-        "the session's driver must be built over the drive pool it was handed",
+        "a full resume passes over a circle whose change is queued",
     );
-    let pool = squash(&production_source(
-        &repo_root().join("haven-core/src/relay/live_sync/drive.rs"),
-    ));
+    assert_body(
+        &fanout,
+        "fn advance_due(",
+        "{ Self::retry_after_ms(d, group) == Some(0)
+            || d.local(Some(group), |rt| rt.leave_redrive_owed(group)).unwrap_or(false)
+            || (self.host.gate().mode() == Some(DriveMode::Full)
+                && d.local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+                    .unwrap_or(false)) }",
+        "a full resume does not count a circle whose change is queued as due",
+    );
+    let live = production("haven-core/src/relay/live_sync/processor.rs");
+    let drive = squash(fn_body(&live, "async fn drive_circles(").expect("drive_circles"));
     assert!(
-        pool.contains(
-            "pubfnover(pool:&Arc<RelayManager>,signer:Arc<Nip42Signer>)->Self{Self{fanout:\
-             Arc::new(pool.fanout_transport().authenticating(signer)),\
-             publisher:Arc::clone(pool)asArc<dynUnrecordedPublisher>,"
+        drive.contains("letgroups=rx.driven_group_ids().unwrap_or_default();")
+            && drive.contains("forgroupingroups{"),
+        "the live plane's drive passes over a circle whose change may be queued",
+    );
+    assert_body(
+        &production("haven-core/src/nostr/mls/host.rs"),
+        "fn driven_group_ids(",
+        "{ let left = self.host.notes.left_groups()?;
+            let mut live = self.live_group_ids().ok()?;
+            live.retain(|group| !left.contains(group));
+            Some(live) }",
+        "a drive passes over a circle the user did not leave",
+    );
+
+    // Nothing leaves the queue untold.
+    assert_callers(
+        "delete_queued_outbound_intent(",
+        &[
+            // Input no session could ever settle, retired with its circle.
+            "circle/manager.rs: retire_unresolvable_inputs",
+            // A location's, which is no change of a group.
+            "nostr/mls/changes.rs: sweep_location_rows",
+            "nostr/mls/changes.rs: drop_queued_changes",
+            "nostr/mls/changes.rs: take_back_reissued",
+            "nostr/mls/changes.rs: settle_refused_drains",
+            // The self-update an abandoned removal is undone with.
+            "nostr/mls/host.rs: abandon_staged_removal",
+            // The leave a proposal for an epoch its circle has left was made
+            // from: MDK keeps the request, and proposes it again.
+            "nostr/mls/host.rs: retire_stale_proposals",
+        ],
+        "a queued change is deleted somewhere new",
+    );
+    // That retirement takes a standalone proposal of this circle's alone, made
+    // for an epoch earlier than the one the circle has settled at: never a
+    // commit's record, a location's, or anything while a commit is pending.
+    // The intent goes first, and a record whose intent could not go is kept.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    assert_body(
+        &host,
+        "fn retire_stale_proposals(",
+        "{ if !matches!(self.rt.epoch_state(group), Some(EpochState::Stable { .. })) { return; }
+            let store = &self.host.store;
+            let retire = |row: &OutboundFanout, live: EpochId| -> StorageResult<()> {
+                if row.mls_state() != FanoutMlsState::NotApplicable
+                    || row.application_message().is_some() { return Ok(()); }
+                match self.host.stored_proposal(row.message_id())? {
+                    Some((of, made_for)) if of == *group && made_for < live => {}
+                    _ => return Ok(()),
+                }
+                if let Some(intent) = row.queued_intent_id() {
+                    match store.delete_queued_outbound_intent(intent) {
+                        Ok(()) | Err(StorageError::NotFound) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                store.delete_outbound_fanout(row.message_id())
+            };
+            let kept = store.get_group(group).and_then(|record| {
+                let rows = store.list_outbound_fanouts_for_group(group)?;
+                Ok(rows.iter().filter(|row| retire(row, record.epoch).is_err()).count())
+            });
+            if !matches!(kept, Ok(0)) {
+                log::warn!(\"[Host] a proposal's record could not be read or deleted\");
+            } }",
+        "the retirement of a proposal's record takes something else, or at another time",
+    );
+    assert_callers(
+        "retire_stale_proposals(",
+        &["nostr/mls/host.rs: advance"],
+        "a proposal's record is retired from somewhere new",
+    );
+    assert_callers(
+        "stored_proposal(",
+        &["nostr/mls/host.rs: retire_stale_proposals"],
+        "a proposal is read in any state from somewhere new",
+    );
+    assert!(
+        squash(fn_body(&host, "pub(super) async fn advance(").expect("advance")).contains(
+            "returnErr(NotMade::RemovalUnsent);}self.retire_stale_proposals(group);\
+             self.in_flight=true;letadvanced=Box::pin(self.rt\
+             .advance_convergence_with_publication_progress_and_yield("
         ),
-        "the product's driver must be the pool's own fanout transport and publish ladder",
+        "a proposal's record is retired elsewhere than just before the runtime's advance",
+    );
+    assert_body(
+        &changes,
+        "const fn changes_group(",
+        "{ matches!(intent, SendIntent::Invite { .. } | SendIntent::RemoveMembers { .. }
+            | SendIntent::UpdateAppComponents { .. } | SendIntent::UpdateGroupData { .. }
+            | SendIntent::EnableDisbanding { .. } | SendIntent::Disband { .. }) }",
+        "an intent that changes a group is no longer told when it is dropped",
+    );
+    let sweep = squash(fn_body(&changes, "pub(super) fn sweep_location_rows(").expect("sweep"));
+    assert!(
+        sweep.contains(
+            "ifmatches!(queued.intent,SendIntent::AppMessage{..}){\
+             store.delete_queued_outbound_intent(&queued.id)?;}"
+        ) && sweep.matches("delete_queued_outbound_intent(").count() == 1,
+        "every open drops a queued change with the queued locations",
+    );
+    let dropped =
+        squash(fn_body(&changes, "pub(super) fn drop_queued_changes(").expect("the drop"));
+    // A removal is said as one, and everybody it names is kept beside the
+    // note — what holds the circle's sends away from the foreground while one
+    // of them is still listed: both written before the change is deleted.
+    assert!(
+        dropped.contains(
+            "letdropped=ifnamed.is_empty(){ChangeNote::QueuedChangeDropped}\
+             else{ChangeNote::QueuedRemovalDropped};"
+        ) && dropped
+            .find(
+                "lettold=(named.is_empty()||notes.keep_removal_targets(&group_id,named,epoch,\
+                 asks_spent(queued.reissue_attempts),))&&notes.note(&group_id,dropped);\
+                 if!told{returnErr(StorageError::Backend(UNNOTED.to_owned()));}",
+            )
+            .zip(dropped.find("store.delete_queued_outbound_intent("))
+            .is_some_and(|(told, deleted)| told < deleted),
+        "a queued change is dropped before its circle is told, a removal is not said as \
+         one, or its circle can be sealed for with its targets still listed",
+    );
+    // That drop is the upgrade's alone: a change queued by this version stays.
+    let open = production("haven-core/src/nostr/mls/open.rs");
+    let steps = squash(fn_body(&open, "fn production() -> Self").expect("the open's passes"));
+    let (every, once) = steps
+        .split_once("once:vec![")
+        .expect("the open's passes are its every-open ones, then the upgrade's");
+    assert!(
+        !every.contains("drop_queued_changes")
+            && once.starts_with("Box::new(|cx|changes::drop_queued_changes(cx.store,cx.notes)),")
+            && callers("drop_queued_changes(").len() == 1,
+        "an ordinary open drops the changes the user queued",
+    );
+    let refused =
+        squash(fn_body(&changes, "fn settle_refused_drains(").expect("settle_refused_drains"));
+    assert!(
+        refused.contains(
+            "Hold::Held=>true,\
+             Hold::NobodyListed=>notes.note(&group,ChangeNote::QueuedChangeDropped),\
+             Hold::Unwritten=>false,},\
+             _=>notes.note(&group,ChangeNote::QueuedChangeDropped),};\
+             ifheld_or_told&&store.delete_queued_outbound_intent(&intent).is_ok()"
+        ),
+        "a queued change a relay refused is dropped untold",
+    );
+    let taken_back =
+        squash(fn_body(&changes, "fn take_back_reissued(").expect("take_back_reissued"));
+    let reissue =
+        squash(fn_body(&changes, "fn stop_removal_reissue(").expect("stop_removal_reissue"));
+    assert!(
+        taken_back
+            .find("ifhold(rx,host,group,&named)==Hold::Unwritten{returnfalse;}")
+            .zip(taken_back.find("store.delete_queued_outbound_intent("))
+            .is_some_and(|(held, deleted)| held < deleted)
+            && reissue.starts_with("{if!take_back_reissued(rx,host,group){return;}")
+            && reissue.contains("notes.note(group,ChangeNote::ChangeWithdrawn);"),
+        "a removal the engine queued again is taken back before its circle is held, or \
+         with nobody told",
+    );
+    assert_callers(
+        "take_back_reissued(",
+        &[
+            "nostr/mls/changes.rs: stop_removal_reissue",
+            "nostr/mls/changes.rs: settle_owed_holds",
+        ],
+        "a removal the engine queued again is taken back from somewhere new",
     );
 }
 
-/// The drive pool is closed with ONE `disconnect`, which stops a relay's
-/// connection task reliably only when that task has no retry schedule.
-fn assert_one_disconnect_closes_the_drive_pool(session: &str) {
-    let manager = std::fs::read_to_string(repo_root().join("haven-core/src/relay/manager.rs"))
-        .expect("read manager.rs");
-    let squashed = |body: &str| body.split_whitespace().collect::<String>();
-    assert_eq!(
-        squashed(
-            fn_body(session, "async fn close_drive_pool").expect("session.rs closes the pool")
-        ),
-        "{ifletSome(pool)=&self.drive_pool{pool.shutdown().await;}}",
-        "the drive pool is closed through `RelayManager::shutdown` and nothing else",
-    );
-    assert_eq!(
-        squashed(fn_body(&manager, "pub async fn shutdown").expect("manager.rs has shutdown")),
-        "{self.client.disconnect().await;self.client.force_remove_all_relays().await;}",
-        "`RelayManager::shutdown` is one `disconnect`, then drops every relay: a relay \
-         object a `disconnect` found without a connection task ends its next dial",
-    );
-    let options = fn_body(&manager, "fn publish_relay_options")
-        .expect("manager.rs must define publish_relay_options");
-    assert!(
-        options.contains(".reconnect(false)"),
-        "a publish relay must be registered with reconnection off: the drive pool is closed \
-         with one `disconnect`, which leaves a reconnecting relay's task armed on the \
-         crate's retry schedule, so it would re-open a socket inside a background gap",
-    );
+/// Who BUILDS the intent `spelling` opens: a use that is not a pattern, which
+/// ends in `..`, names every field.
+fn built(spelling: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for site in callers(spelling) {
+        let (file, function) = site.split_once(": ").unwrap_or((site.as_str(), ""));
+        let source = production(file);
+        let builds = source.match_indices(spelling).any(|(at, _)| {
+            enclosing_fn(&source, at)
+                .lines()
+                .next()
+                .and_then(declares_fn)
+                == Some(function)
+                && !block_after(&source[at..], spelling).contains("..")
+        });
+        if builds && !found.contains(&site) {
+            found.push(site);
+        }
+    }
+    found
 }
 
 /// (i)'s half: the user is told a circle MDK halted, on every read and after
@@ -4501,131 +4813,147 @@ fn assert_one_disconnect_closes_the_drive_pool(session: &str) {
 /// a one-shot announcement filled, which a rejoin could not clear and a
 /// restart forgot.
 fn assert_the_circle_read_reports_the_engines_durable_verdict() {
-    let manager = production_source(&repo_root().join("haven-core/src/circle/manager.rs"));
-    // The list makes every circle's reads under one hold of the session lock,
-    // through the view that hold lends it.
-    for (read, verdict) in [
-        ("pub async fn get_circles(", "groups.unrecoverable("),
-        (
-            "pub(crate) async fn engine_state(",
-            "self.session.unrecoverable(",
+    let manager = production("haven-core/src/circle/manager.rs");
+    let reads = production("haven-core/src/nostr/mls/reads.rs");
+    // The list and the single read are one read, under one view of the
+    // session's circles.
+    assert!(
+        squash(fn_body(&manager, "pub fn get_circles(").expect("get_circles")).contains(
+            "self.host.read_groups(|groups|{listed.iter().map(|(circle,_)|{\
+             letgroup=&circle.mls_group_id;letengine_state=engine_state_of(groups,group);"
+        ) && squash(fn_body(&manager, "pub fn get_circle(").expect("get_circle"))
+            .contains("letengine_state=self.engine_state(mls_group_id);"),
+        "a circle's read does not carry MDK's durable unrecoverable verdict",
+    );
+    assert_body(
+        &manager,
+        "pub(crate) fn engine_state(",
+        "{ self.host.read_groups(|groups| engine_state_of(groups, mls_group_id)) }",
+        "the single read is not the one the list makes",
+    );
+    assert!(
+        squash(fn_body(&manager, "fn engine_state_of(").expect("engine_state_of")).contains(
+            "elseifgroups.unrecoverable(group)==Some(true){CircleEngineState::Unrecoverable}"
         ),
-    ] {
-        let body = fn_body(&manager, read).unwrap_or_else(|| panic!("{read}"));
-        assert!(
-            body.contains(verdict) && body.contains("CircleEngineState::Unrecoverable"),
-            "{read} does not read MDK's durable unrecoverable verdict"
-        );
-    }
-    assert!(
-        fn_body(&manager, "pub async fn get_circles(")
-            .expect("get_circles")
-            .contains(".read_groups(|groups| {"),
-        "the list's `groups` is not the session's reads"
+        "a halted circle is read as something else",
     );
-    // The one circle's read is that read.
-    assert!(
-        fn_body(&manager, "pub async fn get_circle(")
-            .expect("get_circle")
-            .contains("self.engine_state(mls_group_id)"),
-        "pub async fn get_circle( does not read MDK's durable unrecoverable verdict"
+    assert_body(
+        &reads,
+        "pub fn unrecoverable(",
+        "{ self.live(group).and_then(|view| view.record.as_ref())
+            .map(|record| record.unrecoverable) }",
+        "the verdict is not MDK's persisted flag",
     );
-    assert!(
-        !manager.contains("unrecoverable_groups"),
-        "a product path reads an in-memory unrecoverable set"
-    );
-    let session = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    // The single read and the list's are one read of MDK's persisted flag.
-    assert!(
-        fn_body(&session, "pub(crate) async fn unrecoverable(")
-            .expect("the single read")
-            .contains("GroupReads(&*self.reading().await).unrecoverable(group_id)"),
-        "the single read is not the one the list makes"
-    );
-    let read = fn_body(&session, "pub(crate) fn unrecoverable(").expect("the durable read");
-    assert!(
-        read.contains(".group_record(") && read.contains(".unrecoverable"),
-        "the verdict is not MDK's persisted flag"
-    );
-    let processor =
-        production_source(&repo_root().join("haven-core/src/relay/live_sync/processor.rs"));
-    assert!(
-        !processor.contains("report_unrecoverable_circles"),
-        "a sweep repeats the verdict on the bus: the circle read already carries it"
-    );
-}
-
-/// Every wake a drive runs in is cut at the end of the background burst the
-/// live plane is in: the plane's own drive and every bridge entry's
-/// `Publishing` take their deadline from `relay::fanout::wake_deadline`, so a
-/// seal or drive Dart begins inside an iOS burst never begins work the OS
-/// would cut (T-FOREGROUND-PEEL).
-#[test]
-fn every_wake_a_drive_runs_in_is_cut_at_the_burst_end() {
-    let squash = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    let bridge = squash(&production_source(
-        &repo_root().join("haven/rust_builder/src/api.rs"),
-    ));
-    let processor = squash(&production_source(
-        &repo_root().join("haven-core/src/relay/live_sync/processor.rs"),
-    ));
-    assert_eq!(
-        (
-            bridge.matches("deadline_ms:").count(),
-            bridge
-                .matches("deadline_ms:Some(haven_core::relay::fanout::wake_deadline(self.circle,&self.clock,")
-                .count(),
-        ),
-        (1, 1),
-        "a bridge entry's wake is not cut at the live plane's burst end",
-    );
-    assert!(
-        processor.contains(
-            "letdeadline_ms=crate::relay::fanout::wake_deadline(&self.circle,clock,RESUME_BUDGET_MS);"
-        ) && processor.matches("deadline_ms:").count() == 1,
-        "the live plane's drive is not cut at its burst end",
-    );
-}
-
-/// The pause's whole body in the order it runs: `pause_subscriptions`, with
-/// the body of the `pause_locked` it delegates to spliced in where it calls it.
-fn pause_body(session: &str) -> String {
-    with_pause_locked(
-        session,
-        fn_body(session, "pub async fn pause_subscriptions(")
-            .expect("session.rs must define pause_subscriptions"),
-    )
-}
-
-/// `body` in the order it runs: the body of `pause_locked` spliced in where
-/// it calls it.
-fn with_pause_locked(session: &str, body: &str) -> String {
-    let Some(call) = body.find("self.pause_locked(") else {
-        return body.to_owned();
-    };
-    let locked = fn_body(session, "async fn pause_locked(")
-        .expect("a caller delegates to a pause_locked session.rs must define");
-    format!("{}{locked}{}", &body[..call], &body[call..])
-}
-
-/// The body of `fn <name>` in `src`, brace-balanced, or `None`.
-fn fn_body<'a>(src: &'a str, signature: &str) -> Option<&'a str> {
-    let start = src.find(signature)?;
-    let open = start + src[start..].find('{')?;
-    let mut depth = 0usize;
-    for (offset, ch) in src[open..].char_indices() {
-        match ch {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&src[open..=open + offset]);
-                }
-            }
-            _ => {}
+    for (name, source) in shipped_sources() {
+        for kept in ["unrecoverable_groups", "report_unrecoverable_circles"] {
+            assert!(
+                !source.contains(kept),
+                "{name}: a product path keeps, or repeats on the bus, a verdict the circle \
+                 read already carries",
+            );
         }
     }
-    None
+}
+
+/// Every wake a drive runs in is cut at the end of the background burst it
+/// runs in, so nothing begins that the OS would cut.
+///
+/// The live plane's own drives take their deadline from the burst's measured
+/// end; a hold that waited for the session gives its window only what is left
+/// of it; and a location or a maintenance pass begun in a background spell ends
+/// with it.
+#[test]
+fn every_wake_a_drive_runs_in_is_cut_at_the_burst_end() {
+    let processor = production("haven-core/src/relay/live_sync/processor.rs");
+    assert_body(
+        &processor,
+        "fn wake_deadline_ms(",
+        "{ let deadline = clock.now_ms().saturating_add(RESUME_BUDGET_MS);
+            self.burst_end.lock().unwrap_or_else(PoisonError::into_inner)
+                .map_or(deadline, |ends| deadline.min(ends.on(clock))) }",
+        "the live plane's drive is not cut at its burst end",
+    );
+    let opening = squash(
+        fn_body(&processor, "pub(super) async fn drive_burst_open(").expect("drive_burst_open"),
+    );
+    let maintenance = squash(
+        fn_body(
+            &processor,
+            "pub(super) async fn burst_maintenance(&self, permitted: bool, epoch: u64)",
+        )
+        .expect("burst_maintenance"),
+    );
+    assert!(
+        opening.contains(
+            "letbudget_ms=now_ms.saturating_add(RESUME_BUDGET_MS);\
+             letdeadline_ms=ends.map_or(budget_ms,|ends|ends.on(clock).min(budget_ms));"
+        ) && opening.contains(
+            "window:ends.map(|ends|Duration::from_millis(ends.on(clock).saturating_sub(now_ms))),"
+        ) && maintenance.contains(
+            "window:ends.map(|ends|Duration::from_millis(\
+             ends.on(clock).saturating_sub(clock.now_ms()))),"
+        ),
+        "a burst's opening drive, or its maintenance, is not cut at the burst's end",
+    );
+    assert_callers(
+        "wake_deadline_ms(",
+        &[
+            "relay/live_sync/processor.rs: wake_left",
+            "relay/live_sync/processor.rs: drive_due",
+        ],
+        "a wake takes its deadline somewhere new",
+    );
+    // Each circle of a drive is asked for against that deadline.
+    assert!(
+        squash(fn_body(&processor, "async fn drive_circles(").expect("drive_circles")).contains(
+            "forgroupingroups{ifclock.now_ms()>=deadline_ms{cut=!advanced.is_empty();break;}"
+        ),
+        "a drive begins a circle past its burst's end",
+    );
+    // A window is spent by the wait for the session, at each of its holds.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    let circle = production("haven-core/src/circle/manager.rs");
+    let sweep = production("haven-core/src/relay/catchup.rs");
+    for (source, signature, spent) in [
+        (
+            &host,
+            "pub async fn drive_background_with(",
+            "letwaited=self.host.uptime.elapsed().saturating_sub(self.asked);\
+             letsends=BackgroundSends{\
+             window:sends.window.map(|window|window.saturating_sub(waited)),..sends};",
+        ),
+        (
+            &circle,
+            "pub async fn drive_background(",
+            "letspent=self.host.uptime().saturating_sub(asked);\
+             letsends=BackgroundSends{\
+             window:sends.window.map(|window|window.saturating_sub(spent)),..sends};",
+        ),
+        (
+            &sweep,
+            "async fn drive_owed(",
+            "letends_at=sends.window.map(|window|entered.saturating_add(window));\
+             letsends=BackgroundSends{\
+             window:ends_at.map(|end|end.saturating_sub(host.uptime())),..sends};",
+        ),
+    ] {
+        assert!(
+            squash(fn_body(source, signature).unwrap_or_else(|| panic!("{signature}")))
+                .contains(spent),
+            "`{signature}` gives a hold the whole window after waiting for it",
+        );
+    }
+    // A location sealed in a background spell is not sent once it has ended,
+    // and nothing is once the engine stopped.
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    assert!(
+        squash(fn_body(&transport, "async fn attempt(").expect("attempt")).contains(
+            "ifself.gate.mode().is_none(){returnAnswer::NotSent(Unsent::Held);}\
+             ifquorum.is_some_and(|send|self.gate.ended_since(send.sends_epoch)){\
+             returnAnswer::NotSent(Unsent::Declined);}letwritten=write_event("
+        ),
+        "a location is written after the spell it was sealed in has ended",
+    );
 }
 
 /// The other direction of the same hold-back: only an event this plane would
@@ -4816,6 +5144,196 @@ async fn rule12_a_delivery_gap_suppresses_every_open_generation() {
 // Rule 13 — publish-before-apply, read as a ROUTING rule.
 // ---------------------------------------------------------------------------
 
+/// `text` with its whitespace removed, so a pin does not depend on where
+/// rustfmt broke a line.
+fn squash(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// [`production_source`] of the file at `path` in the repository.
+fn production(path: &str) -> String {
+    production_source(&repo_root().join(path))
+}
+
+/// Every use of `token` in the core and the bridge a shipped build compiles,
+/// as `file: function`, once per use, sorted.
+///
+/// A list of who may do something is only as good as its reading, so a use
+/// outside any function is named by its file alone, and never dropped. A
+/// function built for tests alone is left out, and so is the token's own
+/// definition.
+fn callers(token: &str) -> Vec<String> {
+    callers_in(token, shipped_sources())
+}
+
+/// [`callers`] in `sources`, each a [`production_text`] and its name.
+fn callers_in(token: &str, sources: &[(String, String)]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (name, source) in sources {
+        let lines: Vec<&str> = source.lines().collect();
+        for (at, _) in source.match_indices(token) {
+            let line = source[..at].matches('\n').count();
+            if declares_fn(lines[line])
+                .is_some_and(|name| token.trim_start_matches('.').trim_end_matches('(') == name)
+            {
+                continue;
+            }
+            let indent = |line: &str| line.len() - line.trim_start().len();
+            let header = (0..=line).rev().find(|i| {
+                declares_fn(lines[*i]).is_some()
+                    && (*i == line || indent(lines[*i]) < indent(lines[line]))
+                    && !lines[*i..line]
+                        .contains(&format!("{}}}", " ".repeat(indent(lines[*i]))).as_str())
+            });
+            match header {
+                Some(header) if built_for_tests(&lines, header) => {}
+                Some(header) => found.push(format!(
+                    "{name}: {}",
+                    declares_fn(lines[header]).expect("matched above"),
+                )),
+                None => found.push(name.clone()),
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The core's and the bridge's [`production_source`]s by name, read once.
+fn shipped_sources() -> &'static [(String, String)] {
+    static READ: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    READ.get_or_init(|| {
+        scanned_sources()
+            .iter()
+            .filter(|file| !file.starts_with(repo_root().join("tooling")))
+            .map(|file| (repo_path(file), production_source(file)))
+            .collect()
+    })
+}
+
+/// `file` as it is named from the repository's root.
+fn repo_path(file: &std::path::Path) -> String {
+    file.strip_prefix(repo_root())
+        .expect("a scanned file sits inside the repository")
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The name of the function `line` declares.
+fn declares_fn(line: &str) -> Option<&str> {
+    let rest = line.trim_start();
+    let at = if rest.starts_with("fn ") {
+        0
+    } else {
+        rest.find(" fn ").map(|at| at + 1)?
+    };
+    let qualifiers = rest[..at]
+        .split_whitespace()
+        .all(|word| word.starts_with("pub") || matches!(word, "async" | "const" | "unsafe"));
+    let name = &rest[at + "fn ".len()..];
+    let end = name.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+    (qualifiers && end > 0).then(|| &name[..end])
+}
+
+/// Whether the function declared at `lines[header]`, or an `impl`, trait or
+/// module around it, is built for tests alone: `#[cfg(test)]` or the
+/// `test-utils` gate among the attributes directly above it.
+///
+/// Those two conditions and no other: a build with `test-utils` and without
+/// debug assertions does not compile, while code under
+/// `any(test, debug_assertions)` is in every debug build of the app, so it is
+/// read as shipped.
+fn built_for_tests(lines: &[&str], header: usize) -> bool {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let gated = |at: usize| {
+        lines[..at]
+            .iter()
+            .rev()
+            .take_while(|line| {
+                let line = line.trim();
+                !line.ends_with(['}', ';', '{', ',']) || line.starts_with("reason")
+            })
+            .any(|line| {
+                let line = line.trim_start();
+                line.starts_with("#[cfg(test)]")
+                    || line.starts_with("#[cfg(any(test, feature = \"test-utils\"))]")
+            })
+    };
+    // A block that opened above and has not closed.
+    let around = |at: usize| {
+        let line = lines[at].trim();
+        let opens = ["impl", "trait ", "unsafe impl", "mod "]
+            .iter()
+            .any(|block| unqualified(line).starts_with(block));
+        opens
+            && !line.ends_with([';', '}'])
+            && indent(lines[at]) < indent(lines[header])
+            && !lines[at + 1..header]
+                .iter()
+                .any(|line| indent(line) == indent(lines[at]) && line.trim_start().starts_with('}'))
+    };
+    gated(header) || (0..header).any(|at| around(at) && gated(at))
+}
+
+/// `line` without the visibility it opens with.
+fn unqualified(line: &str) -> &str {
+    match line.split_once(' ') {
+        Some((word, rest)) if word.starts_with("pub") => rest,
+        _ => line,
+    }
+}
+
+/// The Rust sources the driver gates read: the core, the bridge, and the
+/// soak rig, without the files that are a `#[cfg(test)]` module whole.
+fn scanned_sources() -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for tree in [
+        "haven-core/src",
+        "haven/rust_builder/src",
+        "tooling/soak/src",
+    ] {
+        sources_under(&repo_root().join(tree), "rs", &mut files);
+    }
+    let tests: Vec<_> = files.iter().flat_map(|file| test_files_of(file)).collect();
+    files.retain(|file| !file.to_string_lossy().contains("frb_generated") && !tests.contains(file));
+    files.sort();
+    files
+}
+
+/// The files `file` declares as test modules: a `mod name;` whose attributes
+/// hold `#[cfg(test)]`.
+fn test_files_of(file: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let source = std::fs::read_to_string(file).expect("read a scanned source");
+    let stem = file.file_stem().and_then(|stem| stem.to_str());
+    let dir = file.parent().expect("a source has a directory");
+    let dir = match stem {
+        Some("lib" | "main" | "mod") | None => dir.to_path_buf(),
+        Some(stem) => dir.join(stem),
+    };
+    let mut found = Vec::new();
+    let (mut gated, mut path) = (false, None);
+    for line in source.lines().map(str::trim) {
+        if line.starts_with("#[cfg(test)]") {
+            gated = true;
+        } else if let Some(named) = line.strip_prefix("#[path = \"") {
+            path = named.strip_suffix("\"]").map(str::to_owned);
+        } else if !line.starts_with("#[") && !line.starts_with("//") {
+            let module = line
+                .strip_suffix(';')
+                .and_then(|line| line.rsplit_once("mod "))
+                .map(|(_, name)| name);
+            if let (true, Some(module)) = (gated, module) {
+                found.push(path.map_or_else(
+                    || dir.join(format!("{module}.rs")),
+                    |path| file.with_file_name(path),
+                ));
+            }
+            (gated, path) = (false, None);
+        }
+    }
+    found
+}
+
 /// The repository root, one level above this crate.
 fn repo_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4875,13 +5393,30 @@ fn production_text(src: &str, name: &str) -> String {
             out.push('\n');
             continue;
         }
-        if previous_gated && trimmed.starts_with("mod ") && trimmed.ends_with('{') {
+        let module = ["mod ", "pub mod ", "pub(crate) mod ", "pub(super) mod "];
+        if previous_gated
+            && trimmed.ends_with('{')
+            && module.iter().any(|module| trimmed.starts_with(module))
+        {
+            // Its attributes go with it: one left standing would gate whatever
+            // ships directly below the module.
+            let attributes = out
+                .lines()
+                .rev()
+                .take_while(|line| line.trim_start().starts_with("#["));
+            let (lines, length) = attributes.fold((0, 0), |(lines, length), line| {
+                (lines + 1, length + line.len() + 1)
+            });
+            out.truncate(out.len() - length);
+            out.push_str(&"\n".repeat(lines));
             skipped = Some((format!("{}}}", &line[..depth]), depth, index + 1));
             previous_gated = false;
             out.push('\n');
             continue;
         }
-        previous_gated = trimmed.starts_with("#[cfg(test)]");
+        // Another attribute between the two leaves the module gated.
+        previous_gated =
+            trimmed.starts_with("#[cfg(test)]") || (previous_gated && trimmed.starts_with("#["));
         // Keep the line (blanked) rather than dropping it, so the brace and
         // indentation shape the slicers rely on is unchanged.
         if trimmed.starts_with("//") {
@@ -4905,6 +5440,85 @@ fn the_gate_reader_skips_a_test_module_and_reads_on_behind_it() {
     );
     assert!(read.contains("fn shipped()") && read.contains("fn also_shipped()"));
     assert!(!read.contains("hidden"));
+}
+
+#[test]
+fn the_gate_reader_skips_a_test_module_however_it_is_declared() {
+    let read = production_text(
+        "#[cfg(test)]\n#[allow(clippy::all)]\npub(crate) mod tests {\n    fn hidden() {}\n}\n\
+         #[cfg(test)]\nstatic CLOCK: u8 = 0;\nmod shipped {\n    fn read() {}\n}\n",
+        "case",
+    );
+    assert!(!read.contains("hidden"));
+    assert!(read.contains("static CLOCK") && read.contains("fn read()"));
+}
+
+/// A caller list that leaves shipped code out says nothing about it, so what
+/// follows a skipped module must be read, whatever the module's shape.
+#[test]
+fn the_gate_reader_counts_shipped_code_directly_below_a_skipped_test_module() {
+    let seen = |above: &str, below: &str| {
+        let source = format!("{above}pub fn shipped() {{\n    act(1);\n}}\n{below}");
+        callers_in(
+            "act(",
+            &[("case".to_owned(), production_text(&source, "case"))],
+        )
+    };
+    let module = "#[cfg(test)]\nmod tests {\n    fn hidden() {\n        act(2);\n    }\n}\n";
+    for above in [
+        module,
+        "#[cfg(test)]\n#[allow(clippy::all)]\nmod tests {\n    fn hidden() {}\n}\n\n",
+        "#[allow(clippy::all)]\n#[cfg(test)]\npub mod tests {\n    fn hidden() {}\n}\n",
+        "#[cfg(any(test, feature = \"test-utils\"))]\n#[cfg(test)]\nmod tests {\n}\n",
+    ] {
+        for below in ["", module] {
+            assert_eq!(
+                seen(above, below),
+                ["case: shipped"],
+                "shipped code below a test module is not read:\n{above}",
+            );
+        }
+    }
+    // Control: a function under the attribute itself is left out.
+    assert_eq!(
+        seen("#[cfg(test)]\n", ""),
+        [] as [&str; 0],
+        "a function built for tests alone is read as shipped",
+    );
+}
+
+/// What is left out of a caller list is what no build of the app holds.
+#[test]
+fn the_gate_reader_leaves_out_only_what_is_built_for_tests_alone() {
+    let seen = |source: &str| {
+        callers_in(
+            "act(",
+            &[("case".to_owned(), production_text(source, "case"))],
+        )
+    };
+    let gated = "#[cfg(any(test, feature = \"test-utils\"))]\n";
+    let method = "    fn run(&self) {\n        act(1);\n    }\n}\n";
+    for source in [
+        format!("{gated}fn run() {{\n    act(1);\n}}\n"),
+        format!("#[cfg(test)]\nimpl Seam {{\n{method}"),
+        format!("{gated}pub trait Seam {{\n{method}"),
+        format!("{gated}pub(crate) mod seam {{\n    fn run() {{\n        act(1);\n    }}\n}}\n"),
+    ] {
+        assert!(seen(&source).is_empty(), "read as shipped:\n{source}");
+    }
+    let closed = "#[cfg(test)]\nimpl Seam {\n    fn seen(&self) {}\n}\n\n";
+    for source in [
+        // In every debug build of the app.
+        "#[cfg(any(test, debug_assertions))]\nfn run() {\n    act(1);\n}\n".to_owned(),
+        "#[cfg(debug_assertions)]\nfn run() {\n    act(1);\n}\n".to_owned(),
+        "#[cfg(any(test, target_os = \"ios\"))]\nfn run() {\n    act(1);\n}\n".to_owned(),
+        // Below a block that has closed.
+        format!("{closed}pub trait Ends {{\n{method}"),
+        format!("{closed}impl Ends {{\n{method}"),
+        format!("#[cfg(test)]\nimpl Seam for Ends {{}}\npub trait Ends {{\n{method}"),
+    ] {
+        assert_eq!(seen(&source), ["case: run"], "not read:\n{source}");
+    }
 }
 
 #[test]
@@ -5092,131 +5706,166 @@ fn parenthesised(src: &str) -> &str {
     src
 }
 
-/// (a) + (b): a commit leaves through its fanout alone
-/// (`a_fanout_is_the_only_way_a_commit_leaves_the_device`); the one product
-/// `UnrecordedPublisher`, which sends what has no record, answers sent only
-/// on a relay's OK and never takes the location path.
-fn assert_commit_publishers_keep_the_ladder(root: &std::path::Path) {
-    let driver = production_source(&root.join("haven-core/src/relay/fanout.rs"));
-    assert_eq!(
-        driver.matches("impl UnrecordedPublisher for").count(),
-        1,
-        "a second product publisher of what has no record",
-    );
-    let via_manager = block_after(
-        &driver,
-        "impl UnrecordedPublisher for super::RelayManager {",
-    );
+/// (a) + (b): a commit has the runtime's record, and the one transport under
+/// it (`a_fanout_is_the_only_way_a_commit_leaves_the_device`). That transport
+/// paces a commit by each relay's answer, asks again for as long as the
+/// record stands, and calls a send accepted on a relay's `OK` alone; and
+/// nothing gives a commit a location's one attempt.
+fn assert_commit_publishers_keep_the_ladder() {
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    let answers = squash(fn_body(&transport, "async fn answers(").expect("answers"));
     assert!(
-        via_manager.contains("self.publish_unrecorded_answers(event, relays)"),
-        "what has no record is published through the publish client's ladder, \
-         read relay by relay; found: {via_manager}",
+        answers.contains(
+            "TransportPublishTarget::Inbox{..}=>Class::Welcome,\
+             TransportPublishTarget::Group{..}ifcommit=>Class::Commit,\
+             TransportPublishTarget::Group{..}=>{event.tags.expiration()\
+             .map_or(Class::Proposal,|expires|Class::Location{expires_at:expires.as_secs(),})}"
+        ) && answers.contains(
+            "TransportPublishTarget::Group{transport_group_id,..},Class::Location{..},)\
+             =>(self.location,self.gate.location_for(transport_group_id)),\
+             _=>(self.change,None),"
+        ),
+        "a commit, a proposal or a Welcome is given a location's one attempt",
     );
-    // "Acked" means a relay returned OK, never merely that the event was sent
-    // (Rule 13): an acceptance is read off the relay's own `OK` frame, or is
-    // a relay the pool's own send heard say `OK true`; and the ladder is the
-    // commit ladder's length.
-    let manager = production_source(&root.join("haven-core/src/relay/manager.rs"));
-    let answered = block_after(&manager, "pub async fn publish_unrecorded_answers(");
-    for needle in [
-        "MAX_PUBLISH_ATTEMPTS,",
-        "UnrecordedAnswer::heard(heard, &event.id)",
-        "*seen = UnrecordedAnswer::Accepted;",
-        "result.accepted_by",
-    ] {
-        assert!(
-            answered.contains(needle)
-                || block_after(&manager, "async fn try_publish_once_heard(").contains(needle),
-            "the typed publish of what has no record no longer reads acceptance as \
-             a relay's own OK ({needle})",
+    for (class, asked) in [("publish(", "false"), ("publish_commit(", "true")] {
+        assert_body(
+            &transport,
+            &format!("async fn {class}"),
+            &format!("{{ self.send_request(request, {asked}).await }}"),
+            "the runtime's commit is no longer told from what it sends else",
         );
     }
-    assert_eq!(
-        answered.matches("UnrecordedAnswer::Accepted").count(),
-        1,
-        "the typed publish of what has no record calls something an acceptance \
-         that no relay said",
-    );
-
+    let assembled = squash(fn_body(&transport, "fn assemble(").expect("assemble"));
     assert!(
-        !via_manager.contains(concat!("publish_location", "_event")),
-        "something published on the location path would be re-sent never: {via_manager}",
+        assembled.contains("change:CHANGE_BUDGET,location:LOCATION_BUDGET,"),
+        "the transport's two budgets are not the two the rules are written in",
+    );
+    // Paced: what a relay answered decides when the same event is offered to
+    // it again, and only an acceptance ends the wait.
+    let send = squash(fn_body(&transport, "pub(crate) async fn send(").expect("OneRelay::send"));
+    assert!(
+        send.contains(
+            "ifletSome(unsent)=self.too_soon(&url,event.0.id,budget){\
+             returnAnswer::NotSent(unsent);}\
+             letanswer=self.attempt(&url,event,budget,quorum).await;\
+             self.remember(&url,event.0.id,answer,budget.paced);answer"
+        ) && squash(fn_body(&transport, "fn too_soon(").expect("too_soon"))
+            .starts_with("{ifbudget.paced{returnself.waits_until(url,id).map(|_|Unsent::Early);}"),
+        "a commit is offered to a relay before that relay's wait is over",
+    );
+    let remember = squash(fn_body(&transport, "fn remember(").expect("remember"));
+    for (answer, wait) in [
+        (
+            "Answer::NotSent(Unsent::Unreachable)=>{state.dial_failed=Some(now);\
+             Backoff::Unreachable}",
+            "an unreachable relay",
+        ),
+        (
+            "Answer::Refused{category:TransportEndpointRejectionCategory::RateLimited,..}\
+             =>Backoff::RateLimited,",
+            "a rate-limited one",
+        ),
+        (
+            "Answer::Unanswered|Answer::Unclear{..}|Answer::Refused{..}=>{Backoff::Ambiguous}",
+            "one that proved nothing, or refused",
+        ),
+    ] {
+        assert!(
+            remember.contains(answer),
+            "{wait} no longer has its own wait"
+        );
+    }
+    // "Acked" means a relay returned OK, never merely that the event was
+    // sent (Rule 13).
+    assert_eq!(
+        callers("Answer::Accepted {")
+            .into_iter()
+            .filter(|site| site.ends_with(": read_ok"))
+            .count(),
+        1,
+        "an acceptance is no longer read off a relay's `OK`",
+    );
+    let flat = squash(&transport);
+    // Every other use matches an answer; none makes one.
+    assert_eq!(
+        flat.matches("returnAnswer::Accepted").count(),
+        1,
+        "something but a relay's `OK` is called an acceptance",
+    );
+    assert!(
+        !flat.contains("=>Answer::Accepted") && !flat.contains("elseAnswer::Accepted"),
+        "something but a relay's `OK` is called an acceptance",
+    );
+    assert!(
+        squash(fn_body(&transport, "fn read_ok(").expect("read_ok")).starts_with(
+            "{letprefix=MachineReadablePrefix::parse(message);\
+             letduplicate=prefix==Some(MachineReadablePrefix::Duplicate);\
+             ifaccepted||duplicate{returnAnswer::Accepted{duplicate};}"
+        ),
+        "a refusal is read as an acceptance",
+    );
+    let request = squash(fn_body(&transport, "async fn send_request(").expect("send_request"));
+    assert!(
+        request
+            .contains("ifaccepted.is_empty(){returnErr(TransportAdapterError::PublishEndpoints(")
+            && request.contains("None=>accepted.push(TransportEndpointReceipt{"),
+        "a send no relay acknowledged is reported to the runtime as made",
     );
 }
 
-/// (c), Rust half: no FUNCTION publishes a location and resolves a staged
-/// commit.
+/// (c), Rust half: no FUNCTION sends a location and makes or resolves a
+/// change.
 ///
-/// Function-scoped rather than file-scoped because `api.rs` legitimately holds
-/// both planes — it is the FFI surface for all of them — and that file is
-/// exactly where a convenient shortcut between them would be written.
-fn assert_no_rust_function_publishes_a_location_and_a_commit(root: &std::path::Path) {
-    let mut sources = Vec::new();
-    sources_under(&root.join("haven-core/src"), "rs", &mut sources);
-    sources_under(&root.join("haven/rust_builder/src"), "rs", &mut sources);
-    // The FRB dispatcher is one generated function over every FFI method, so it
-    // names both planes by construction. It mirrors `api.rs`, which IS scanned,
-    // and is never hand-edited.
-    sources.retain(|path| {
-        !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("frb_generated"))
-    });
-
-    // The legacy entry, the transport both entries share, and the driver's
-    // own send of a recorded location.
-    let location_publishes = [
-        concat!("publish_location", "_event"),
-        concat!("send_", "location("),
-        concat!(".publish_", "location("),
-    ];
-    let pending_words = [
-        "PendingStateRef",
-        concat!("confirm", "_published"),
-        concat!("publish", "_failed"),
-    ];
-    let mut files_reached: Vec<String> = Vec::new();
-    for path in &sources {
-        let src = production_source(path);
-        for location_publish in location_publishes {
-            let mut from = 0;
-            while let Some(offset) = src[from..].find(location_publish) {
-                let at = from + offset;
-                from = at + location_publish.len();
-                let body = enclosing_fn(&src, at);
-                for word in pending_words {
+/// Function-scoped rather than file-scoped because `api.rs`, the manager and
+/// the driver legitimately hold both planes, and those files are exactly
+/// where a convenient shortcut between them would be written.
+fn assert_no_rust_function_publishes_a_location_and_a_commit() {
+    let mut reached: Vec<String> = Vec::new();
+    for location_send in [
+        ".location_send(",
+        "send_location_read(",
+        "seal_location(",
+        "seal_location_driven(",
+        "publish_location_driven(",
+        "SendIntent::AppMessage {",
+    ] {
+        for (name, source) in shipped_sources() {
+            for (at, _) in source.match_indices(location_send) {
+                let body = enclosing_fn(source, at);
+                // The two functions whose match arms name every intent.
+                let header = body.lines().next().and_then(declares_fn);
+                for word in [
+                    "PendingStateRef",
+                    "confirm_published",
+                    "confirm_commit",
+                    "publish_failed",
+                    "rollback_prepared",
+                    ".send_host_change(",
+                    "prepare_create_group(",
+                    ".publish_prepared(",
+                ] {
                     assert!(
-                        !body.contains(word),
-                        "{} publishes a location from a function that also handles \
-                         `{word}`; a staged commit resolved on one bounded attempt \
-                         is exactly the Rule 13 fork:\n{body}",
-                        path.display(),
+                        !body.contains(word) || header == Some("abandon_staged_removal"),
+                        "{name} sends a location from a function that also handles `{word}`: a \
+                         change given one bounded attempt is exactly the Rule 13 fork:\n{body}",
                     );
                 }
-                files_reached.push(path.display().to_string().replace('\\', "/"));
+                reached.push(format!("{name}: {}", header.unwrap_or_default()));
             }
         }
     }
-
-    assert!(
-        files_reached
-            .iter()
-            .any(|f| f.ends_with("relay/manager.rs")),
-        "the location publish itself has to be in scope or this gate reads \
-         nothing: {files_reached:?}",
-    );
-    assert!(
-        files_reached.iter().any(|f| f.ends_with("relay/fanout.rs")),
-        "the driver's own send of a recorded location has to be in scope: {files_reached:?}",
-    );
-    assert!(
-        files_reached
-            .iter()
-            .any(|f| f.ends_with("rust_builder/src/api.rs")),
-        "the FFI wrapper has to be in scope: it is the one place where the \
-         location path and the staged-commit path share a file: {files_reached:?}",
-    );
+    for scope in [
+        "haven-core/src/nostr/mls/changes.rs: send_location_read",
+        "haven-core/src/relay/fanout.rs: seal_location",
+        "haven-core/src/circle/manager.rs: seal_location_driven",
+        "haven/rust_builder/src/api.rs: seal_location_driven",
+    ] {
+        assert!(
+            reached.iter().any(|site| site == scope),
+            "`{scope}` sends a location and has to be in scope, or this gate reads nothing: \
+             {reached:?}",
+        );
+    }
 }
 
 /// (c), Dart half: no app Dart file resolves a staged commit at all — the
@@ -5305,66 +5954,115 @@ fn assert_no_dart_file_publishes_a_location_and_a_commit(root: &std::path::Path)
 /// record keeps each relay's retry schedule AND the confirm/rollback decision
 /// on a real OK-ack.
 ///
-/// Nothing in the type system keeps them apart: both take an `&Event` and a
-/// relay list. So the predicates that DO keep them apart are asserted on
-/// the source, where a reviewer would otherwise have to notice them.
+/// Nothing in the type system keeps them apart: one transport sends both. So
+/// the predicates that DO keep them apart are asserted on the source, where a
+/// reviewer would otherwise have to notice them.
 ///
 /// A location has a durable record too, and it is not a retry: the record
 /// ends with the one send it is for, whatever that send was answered, and a
 /// record a process's death leaves is deleted unsent.
 #[test]
 fn rule13_commits_keep_the_retry_ladder_and_locations_do_not() {
-    let root = repo_root();
-    assert_commit_publishers_keep_the_ladder(&root);
-    assert_no_rust_function_publishes_a_location_and_a_commit(&root);
-    assert_no_dart_file_publishes_a_location_and_a_commit(&root);
-    assert_a_completed_location_send_is_never_made_again(&root);
+    assert_commit_publishers_keep_the_ladder();
+    assert_no_rust_function_publishes_a_location_and_a_commit();
+    assert_no_dart_file_publishes_a_location_and_a_commit(&repo_root());
+    assert_a_completed_location_send_is_never_made_again();
 }
 
 /// (d): a location's record ends with its send.
 ///
 /// What keeps it a single send is pinned here: the transport makes ONE
-/// attempt a relay; the record's own send deletes the record as soon as the
-/// transport has answered, on every answer; and a drive hands no location to
-/// a transport at all — a record it finds, a dead process's included, is
-/// deleted.
-fn assert_a_completed_location_send_is_never_made_again(root: &std::path::Path) {
-    let squash = |text: &str| text.split_whitespace().collect::<String>();
-    let manager = production_source(&root.join("haven-core/src/relay/manager.rs"));
+/// attempt a relay; the send's own guard deletes the record on every way out
+/// of it, whatever was answered; no change's road carries a location; and a
+/// record a dead process left is deleted by the next open.
+fn assert_a_completed_location_send_is_never_made_again() {
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    // One attempt: `attempt` has no loop, and is reached from one place, once
+    // a send.
+    let attempt = fn_body(&transport, "async fn attempt(").expect("attempt");
+    let send = fn_body(&transport, "pub(crate) async fn send(").expect("OneRelay::send");
+    for (name, body) in [("attempt", attempt), ("send", send)] {
+        for repeat in ["loop {", "while ", "for "] {
+            assert!(
+                !body.contains(repeat),
+                "`{name}` offers a relay one event more than once",
+            );
+        }
+    }
     assert!(
-        squash(&manager).contains("constLOCATION_PUBLISH_ATTEMPTS:u32=1;")
-            && squash(fn_body(&manager, "async fn send_location(").expect("send_location"))
-                .contains("publish_with_retry(LOCATION_PUBLISH_ATTEMPTS,Duration::ZERO,"),
+        squash(&transport).matches(".attempt(&url").count() == 1
+            && send.matches(".attempt(&url").count() == 1
+            && squash(attempt).matches("write_event(").count() == 1
+            && squash(&transport)
+                .matches("self.relay.send(endpoint,checked,budget,quorum)")
+                .count()
+                == 1,
         "a location's transport makes more than one attempt a relay",
     );
-    let fanout = production_source(&root.join("haven-core/src/relay/fanout.rs"));
-    let own =
-        squash(fn_body(&fanout, "pub async fn publish_location(").expect("the record's own send"));
-    assert!(
-        own.matches(".publish_location(").count() == 1
-            && own.contains(
-                "letsent=self.fanout.publish_location(event,&record.relays).await;\
-                 let_=session.end_location(&message).await;LocationPublish::Sent(sent)"
-            ),
-        "a location's own send no longer ends its record with the transport's answer, \
-         whatever that answer is: a send that returned could be made again",
+    // A location only one road carries, over its own permit.
+    let changes = production("haven-core/src/nostr/mls/changes.rs");
+    assert_callers(
+        ".location_send(",
+        &["nostr/mls/changes.rs: send_location_read"],
+        "a location is let out from somewhere new",
     );
-    let drive =
-        squash(fn_body(&fanout, "async fn settle_locations(").expect("the drive's location pass"));
+    assert_eq!(
+        built("SendIntent::AppMessage {"),
+        ["haven-core/src/nostr/mls/changes.rs: send_location_read"],
+        "a location's intent is built somewhere new",
+    );
+    let sending = squash(
+        fn_body(&changes, "pub async fn send_location_read(").expect("the record's own send"),
+    );
+    let guarded = sending
+        .find("let_rows=LocationRows{store:host.store(),group,};")
+        .expect("a location's record outlives its send");
+    let made = sending
+        .find("rt.send(SendIntent::AppMessage{")
+        .expect("the send");
     assert!(
-        !drive.contains("publish_location")
-            && !drive.contains("transport")
-            && drive.contains("let_=session.end_location(record.id.message()).await;"),
-        "a drive sends a location record it finds, or keeps one: a fix whose send another \
-         process began could be sent again, after its user stopped sharing",
+        guarded < made
+            && sending.matches("rt.send(").count() == 1
+            && !sending.contains("drop(_rows)")
+            && !sending.contains("forget("),
+        "a location's own send no longer ends its record on every way out: a send that \
+         returned could be made again",
+    );
+    assert!(
+        squash(block_after(&changes, "impl Drop for LocationRows<'_> {").as_str()).contains(
+            "forrowinrows.iter().filter(|row|row.application_message().is_some()){\
+             ifself.store.delete_outbound_fanout(row.message_id()).is_err(){"
+        ),
+        "a location's record is kept when its send ends",
+    );
+    // What a dead process left: deleted before the open's session sends, a
+    // record and a queued one alike.
+    assert_body(
+        &changes,
+        "pub(super) fn sweep_location_rows(",
+        "{ for group in store.list_groups()? {
+            for queued in store.list_queued_outbound_intents(&group)? {
+                if matches!(queued.intent, SendIntent::AppMessage { .. }) {
+                    store.delete_queued_outbound_intent(&queued.id)?; } } }
+          for row in store.list_outbound_fanouts()? {
+            if row.application_message().is_some() {
+                store.delete_outbound_fanout(row.message_id())?; } }
+          Ok(()) }",
+        "an open keeps a location record another process began: a fix could be sent again, \
+         after its user stopped sharing",
+    );
+    let open = production("haven-core/src/nostr/mls/open.rs");
+    assert!(
+        squash(fn_body(&open, "fn production() -> Self").expect("the open's passes"))
+            .contains("every_open:vec![Box::new(|cx|changes::sweep_location_rows(cx.store)),"),
+        "the sweep of location records is no longer every open's first step",
     );
 }
 
-/// MDK's own host, `marmot-account/src/runtime.rs`. Haven may not depend on
-/// that crate; its source ships in the same repository, at the pinned
-/// revision.
+/// The runtime that sends for a session, `marmot-session/src/runtime.rs`. Its
+/// figures are private to it.
 fn mdk_host_source() -> String {
-    mdk_source("marmot-account/src/runtime.rs")
+    mdk_source("marmot-session/src/runtime.rs")
 }
 
 /// A file of MDK's, by its path under the crates directory of the checkout
@@ -5385,43 +6083,112 @@ fn mdk_source(file: &str) -> String {
     std::fs::read_to_string(crates.join(file)).expect("read MDK's source")
 }
 
+/// The states MDK refuses a join in, which it names only in strings: what
+/// `awaits_own_change` reads ("try again once your own change is through") and
+/// what it must not (the quarantine that lasts until the next open). A plain
+/// accept, which carries no consent, errs as `ActiveMember` for a staged commit
+/// alone: five other sites are behind a consent, and the last stores the offer
+/// first, which the ingest answers with a typed state instead.
+#[test]
+fn mdks_join_refusals_name_the_states_haven_reads() {
+    let join = squash(&mdk_source("cgka-engine/src/group_lifecycle.rs"));
+    let ingest = squash(&mdk_source("cgka-engine/src/message_processor/ingest.rs"));
+    let states = squash(&mdk_source("traits/src/engine_state.rs"));
+    let refused = "returnErr(rejoin_confirmation_required());";
+
+    for guard in [
+        "ifSha256::digest(group.epoch_authenticator().as_slice()).as_slice()!=local_state_token{",
+        "ifold.pending_commit().is_some(){",
+        "Err(StorageError::NotFound)ifconsent.is_some()=>{",
+        "iftrusted_removal&&consent.is_some(){",
+        "ifexpected_group!=&group_id||expected_token!=token{",
+        "ifconsent.is_some()&&(!copy_is_member||group.unrecoverable){",
+        "local_state_token,)),reinit_deferred:None,});",
+    ] {
+        assert!(join.contains(&format!("{guard}{refused}")), "{guard}");
+    }
+    assert_eq!(
+        join.matches(refused).count(),
+        7,
+        "MDK asks for a rejoin's confirmation somewhere new"
+    );
+    assert!(ingest.contains(
+        ".is_some_and(|rejoin|content_id.offered_by(rejoin))}){\
+         Ok(IngestOutcome::LocalState{state:LocalIngestState::RejoinConfirmationRequired,})"
+    ));
+    assert!(join.contains(
+        "fnrejoin_confirmation_required()->EngineError{EngineError::InvalidTransition(\
+         cgka_traits::engine_state::InvalidTransition{from:\"ActiveMember\",to:\"JoinWelcome\","
+    ));
+    assert!(join.contains(
+        "state.is_resolving_local_publish(){returnErr(EngineError::InvalidTransition(\
+         cgka_traits::engine_state::InvalidTransition{from:state.name(),to:\"JoinWelcome\","
+    ));
+    assert!(join.contains("from:\"RewindRestoreFailed\",to:\"JoinWelcome\","));
+    assert_eq!(
+        join.matches("to:\"JoinWelcome\"").count(),
+        3,
+        "MDK refuses a join in a state Haven has not read"
+    );
+    assert!(states.contains("matches!(self,EpochState::PendingPublish(_)|EpochState::Merging(_))"));
+    assert!(states.contains("EpochState::PendingPublish(_)=>\"PendingPublish\","));
+    assert!(states.contains("EpochState::Merging(_)=>\"Merging\","));
+    // And those are the ones Haven reads: the two a change of this device's is
+    // in, `ActiveMember` for the one that is staged, and no quarantine.
+    assert_body(
+        &production("haven-core/src/nostr/mls/receive.rs"),
+        "pub fn awaits_own_change(",
+        "{ matches!(error, EngineError::InvalidTransition(refused)
+            if refused.to == \"JoinWelcome\"
+            && matches!(refused.from, \"ActiveMember\" | \"PendingPublish\" | \"Merging\")) }",
+        "Haven reads other states of a refused join than MDK names",
+    );
+}
+
 /// Three things of MDK's that Haven's handling of what the engine parks,
 /// refuses and errs on rests on, each re-read at a bump.
 ///
-/// The streaming read: Haven lists a circle's parked rows, and looks for a
-/// proposal of the current epoch, with `visit_messages_in_states`, and
-/// counts on its three properties — the state filter is in SQL, rows come in
-/// insert order, and the visit stops when its visitor says so. Without the
-/// first a look decodes every row in every state; without the last two it
-/// decodes every matching row. The filter bounds decoding, not reading:
-/// `SQLite` walks the circle's insert-order index and tests each row's state,
-/// so a look with nothing to stop on steps over the circle's whole history.
+/// The filtered read: Haven finds what a circle has parked raw with
+/// `list_messages_in_states` (`hand_back_parked_input`), and counts on the
+/// state filter being in SQL — without it each look decodes every row of the
+/// circle's history — and on rows coming in insert order, the order they
+/// arrived in. The streaming read is the same statement, stopped when its
+/// visitor says so.
 ///
 /// The admission rule: every commit at or above the circle's epoch enters
 /// convergence before anything else is done with it. It is why the engine's
 /// second mint of a leave (`ingest.rs`, beside the commit it applies there)
-/// is not reached from a relay's delivery, and so why a plane that makes no
-/// commit hands nothing back from an ingest to be published.
+/// is not reached from a relay's delivery.
 ///
 /// The record-then-err order: the engine stores an opened message's row and
-/// its processed id in ONE transaction and only then asks `OpenMLS` to
-/// process it, so an error from there — a generation further ahead than the
-/// forward distance, here a thousand — leaves the engine holding its own
-/// record of the event. Haven ends its copy on exactly that.
+/// its processed id, and asks `OpenMLS` to process it, in ONE transaction
+/// that a refusal by `OpenMLS` does not roll back, so an error from there — a
+/// generation further ahead than the forward distance, here a thousand —
+/// leaves the engine holding its own record of the event. Haven ends its copy
+/// on exactly that.
 #[test]
 fn mdks_visitor_admission_rule_and_record_before_processing_are_what_haven_counts_on() {
-    let squash = |text: &str| text.split_whitespace().collect::<String>();
-    let store = squash(&mdk_source("storage-sqlite/src/storage/messages.rs"));
-    let visit = &store[store
-        .find("fnvisit_messages_in_states(")
-        .expect("MDK's SQLite store no longer has its own streaming read")..];
-    let visit = &visit[..visit[1..].find("fn").map_or(visit.len(), |next| next + 1)];
+    let store = squash(&mdk_source(
+        "storage-sqlite/src/protocol/storage/messages.rs",
+    ));
+    let read = |name: &str| -> String {
+        let from = store
+            .find(&format!("fn{name}("))
+            .unwrap_or_else(|| panic!("MDK's SQLite store no longer has `{name}`"));
+        let rest = &store[from..];
+        rest[..rest[1..].find("fn").map_or(rest.len(), |next| next + 1)].to_owned()
+    };
+    let statement = read("state_filtered_message_sql");
+    let visit = read("visit_messages_in_states");
     assert!(
-        visit.contains("WHEREgroup_id=?1ANDepoch>=?2ANDstateIN({})ORDERBYinsert_order")
+        statement.contains("WHEREgroup_id=?1ANDstateIN({})ANDepoch>=?2)ORDERBYinsert_order\"")
+            && read("list_messages_in_states")
+                .contains("letsql=state_filtered_message_sql(states);")
+            && visit.contains("letsql=state_filtered_message_sql(states);")
             && visit.contains("forrowinrows{if!visitor(decode_message_columns(")
             && visit.contains("{break;}"),
-        "MDK's streaming read no longer filters by state in SQL, visits in insert order, or \
-         stops when its visitor says so: re-read `stranded_rows` and `proposal_stands`",
+        "MDK's filtered read no longer filters by state in SQL, answers in insert order, or \
+         stops when its visitor says so: re-read `hand_back_parked_input`",
     );
     assert!(
         squash(&mdk_source("traits/src/storage.rs")).contains(
@@ -5436,7 +6203,8 @@ fn mdks_visitor_admission_rule_and_record_before_processing_are_what_haven_count
     assert!(
         ingest.contains(
             "letcommit_should_enter_convergence=ifmsg_content_type==ContentType::Commit{\
-             ifmsg_epoch>=current_epoch{true}else{"
+             ifbelow_this_copys_history.is_some(){false}\
+             elseifmsg_epoch>=current_epoch{true}else{"
         ) && ingest.contains(
             "ifcommit_should_enter_convergence{returnreported(\
              self.buffer_openmls_message_into_convergence("
@@ -5444,22 +6212,29 @@ fn mdks_visitor_admission_rule_and_record_before_processing_are_what_haven_count
         "MDK no longer sends every commit at or above the circle's epoch into convergence \
          first: re-read whether an ingest can now mint a leave for a relay's delivery",
     );
-    let recorded = ingest
+    let unit = ingest
+        .find("letprocessed=matchself.storage.with_transaction(|storage|{")
+        .expect("MDK no longer processes an opened message in one transaction");
+    let recorded = ingest[unit..]
+        .find("self.persist_openmls_wire_message_with_processed_transport_id_at(")
+        .expect("the row and its processed id are no longer written in that transaction");
+    let processed = ingest[unit + recorded..]
         .find(
-            "matchself.storage.with_transaction(|_storage|{\
-             self.persist_openmls_wire_message_with_processed_transport_id(",
+            "letprocessed=matchmls_group.process_message(&provider,proto){Ok(processed)=>processed,",
         )
-        .expect("the row and its processed id are no longer written in one transaction");
-    let processed = ingest[recorded..]
-        .find("mls_group.process_message(&provider,proto)")
         .expect("the message is no longer processed after its record is written");
+    let after = &ingest[unit + recorded + processed..];
     assert!(
-        ingest[recorded + processed..].contains(
-            "self.update_stored_message_state(&msg.id,MessageState::Retryable)?;\
-             returnErr(EngineError::Backend(format!("
-        ),
+        after
+            .find("Err(error)=>returnOk(Err(error)),};")
+            .is_some_and(|kept| kept < 400)
+            && after.contains(
+                "self.update_stored_message_state_reported_at(&msg.id,\
+                 MessageState::Retryable,current_epoch,)?;\
+                 returnErr(EngineError::Backend(format!("
+            ),
         "MDK no longer records an opened message before it processes it, or no longer \
-         answers an unclassified processing failure with an error: re-read `hand_back`",
+         answers an unclassified processing failure with an error over a kept record",
     );
     assert!(
         squash(&mdk_source("cgka-engine/src/wire_format.rs"))
@@ -5468,19 +6243,16 @@ fn mdks_visitor_admission_rule_and_record_before_processing_are_what_haven_count
     );
 }
 
-/// What Haven's departure read leaves out is what MDK never leaves a proposal
-/// still to be committed in. `proposal_stands` reads a circle's `Created`,
-/// `Retryable` and `ConvergenceDeferred` rows and not its `Processed` ones,
-/// where every location ends, because MDK marks a proposal `Processed` only
-/// where a commit consumes it: a convergence pass accepts only what its
-/// selected branch consumed, written with the group record that branch moves
-/// on, and the confirm of this device's own commit marks what it consumed
-/// inside the transaction that merges it and writes the new epoch. And it
-/// asks MDK's existence probe first, which must stay a probe with no ordering:
-/// an ordered read walks the group's rows.
+/// What Haven's proposal read leaves out is what MDK never leaves a proposal
+/// still to be committed in. `pending_proposal_in_window` holds a circle's
+/// epoch repair back for a proposal it finds `Created` or `Retryable`, and
+/// passes over a `Processed` one, because MDK marks a proposal `Processed`
+/// only where a commit consumes it: a convergence pass accepts only what its
+/// selected branch consumed, written in the transaction that applies that
+/// branch, and the confirm of this device's own commit marks what it consumed
+/// inside the transaction that merges it and writes the new epoch.
 #[test]
 fn mdk_marks_a_proposal_processed_only_where_a_commit_consumes_it() {
-    let squash = |text: &str| text.split_whitespace().collect::<String>();
     let canonical = squash(&mdk_source("cgka-engine/src/canonicalization.rs"));
     assert!(
         canonical.matches("result.accepted_proposals.push(").count() == 1
@@ -5489,287 +6261,410 @@ fn mdk_marks_a_proposal_processed_only_where_a_commit_consumes_it() {
                  {result.accepted_proposals.push(message.message_id.clone());}"
             ),
         "MDK's convergence now accepts a proposal its selected branch did not consume: \
-         re-read `UNRESOLVED` in `proposal_stands`",
+         re-read `pending_proposal_in_window`",
     );
-    let projection = squash(&mdk_source("cgka-engine/src/openmls_projection.rs"));
+    let projection = mdk_source("cgka-engine/src/openmls_projection.rs");
+    let apply = squash(
+        fn_body(
+            &projection,
+            "fn apply_openmls_canonicalization_result_inner<S: StorageProvider>(",
+        )
+        .expect("MDK applies a pass in `apply_openmls_canonicalization_result_inner`"),
+    );
+    let replay = squash(
+        fn_body(
+            &projection,
+            "fn process_openmls_messages_inner<S: StorageProvider>(",
+        )
+        .expect("MDK replays a pass in `process_openmls_messages_inner`"),
+    );
     assert!(
-        projection
-            .matches("persist_openmls_canonicalization_dispositions(")
+        squash(&projection)
+            .matches("persist_openmls_canonicalization_dispositions(storage,")
             .count()
             == 1
-            && projection.contains(
-                "update_group_record_from_replay(storage,group_id,&output)?;\
-                 persist_openmls_canonicalization_dispositions(storage,result)?;"
+            && apply.matches("storage.with_transaction(|storage|{").count() == 1
+            && apply
+                .find("storage.with_transaction(|storage|{")
+                .zip(apply.find("letoutput=process_openmls_messages_inner(storage,group_id,"))
+                .is_some_and(|(unit, replayed)| unit < replayed)
+            && apply
+                .contains(")?;persist_openmls_canonicalization_dispositions(storage,result)?;Ok(")
+            && replay.contains(
+                "update_group_record_from_replay(storage,group_id,&output,&self_removed_slots,\
+                 sibling_context,ReplayedRecord::Final,)?;"
             ),
         "MDK no longer writes a pass's dispositions with the group record they move",
     );
     let publish = squash(&mdk_source("cgka-engine/src/publish.rs"));
-    let confirm = publish
-        .find("self.storage.with_transaction(|storage|->Result<(),EngineError>{")
+    let consumed = publish
+        .find("crate::openmls_projection::mark_consumed_proposal_records_processed(")
+        .expect("MDK's confirm no longer marks what its commit consumed");
+    let begun = publish[..consumed]
+        .rfind(".with_transaction(")
         .expect("the confirm no longer runs in one transaction");
-    let written = publish[confirm..]
-        .find("storage.put_group(&g)?;")
+    let written = publish[consumed..]
+        .find("storage.put_group_with_roster(&g,")
         .expect("the confirm no longer writes the group record");
-    let confirm = &publish[confirm..confirm + written];
+    let confirm = &publish[begun..consumed + written];
     assert!(
-        confirm.contains("mark_consumed_proposal_records_processed(")
-            && confirm.contains("merge_pending_commit(&tx_provider)")
+        publish
+            .matches("mark_consumed_proposal_records_processed(")
+            .count()
+            == 1
+            && confirm.matches(".with_transaction(").count() == 1
+            && confirm.contains(".merge_pending_commit(&tx_provider)")
             && confirm.contains("g.epoch=EpochId(mls_group.epoch().as_u64());"),
         "MDK no longer marks what its own commit consumed in the transaction that merges it \
          and writes the new epoch",
     );
-    let store = squash(&mdk_source("storage-sqlite/src/storage/messages.rs"));
-    let probe = &store[store
-        .find("fnhas_messages_in_states(")
-        .expect("MDK's SQLite store no longer has its existence probe")..];
-    let probe = &probe[..probe[1..].find("fn").map_or(probe.len(), |next| next + 1)];
+    let read = squash(
+        fn_body(
+            &production("haven-core/src/circle/manager.rs"),
+            "fn pending_proposal_in_window(",
+        )
+        .expect("the repair's proposal read"),
+    );
     assert!(
-        probe.contains(
-            "SELECTEXISTS(SELECT1FROMcgka_messagesWHEREgroup_id=?1ANDepoch>=?2ANDstateIN({}))"
-        ) && !probe.contains("ORDERBY"),
-        "MDK's existence probe is no longer an unordered EXISTS: re-read `proposal_stands`",
+        read.contains(
+            "if!matches!(stored.state,MessageState::Created|MessageState::Retryable){continue;}"
+        ),
+        "Haven's proposal read passes over another state than the one pinned here",
     );
 }
 
-/// What Haven reads of MDK's one-attempt reservation is still what MDK means
-/// by it. MDK has no accessor for the reservation, so Haven reads the stored
-/// convergence pass and the queue through the second handle and applies
-/// MDK's own two conditions by hand (`reservation_held`, `changes_group`):
-/// a bump that changes either leaves a narrow plane retiring a queued change
-/// the engine no longer holds its circle for, or keeping one it does.
+/// What Haven tells the user as a change of a circle when it is dropped
+/// (`changes_group`) is what MDK holds a circle's next convergence pass for:
+/// a change of the group that needs an admin's authority. MDK's further kinds
+/// belong to features Haven never uses, and no product code builds one; a
+/// bump that adds a kind fails here, where it can be read and decided.
 #[test]
-fn mdks_reservation_is_still_the_two_conditions_haven_reads() {
-    let squash = |text: &str| text.split_whitespace().collect::<String>();
-    // The kinds of change a pass is reserved for.
-    let kinds = |source: &str, function: &str| -> Vec<String> {
-        squash(fn_body(source, function).unwrap_or_else(|| panic!("`{function}` is gone")))
+fn a_change_of_a_circle_is_to_haven_what_it_is_to_mdk() {
+    let kinds = |body: &str| -> Vec<String> {
+        squash(body)
             .split("SendIntent::")
             .skip(1)
             .map(|rest| rest.split('{').next().unwrap_or_default().to_owned())
             .collect()
     };
     let mdk = mdk_source("cgka-engine/src/message_processor/mod.rs");
-    let haven = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let reserved = kinds(&mdk, "fn is_admin_group_state_intent(");
+    let reserved = fn_body(&mdk, "pub(crate) fn is_fair_scheduled_intent(")
+        .expect("`is_fair_scheduled_intent` is gone")
+        .split_once("=> true,")
+        .expect("the kinds MDK holds a pass for come first")
+        .0;
+    let reserved = kinds(reserved);
+    let changes = production("haven-core/src/nostr/mls/changes.rs");
+    let havens =
+        kinds(fn_body(&changes, "const fn changes_group(").expect("`changes_group` is gone"));
+    let unused = [
+        "RecoverMembers",
+        "ReplaceDeviceEntry",
+        "ReplaceAccountEntry",
+        "EnableAccountDevices",
+        "LinkDevice",
+        "UnlinkDevice",
+        "RecordRemovedSlot",
+        "ImportDeviceGroupRejections",
+        "MarkDeviceGroupMoved",
+    ];
+    let mut known: Vec<&str> = havens.iter().map(String::as_str).chain(unused).collect();
+    known.sort_unstable();
+    let mut listed: Vec<&str> = reserved.iter().map(String::as_str).collect();
+    listed.sort_unstable();
     assert_eq!(
-        reserved,
-        [
-            "Invite",
-            "RemoveMembers",
-            "UpdateAppComponents",
-            "UpdateGroupData",
-            "EnableDisbanding",
-            "Disband",
-        ],
-        "MDK reserves a circle's next pass for other kinds of change than it did",
+        listed, known,
+        "MDK holds a circle's next pass for other kinds of change than Haven tells its user",
     );
-    assert_eq!(
-        kinds(&haven, "const fn changes_group("),
-        reserved,
-        "Haven's list of the changes that hold a pass is no longer MDK's",
-    );
+    for kind in unused
+        .into_iter()
+        .chain(["AddOwnAccountDevices", "RemoveOwnAccountDevices"])
+    {
+        assert_callers(
+            &format!("SendIntent::{kind}"),
+            // The group each intent is of: a match, which builds none.
+            &["nostr/mls/host.rs: intent_group"],
+            "a change is asked for that is dropped without a word",
+        );
+    }
+}
 
-    // Where the reservation is held: a completed pass whose fairness slot is
-    // still available, while such a change is queued — and nowhere a third
-    // condition.
-    let pass = squash(
-        fn_body(
-            &mdk_source("cgka-engine/src/distributed_convergence.rs"),
-            "fn load_or_open_convergence_pass(",
-        )
-        .expect("MDK opens a convergence pass in `load_or_open_convergence_pass`"),
+/// The figures Security Rule 13's sending rules are written in. Changing one
+/// changes what a relay is sent and how long a commit can hold a circle: it
+/// is a decision, made here in the open, never a tweak beside the code.
+/// Once a leave has ended, nothing is made for its circle and nothing is
+/// sent to its relays, whether its MLS state is gone or kept for an
+/// invitation held unanswered (tracker `T-LEAVE-FANOUT`). Every site that
+/// could advance, change or send for a circle asks Haven's list of left
+/// circles first, and a list that cannot be read counts every circle as left.
+#[test]
+fn nothing_is_made_or_sent_for_a_circle_the_user_left() {
+    assert_callers(
+        ".driven_group_ids(",
+        &[
+            "relay/catchup.rs: drive_circles",
+            "relay/fanout.rs: resume",
+            "relay/live_sync/processor.rs: drive_circles",
+        ],
+        "a drive walks the circles from somewhere new",
+    );
+    assert_callers(
+        ".live_group_ids(",
+        &[
+            "circle/manager.rs: rejoin_offers",
+            "nostr/mls/host.rs: driven_group_ids",
+            "nostr/mls/host.rs: holding",
+            "nostr/mls/host.rs: read_views",
+            "nostr/mls/maintenance.rs: run_due_maintenance",
+            "nostr/mls/maintenance.rs: run_maintenance",
+            "nostr/mls/maintenance.rs: wait_ms",
+            "nostr/mls/receive.rs: seed_stall_from_retained",
+            "relay/fanout.rs: reroute_named",
+            "relay/fanout.rs: route_standing",
+        ],
+        "every live circle, those the user left included, is listed somewhere new",
+    );
+    let notes = production("haven-core/src/nostr/mls/commit_notes.rs");
+    assert_body(
+        &notes,
+        "fn left(",
+        "{ self.left_groups().is_none_or(|left| left.contains(group)) }",
+        "a list of left circles that cannot be read no longer counts every circle as left",
+    );
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    assert_body(
+        &host,
+        "fn left(",
+        "{ self.host.notes.left(group) }",
+        "a hold asks something else whether the user left a circle",
     );
     assert!(
-        pass.contains(
-            "ifletSome(pass)=previous.as_ref()&&pass.phase==ConvergencePassPhase::Completed\
-             &&pass.fairness_slot_available{"
-        ) && pass.contains(
-            ".any(|record|crate::message_processor::is_admin_group_state_intent(&record.intent))\
-             {returnOk((Some(pass.clone()),false));}"
+        squash(fn_body(&host, "pub(super) async fn advance(").expect("advance"))
+            .starts_with("{self.touch(Some(group));ifself.left(group){returnErr(NotMade::Left);}"),
+        "a circle the user left is advanced",
+    );
+    assert!(
+        squash(fn_body(&host, "fn admits(").expect("admits")).contains(
+            "ifself.0.left(intent_group(intent)){returnErr(NotMade::Left);}matchowed_removal("
         ),
-        "MDK no longer holds its reservation on a completed pass with its slot left while a \
-         change of the group is queued: re-read `reservation_held` and `reservation_freezes`",
-    );
-    // And the drain's own reading of it (`AdminReservation`, which orders a
-    // queued change of the group ahead of maintenance): the same two
-    // conditions, and only a change of the group passes it.
-    let load =
-        squash(fn_body(&mdk, "    fn load<S: StorageProvider>(").expect("AdminReservation::load"));
-    let permits =
-        squash(fn_body(&mdk, "    fn permits(&self, intent: &SendIntent)").expect("permits"));
-    assert!(
-        mdk.matches("struct AdminReservation {").count() == 1
-            && load.contains(
-                "pass.phase==cgka_traits::ConvergencePassPhase::Completed\
-                 &&pass.fairness_slot_available"
-            )
-            && permits.contains("!self.available||is_admin_group_state_intent(intent)")
-            && squash(&mdk)
-                .matches("AdminReservation::load(self,group_id)")
-                .count()
-                == 1,
-        "MDK's drain reads its reservation on other conditions, or in more places, than the \
-         two Haven applies: re-read `reservation_held`",
+        "a change is made for a circle the user left",
     );
     assert!(
-        squash(fn_body(&haven, "fn reservation_held<E>(").expect("fn reservation_held")).contains(
-            "Ok(Some(pass))ifpass.phase==cgka_traits::ConvergencePassPhase::Completed\
-                 &&pass.fairness_slot_available"
+        squash(fn_body(&host, "fn removals_to_ask(").expect("removals_to_ask")).contains(
+            "forgroupingroups{matchself.host.notes.left_groups(){\
+             Some(left)if!left.contains(&group)=>{}Some(_)=>continue,\
+             None=>{later=true;continue;}}"
         ),
-        "Haven reads the reservation on other conditions than MDK holds it on",
+        "a removal is asked again for a circle the user left, or given up unread",
+    );
+    let upkeep = production("haven-core/src/nostr/mls/maintenance.rs");
+    let held = squash(fn_body(&upkeep, "fn held(").expect("held"));
+    assert!(
+        held.starts_with("{letSome(left)=self.notes().left_groups()else{returngroups.to_vec();};")
+            && held.contains(".filter(|group|left.contains(group)||!caught_up.contains(*group))"),
+        "a pass authors a self-update for a circle the user left",
+    );
+    let fanout = production("haven-core/src/relay/fanout.rs");
+    assert!(
+        squash(fn_body(&fanout, "pub async fn reinvite(").expect("reinvite"))
+            .contains("!d.left(&record.group_id)&&!self.collided_now("),
+        "an invitation is made again for a circle the user left",
+    );
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    assert!(
+        squash(fn_body(&transport, "fn barred(").expect("barred")).contains(
+            "ifmatches!(&request.target,TransportPublishTarget::Group{group_id,..}\
+             ifself.notes.left(group_id)){returnSome(matchclass{\
+             Class::Location{..}=>Unsent::Declined,_=>Unsent::Held,});}matchclass{"
+        ),
+        "something is sent to the relays of a circle the user left",
     );
 }
 
-/// The figures Security Rule 13's fanout rules are written in. Changing one
-/// changes what a relay is sent and how long a commit can hold a circle: it
-/// is a decision, made here in the open, never a tweak beside the code.
 #[test]
 fn rule13_fanout_constants_are_pinned() {
     use haven_core::relay::fanout::{
-        AMBIGUOUS_RETRY_BASE_MS, BUSY_RETRY_MS, CONFIRM_ATTEMPTS, FANOUT_BOUND_MS, GATE_WAIT_SECS,
-        MDK_ATTEMPTS_PER_CALL, MDK_CALL_CEILING_SECS, RATE_LIMITED_JITTER_DIVISOR,
-        RATE_LIMITED_RETRY_BASE_MS, RESTAGE_BASE_MS, RESUME_BUDGET_MS, RETRY_MAX_MS, ROW_BUDGET_MS,
-        UNAVAILABLE_PROMPT_CALLS, UNAVAILABLE_RETRY_DELAY_MS,
+        BUSY_RETRY_MS, FOLD_BUDGET_MS, LEAVE_BOUND_MS, LOCATION_SEND_MS, RESUME_BUDGET_MS,
+        ROW_BUDGET_MS,
     };
-    // An applied commit's record ends, and a pending commit no relay was
-    // reached for is undone, one day after staging.
-    assert_eq!(FANOUT_BOUND_MS, 24 * 60 * 60 * 1_000);
-    // A busy store is asked to confirm at most four times in one drive.
-    assert_eq!(CONFIRM_ATTEMPTS, 4);
-    // A relay whose answer proved nothing: 30 s, doubling, an hour at most.
-    assert_eq!(AMBIGUOUS_RETRY_BASE_MS, 30_000);
-    assert_eq!(RETRY_MAX_MS, 3_600_000);
-    // A relay that could not be reached: 5 s three times, then as above.
-    assert_eq!(UNAVAILABLE_RETRY_DELAY_MS, 5_000);
-    assert_eq!(UNAVAILABLE_PROMPT_CALLS, 3);
-    // A relay that said "not now": a minute, doubling, stretched by a quarter.
-    assert_eq!(RATE_LIMITED_RETRY_BASE_MS, 60_000);
-    assert_eq!(RATE_LIMITED_JITTER_DIVISOR, 4);
-    // What one call of MDK's relay client is: three sends, twenty seconds.
-    assert_eq!(MDK_ATTEMPTS_PER_CALL, 3);
-    assert_eq!(MDK_CALL_CEILING_SECS, 20);
-    // A call waits five seconds for a relay another send holds, and is asked
-    // again five seconds after it gave up.
-    assert_eq!(GATE_WAIT_SECS, 5);
-    assert_eq!(BUSY_RETRY_MS, 5_000);
-    // An authenticated resend to a relay that asked for one (D1b/D1c): the
-    // connect, two five-second `OK` windows and the seven-second wait for
-    // authentication.
-    assert_eq!(haven_core::relay::AUTH_RETRY_MS, 22_000);
-    // A row is begun only while a wake has its longest possible run left:
-    // the wait for the relay, MDK's ceiling, the resend made inside the same
-    // call, and six one-second deadlines.
-    assert_eq!(ROW_BUDGET_MS, 53_000);
-    assert_eq!(RESUME_BUDGET_MS, 106_000);
-    // A location's one send: the connect and window, and the one resend.
-    assert_eq!(haven_core::relay::fanout::LOCATION_SEND_MS, 32_000);
-    // A Welcome's or unrecorded proposal's ladder, and the one resend.
-    assert_eq!(haven_core::relay::fanout::PUBLISHER_BUDGET_MS, 71_000);
-    // A refused eviction is staged again after a minute, doubling.
-    assert_eq!(RESTAGE_BASE_MS, 60_000);
-
-    // `min(2, n)` distinct relays: the count frozen into a commit's record,
-    // for one, two and three relays and for two spellings of one.
-    let manager = production_source(&repo_root().join("haven-core/src/nostr/mls/manager.rs"));
-    let required = fn_body(&manager, "fn required_acks(").expect("fn required_acks exists");
-    assert!(
-        required.contains(".min(2)"),
-        "a commit's record no longer freezes min(2, distinct relays) as the \
-         acknowledgements its fanout is retried for (owner decision OD-2)",
-    );
-}
-
-/// Every fanout transport shipped code builds answers a relay's
-/// `auth-required:` as the user (owner decision D1c): a product entry that
-/// built one without `.authenticating(` would quietly send a recorded commit,
-/// proposal or location to such a relay anonymously, be refused, and — for a
-/// commit — roll it back. Read over the production source of the core and the
-/// bridge; the compiler holds the live plane's driver, whose constructor takes
-/// the signer.
-#[test]
-fn every_fanout_transport_shipped_code_builds_authenticates() {
-    let root = repo_root();
-    let mut files = Vec::new();
-    sources_under(&root.join("haven-core/src"), "rs", &mut files);
-    sources_under(&root.join("haven/rust_builder/src"), "rs", &mut files);
-    let mut entries = 0;
-    for file in files {
-        let source: String = production_source(&file)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        for (at, _) in source.match_indices(".fanout_transport()") {
-            entries += 1;
-            assert!(
-                source[at + ".fanout_transport()".len()..].starts_with(".authenticating("),
-                "{} builds a fanout transport that never authenticates",
-                file.display(),
-            );
-        }
-    }
-    // api.rs `Driving::new`, the two catch-up sweeps, `LiveDriver::over`, and
-    // the live session's test-utils relay map.
-    assert_eq!(
-        entries, 5,
-        "a fanout transport entry was added or removed: decide whether it authenticates",
-    );
-}
-
-/// The five figures Haven copied from MDK's host by value are still MDK's.
-/// A bump that moves one fails here, where the difference can be read and
-/// decided, instead of leaving Haven pacing by a number nobody chose.
-#[test]
-fn mdk_fanout_pacing_constants_have_not_drifted() {
-    use haven_core::relay::fanout::{
-        AMBIGUOUS_RETRY_BASE_MS, CONFIRM_ATTEMPTS, FANOUT_BOUND_MS, RETRY_MAX_MS,
-        UNAVAILABLE_RETRY_DELAY_MS,
-    };
-    let source = mdk_host_source();
-    let product = |expression: &str| -> u64 {
-        expression
-            .split(" * ")
-            .map(|factor| factor.replace('_', "").parse::<u64>().expect("a factor"))
-            .product()
-    };
-    for (declaration, ours) in [
+    let transport = production("haven-core/src/relay/runtime_transport.rs");
+    let flat = squash(&transport);
+    for (declaration, rule) in [
         (
-            "const FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS: u64 = ",
-            AMBIGUOUS_RETRY_BASE_MS,
+            "constAMBIGUOUS_RETRY_BASE:Duration=Duration::from_secs(30);",
+            "a relay whose answer proved nothing is asked again after 30 s, doubling",
         ),
         (
-            "const FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS: u64 = ",
-            RETRY_MAX_MS,
+            "constRETRY_MAX:Duration=Duration::from_hours(1);",
+            "no relay waits longer than an hour for its next attempt",
         ),
         (
-            "const FROZEN_FANOUT_UNAVAILABLE_RETRY_DELAY_MS: u64 = ",
-            UNAVAILABLE_RETRY_DELAY_MS,
-        ),
-        // In seconds, and MDK's bound on its Welcome records only: its host
-        // retries a commit's fanout without end.
-        (
-            "const TRANSPORT_FANOUT_RETENTION_SECS: u64 = ",
-            FANOUT_BOUND_MS / 1_000,
+            "constUNAVAILABLE_RETRY:Duration=Duration::from_secs(5);",
+            "a relay that could not be reached is asked again after 5 s",
         ),
         (
-            "const MAX_CONFIRM_ATTEMPTS: u32 = ",
-            u64::from(CONFIRM_ATTEMPTS),
+            "constUNAVAILABLE_PROMPT_CALLS:u32=3;",
+            "... three times, then as an ambiguous one",
+        ),
+        (
+            "constRATE_LIMITED_RETRY_BASE:Duration=Duration::from_mins(1);",
+            "a relay that said \"not now\" waits a minute, doubling",
+        ),
+        (
+            "constRATE_LIMITED_JITTER_DIVISOR:u32=4;",
+            "... stretched by up to a quarter",
+        ),
+        (
+            "constREFUSED_COMMIT_BASE:Duration=Duration::from_mins(1);",
+            "a commit refused for authentication holds its circle's next one a minute, doubling",
+        ),
+        (
+            "constWELCOME_LIFE_SECS:u64=95*3_600;",
+            "a Welcome is never sent once 95 hours have passed since its wrap was dated",
+        ),
+        (
+            "constCHANGE_BUDGET:Budget=Budget{dial:CONNECTION_TIMEOUT,\
+             answer:Duration::from_secs(10),grace:Duration::ZERO,paced:true,};",
+            "one attempt of a commit is the connect and ten seconds",
+        ),
+        (
+            "constLOCATION_BUDGET:Budget=Budget{dial:CONNECTION_TIMEOUT,\
+             answer:LOCATION_ACK_WINDOW,grace:Duration::from_secs(1),paced:false,};",
+            "a location's one attempt is the connect and its `OK` window, and is never paced",
+        ),
+        (
+            "constFIRST_SEND_ROOM:Duration=\
+             CHANGE_BUDGET.dial.saturating_add(CHANGE_BUDGET.answer);",
+            "nothing is sent first with less of a wake left than its longest attempt",
         ),
     ] {
-        let value = source
-            .split(declaration)
-            .nth(1)
-            .and_then(|rest| rest.split(';').next())
-            .unwrap_or_else(|| panic!("MDK's host no longer declares `{declaration}…`"));
-        assert_eq!(
-            product(value),
-            ours,
-            "MDK's host changed a figure Haven copied by value: `{declaration}{value}`",
+        assert!(
+            flat.contains(declaration),
+            "`{declaration}` is no longer declared: {rule}"
         );
     }
-    // The rule the confirm retry copies: only a transient error, and one
-    // fewer than the bound of them.
     assert!(
-        source.contains("Err(e) if e.is_transient() && attempt + 1 < MAX_CONFIRM_ATTEMPTS =>"),
-        "MDK's host no longer retries a fanout's confirm on a transient error alone",
+        production("haven-core/src/relay/manager.rs")
+            .contains("pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);"),
+        "a relay's connect is no longer given five seconds",
+    );
+    // A location's one send: the connect and the window.
+    assert_eq!(LOCATION_SEND_MS, 10_000);
+    // A call waits five seconds before it asks again for an engine another
+    // caller holds.
+    assert_eq!(BUSY_RETRY_MS, 5_000);
+    // A wake begins no more than it can end: one attempt and six settle
+    // windows, and two of those for a whole pass.
+    assert_eq!(FOLD_BUDGET_MS, 6 * 1_000);
+    assert_eq!(ROW_BUDGET_MS, 15_000 + FOLD_BUDGET_MS);
+    assert_eq!(RESUME_BUDGET_MS, 2 * ROW_BUDGET_MS);
+    // A leave no relay took ends on this device alone after a day.
+    assert_eq!(LEAVE_BOUND_MS, 24 * 60 * 60 * 1_000);
+
+    // How many acknowledgements end a send, the count MDK freezes into its
+    // record: a change is confirmed on the first, and a location is asked of
+    // every relay of its circle.
+    assert_eq!(
+        squash(
+            fn_body(
+                &transport,
+                "fn required_acks(&self, target: &TransportPublishTarget)"
+            )
+            .expect("the routing policy answers `required_acks`")
+        ),
+        "{matchtarget{TransportPublishTarget::Group{transport_group_id,endpoints,..}\
+         ifself.relay.gate.location_for(transport_group_id).is_some()=>endpoints.len(),_=>1,}}",
+        "a commit's record no longer freezes one acknowledgement, or a location's every relay",
+    );
+}
+
+/// The figures of MDK's sending rules Haven copied by value, or states its
+/// own promises in, are still MDK's. A bump that moves one fails here, where
+/// the difference can be read and decided, instead of leaving Haven pacing by
+/// a number nobody chose.
+#[test]
+fn mdk_fanout_pacing_constants_have_not_drifted() {
+    let source = mdk_host_source();
+    for declaration in [
+        // Haven's own waits, `AMBIGUOUS_RETRY_BASE`, `RETRY_MAX` and
+        // `UNAVAILABLE_RETRY` (`rule13_fanout_constants_are_pinned`).
+        "const FROZEN_FANOUT_AMBIGUOUS_RETRY_BASE_MS: u64 = 30 * 1_000;",
+        "const FROZEN_FANOUT_AMBIGUOUS_RETRY_MAX_MS: u64 = 60 * 60 * 1_000;",
+        "const FROZEN_FANOUT_UNAVAILABLE_RETRY_BASE_MS: u64 = 5 * 1_000;",
+        "const FROZEN_FANOUT_UNAVAILABLE_RETRY_MAX_MS: u64 = 60 * 60 * 1_000;",
+        // What Rule 13 promises of the runtime: a confirmed commit is offered
+        // to the circle's other relays for a day, and a commit no relay holds
+        // is given up ten minutes after its first attempt at the earliest.
+        "const TRANSPORT_FANOUT_RETENTION_SECS: u64 = 24 * 60 * 60;",
+        "const FROZEN_FANOUT_SECONDARY_RETENTION_MS: u64 = TRANSPORT_FANOUT_RETENTION_SECS * 1_000;",
+        "const PENDING_COMMIT_READ_BACK_AFTER_MS: u64 = 10 * 60 * 1_000;",
+    ] {
+        assert!(
+            source.contains(declaration),
+            "MDK's runtime no longer declares `{declaration}`",
+        );
+    }
+    // A failed confirm is asked again only on a transient error, four
+    // attempts in all, on both ways to one.
+    for confirm in [
+        "async fn confirm_published_retrying(",
+        "async fn confirm_published_fanout_retrying(",
+    ] {
+        let body = fn_body(&source, confirm).unwrap_or_else(|| panic!("`{confirm}` is gone"));
+        assert!(
+            body.contains("const MAX_CONFIRM_ATTEMPTS: u32 = 4;")
+                && body.contains(
+                    "Err(e) if e.is_transient() && attempt + 1 < MAX_CONFIRM_ATTEMPTS =>"
+                ),
+            "MDK's `{confirm}` no longer retries a confirm on a transient error alone, four \
+             times in all",
+        );
+    }
+}
+
+/// The largest commit Haven sends to a relay whose limit it does not know is
+/// MDK's own floor, mirrored by value because Haven does not depend on the
+/// crate that declares it.
+#[test]
+fn havens_commit_floor_is_mdks() {
+    assert!(
+        mdk_source("transport-nostr/src/known_limits.rs")
+            .contains("pub const COMMIT_SIZE_FLOOR_BYTES: usize = 128 * 1024;"),
+        "MDK's commit floor moved: read it, then move `COMMIT_SIZE_FLOOR`",
+    );
+    assert!(
+        production("haven-core/src/relay/runtime_transport.rs")
+            .contains("pub(crate) const COMMIT_SIZE_FLOOR: usize = 128 * 1024;"),
+        "Haven's commit floor is no longer MDK's",
+    );
+}
+
+/// Haven classes a relay's `auth-required:` as its final refusal; MDK's own
+/// relay client, which Haven does not compile in, classes it as retryable.
+/// The day it stops, the rule Haven keeps beside MDK's can go.
+#[test]
+fn mdks_anonymous_auth_required_is_still_retryable() {
+    assert!(
+        squash(&mdk_source("transport-nostr-adapter/src/sdk_client.rs")).contains(
+            "TransportEndpointRejectionCategory::RateLimited\
+             |TransportEndpointRejectionCategory::AuthRequired=>{\
+             TransportEndpointFailureKind::RetryableUnavailable}"
+        ),
+        "MDK no longer classes an anonymous `auth-required:` as retryable: re-read tracker \
+         T-AUTH-TERMINAL",
+    );
+    assert!(
+        squash(
+            fn_body(
+                &production("haven-core/src/relay/runtime_transport.rs"),
+                "fn failure_of(",
+            )
+            .expect("fn failure_of")
+        )
+        .contains(
+            "Answer::Refused{category,..}=>(ifcategory==RateLimited{RetryableUnavailable}\
+             else{TerminalRejected},"
+        ),
+        "a relay's refusal, `auth-required:` included, is no longer final to Haven",
     );
 }

@@ -195,6 +195,10 @@ final class HavenSLCHandler: NSObject, CLLocationManagerDelegate {
   /// if the Dart handler is not yet registered on SLC relaunch.
   private weak var bgTaskHandler: HavenBGTaskHandler?
 
+  /// Told when the catch-up window expires. Weak: `AppDelegate` retains both
+  /// handlers for the app's lifetime.
+  weak var sessionHandler: HavenBackgroundSessionHandler?
+
   /// Called once per enabled delivery, SLC, relaunch-region exit or visit,
   /// before the catch-up floor. `AppDelegate` wires it to the location-launch rule
   /// (OD-R1), which needs every delivery: the floor would hide one.
@@ -476,11 +480,13 @@ final class HavenSLCHandler: NSObject, CLLocationManagerDelegate {
 
   /// Opens a background execution window if one is not already open. iOS
   /// typically grants ~23 s for tasks started from a location delegate in the
-  /// background.
-  private func beginCatchupWindow() {
+  /// background. `@objc`: RunnerTests drives it through the runtime.
+  @objc private func beginCatchupWindow() {
     guard bgTaskId == .invalid else { return }
     bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "haven.slc.catchup") {
-      // Expiration handler: end the task gracefully.
+      // Expiration handler: end the task gracefully. Dart first, because the
+      // process may be suspended once the task has ended.
+      self.sessionHandler?.notifyBackgroundWindowEnded()
       self.endBackgroundTask()
     }
   }

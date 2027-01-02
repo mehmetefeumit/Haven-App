@@ -12,6 +12,7 @@ import 'dart:io' show Platform;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/widgets/location/location_disclosure_dialog.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -152,11 +153,18 @@ class LocationDisclosureController
   /// Creates a controller with nothing accepted yet. [isIOS] is a test seam
   /// over `Platform.isIOS`: it picks the dialog's background sentence and the
   /// version this platform's resume needs, so the two never disagree.
-  LocationDisclosureController({bool? isIOS})
-    : _isIOS = isIOS ?? Platform.isIOS,
-      super(LocationDisclosureState.none);
+  /// [endBackgroundSends] is told when the user declines a background step.
+  LocationDisclosureController({
+    required void Function() endBackgroundSends,
+    bool? isIOS,
+  }) : _isIOS = isIOS ?? Platform.isIOS,
+       _endBackgroundSends = endBackgroundSends,
+       super(LocationDisclosureState.none);
 
   final bool _isIOS;
+
+  /// Ends what a background call already under way may still send.
+  final void Function() _endBackgroundSends;
 
   /// Ensures the user has seen and accepted the location disclosure for the
   /// requested scope, showing the dialog if not already accepted.
@@ -272,7 +280,11 @@ class LocationDisclosureController
       kLocationDisclosureBackgroundPromptedVersionKey,
       kBackgroundDisclosureVersion,
     );
-    if (accepted) await _recordAccepted(prefs, includeBackground: true);
+    if (accepted) {
+      await _recordAccepted(prefs, includeBackground: true);
+    } else {
+      _endBackgroundSends();
+    }
     return accepted;
   }
 
@@ -328,7 +340,11 @@ class LocationDisclosureController
           allTimeStep: status,
           isIOS: _isIOS,
         );
-        if (agreed) await requestBackgroundLocation(allTime);
+        if (agreed) {
+          await requestBackgroundLocation(allTime);
+        } else {
+          _endBackgroundSends();
+        }
       case ForegroundConsentStep.none:
     }
     return true;
@@ -350,7 +366,12 @@ final locationDisclosureControllerProvider =
     StateNotifierProvider<
       LocationDisclosureController,
       LocationDisclosureState
-    >((ref) => LocationDisclosureController());
+    >(
+      (ref) => LocationDisclosureController(
+        endBackgroundSends: () =>
+            ref.read(relayServiceProvider).endBackgroundSends(),
+      ),
+    );
 
 /// Whether the current background disclosure has been accepted. Read by the
 /// settings page's re-confirm advisory; invalidated by whoever records an

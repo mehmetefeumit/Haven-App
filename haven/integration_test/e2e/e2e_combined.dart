@@ -36,8 +36,8 @@
 ///   `signKeyPackageEvent` + relay publish; `create_circle` +
 ///   gift-wrap delivery; `process_gift_wrapped_invitation` +
 ///   `accept_invitation`; `encrypt_location` + relay publish +
-///   `decrypt_location`; `plan_leave` + `propose_admin_handoff` +
-///   `propose_self_demote` + `propose_leave` + `complete_leave`.
+///   `decrypt_location`; `leave_driven`, as a sole admin and as a member
+///   who is no admin.
 /// - Production providers and services on Alice's side:
 ///   `locationPublisherProvider`, `memberLocationsProvider`,
 ///   `evolutionPollerProvider`, `circlesProvider` (asserted after
@@ -141,7 +141,7 @@
 /// - `LeavePlan::AdminHandoff`'s `propose_admin_handoff` or
 ///   `propose_self_demote` — Alice's leave fails at MDK's admin gate;
 ///   Bob/Carol's residual-state assertion (`adminCount == 1`) fails.
-/// - `LeavePlan::NonAdmin` — non-admin's `leaveAsNonAdmin` throws or
+/// - `leave_driven` for a non-admin — `leaveAsNonAdmin` throws or
 ///   the admin's drain never sees the SelfRemove.
 library;
 
@@ -149,8 +149,7 @@ import 'dart:async';
 import 'dart:convert' show jsonEncode;
 import 'dart:typed_data' show Uint8List;
 
-import 'package:flutter/foundation.dart'
-    show debugPrint, listEquals, setEquals;
+import 'package:flutter/foundation.dart' show debugPrint, listEquals, setEquals;
 import 'package:flutter/material.dart'
     show FilledButton, SizedBox, Text, ValueKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -163,7 +162,7 @@ import 'package:haven/src/pages/circles/name_circle_page.dart';
 import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/invitation_poll_status_provider.dart'
     show
         InvitationPollOutcome,
@@ -204,11 +203,12 @@ import 'package:haven/src/services/live_sync_resubscriber.dart'
 import 'package:haven/src/services/location_sharing_service.dart'
     show
         LocationPublishDeferred,
-        LocationPublishInFlight,
         LocationPublishOutcome,
         LocationPublishSent,
+        LocationPublishStopped,
         MemberLocation;
-import 'package:haven/src/services/nostr_circle_service.dart' show NostrCircleService;
+import 'package:haven/src/services/nostr_circle_service.dart'
+    show NostrCircleService;
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle, magnitudeBucket;
@@ -219,10 +219,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '_lib/app_lifecycle.dart';
 import '_lib/circle_creation.dart'
-    show
-        DeliveredCircle,
-        createCircleDelivered,
-        settleLiveSession;
+    show DeliveredCircle, createCircleDelivered, settleLiveSession;
 import '_lib/coordination.dart';
 import '_lib/diagnostics.dart';
 import '_lib/fake_location_service.dart';
@@ -527,10 +524,7 @@ void main() {
       'coordinate',
       '$aliceFakeLatitude,$aliceFakeLongitude',
     );
-    await _needles.declare(
-      'coordinate',
-      '$bobFakeLatitude,$bobFakeLongitude',
-    );
+    await _needles.declare('coordinate', '$bobFakeLatitude,$bobFakeLongitude');
     await _needles.declare(
       'coordinate',
       '$carolFakeLatitude,$carolFakeLongitude',
@@ -568,808 +562,798 @@ void main() {
     }
   });
 
-  testWidgets(
-    'Alice UI + Bob/Carol FFI: 3-member invite → 3-way locations → '
-    'admin leave (handoff) → non-admin leave',
-    (tester) async {
-      installThrowTimeErrorLogging();
-      // PRIVACY WATCH — start BEFORE anything is pumped or published so
-      // we observe every event for the whole run. Public kind-0 profiles
-      // are published BY DESIGN since the public-profile migration
-      // (owner-directed; e2e_profile_sharing.dart holds the positive
-      // publish/resolve coverage), so kind-0 PRESENCE is no longer a
-      // violation. What must still never happen at the relay layer:
-      //
-      //   1. a kind-0 authored by anything but a participant's long-term
-      //      identity key — a profile signed by an ephemeral kind-445 key
-      //      would link that ephemeral key to an identity, deanonymizing
-      //      the group-message stream (asserted at the end of the run);
-      //   2. an event of a kind Haven never publishes (asserted empty at
-      //      the end of the run):
-      //        kind 3      contact/following list — would walk the user's
-      //                    social graph out to the relay.
-      //        kind 443    legacy KeyPackage, retired by Dark Matter
-      //                    (30443 only). The cutover RETRACTS old ones; a
-      //                    fresh one means a publish path regressed to
-      //                    the pre-migration stack.
-      //        kind 444    Welcome. It travels gift-wrapped inside a
-      //                    kind-1059 and is itself UNSIGNED (Security
-      //                    Rule 3 / MIP-04), so a bare one on a relay —
-      //                    signed or not — is a regression.
-      //        kind 10051  legacy KP relay list, retired for NIP-65 kind
-      //                    10002 and likewise only ever retracted.
-      //      Kind 0 and kind 10002 were forbidden pre-migration and are
-      //      published by design now, so neither is listed.
-      //
-      // A STANDING subscription and not a mid-scenario REQ, for two
-      // reasons a query cannot match: it sees an event at relay-ACCEPT
-      // time, so NIP-40 eviction on the Android lane's strfry cannot empty
-      // the sample out from under it; and it spans the whole run —
-      // including both leave flows — rather than whatever the relay still
-      // holds at one moment. Relay-layer, so robust to any UI change.
-      //
-      // What it CANNOT see is an event the relay REJECTS. Both hermetic
-      // relays verify signatures, so an UNSIGNED bare kind-444 — the exact
-      // shape Security Rule 3 names — never reaches a subscriber here.
-      // Only the send-side journal catches that, via the 444 entry in
-      // `_forbidden_by_omission`; do not retire that entry as a duplicate
-      // of this watch.
-      final profileEvents = <TestRelayEvent>[];
-      final profileWatch = ctx.relay
-          .events(<String, dynamic>{'kinds': const <int>[0]})
-          .listen(profileEvents.add);
-      final forbiddenKindEvents = <TestRelayEvent>[];
-      final forbiddenKindWatch = ctx.relay
-          .events(<String, dynamic>{'kinds': const <int>[3, 443, 444, 10051]})
-          .listen(forbiddenKindEvents.add);
-      try {
-        // -----------------------------------------------------------
-        // PHASE 1 — pump HavenApp with the pre-seeded identity and
-        // the production geolocator replaced by a deterministic fake.
-        // -----------------------------------------------------------
-        final prefs = await SharedPreferences.getInstance();
-        final flags = OnboardingFlags(
-          introSeen: prefs.getBool(kOnboardingIntroSeenKey) ?? false,
-          completed: prefs.getBool(kOnboardingCompletedKey) ?? false,
-        );
+  testWidgets('Alice UI + Bob/Carol FFI: 3-member invite → 3-way locations → '
+      'admin leave (handoff) → non-admin leave', (tester) async {
+    installThrowTimeErrorLogging();
+    // PRIVACY WATCH — start BEFORE anything is pumped or published so
+    // we observe every event for the whole run. Public kind-0 profiles
+    // are published BY DESIGN since the public-profile migration
+    // (owner-directed; e2e_profile_sharing.dart holds the positive
+    // publish/resolve coverage), so kind-0 PRESENCE is no longer a
+    // violation. What must still never happen at the relay layer:
+    //
+    //   1. a kind-0 authored by anything but a participant's long-term
+    //      identity key — a profile signed by an ephemeral kind-445 key
+    //      would link that ephemeral key to an identity, deanonymizing
+    //      the group-message stream (asserted at the end of the run);
+    //   2. an event of a kind Haven never publishes (asserted empty at
+    //      the end of the run):
+    //        kind 3      contact/following list — would walk the user's
+    //                    social graph out to the relay.
+    //        kind 443    legacy KeyPackage, retired by Dark Matter
+    //                    (30443 only). The cutover RETRACTS old ones; a
+    //                    fresh one means a publish path regressed to
+    //                    the pre-migration stack.
+    //        kind 444    Welcome. It travels gift-wrapped inside a
+    //                    kind-1059 and is itself UNSIGNED (Security
+    //                    Rule 3 / MIP-04), so a bare one on a relay —
+    //                    signed or not — is a regression.
+    //        kind 10051  legacy KP relay list, retired for NIP-65 kind
+    //                    10002 and likewise only ever retracted.
+    //      Kind 0 and kind 10002 were forbidden pre-migration and are
+    //      published by design now, so neither is listed.
+    //
+    // A STANDING subscription and not a mid-scenario REQ, for two
+    // reasons a query cannot match: it sees an event at relay-ACCEPT
+    // time, so NIP-40 eviction on the Android lane's strfry cannot empty
+    // the sample out from under it; and it spans the whole run —
+    // including both leave flows — rather than whatever the relay still
+    // holds at one moment. Relay-layer, so robust to any UI change.
+    //
+    // What it CANNOT see is an event the relay REJECTS. Both hermetic
+    // relays verify signatures, so an UNSIGNED bare kind-444 — the exact
+    // shape Security Rule 3 names — never reaches a subscriber here.
+    // Only the send-side journal catches that, via the 444 entry in
+    // `_forbidden_by_omission`; do not retire that entry as a duplicate
+    // of this watch.
+    final profileEvents = <TestRelayEvent>[];
+    final profileWatch = ctx.relay
+        .events(<String, dynamic>{
+          'kinds': const <int>[0],
+        })
+        .listen(profileEvents.add);
+    final forbiddenKindEvents = <TestRelayEvent>[];
+    final forbiddenKindWatch = ctx.relay
+        .events(<String, dynamic>{
+          'kinds': const <int>[3, 443, 444, 10051],
+        })
+        .listen(forbiddenKindEvents.add);
+    try {
+      // -----------------------------------------------------------
+      // PHASE 1 — pump HavenApp with the pre-seeded identity and
+      // the production geolocator replaced by a deterministic fake.
+      // -----------------------------------------------------------
+      final prefs = await SharedPreferences.getInstance();
+      final flags = OnboardingFlags(
+        introSeen: prefs.getBool(kOnboardingIntroSeenKey) ?? false,
+        completed: prefs.getBool(kOnboardingCompletedKey) ?? false,
+      );
 
-        expectAppResumed();
-        await tester.pumpWidget(
-          ProviderScope(
-            overrides: [
-              ..._e2eProviderOverrides(),
-              // Mirrors production main()'s bootstrap: feed the pre-
-              // seeded flags so AppRouter routes straight to MapShell
-              // instead of starting an onboarding flow.
-              onboardingControllerProvider.overrideWith(
-                (ref) => OnboardingController(flags),
+      expectAppResumed();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            ..._e2eProviderOverrides(),
+            // Mirrors production main()'s bootstrap: feed the pre-
+            // seeded flags so AppRouter routes straight to MapShell
+            // instead of starting an onboarding flow.
+            onboardingControllerProvider.overrideWith(
+              (ref) => OnboardingController(flags),
+            ),
+            // Without the fake, `locationPublisherProvider` calls
+            // the real Geolocator which has no permission in CI
+            // and no GPS fix on a headless emulator. The fake
+            // satisfies the production interface end-to-end so the
+            // publish path runs linearly with no permission-denied
+            // early exits.
+            //
+            // The CANARY coordinate, not `aliceFake*`: Alice's position is
+            // the value the wire-canary oracle forbids in every recorded
+            // frame, and it only means something if the production publish
+            // path actually carried it. The peers' cross-decrypt assertions
+            // below assert the same value, so this is a substitution, not a
+            // relaxation. `aliceFake*` stays in use by the M11 group, which
+            // pumps its own app instance and plants nothing.
+            locationServiceProvider.overrideWithValue(
+              FakeLocationService(
+                latitude: _canaries.latitude,
+                longitude: _canaries.longitude,
               ),
-              // Without the fake, `locationPublisherProvider` calls
-              // the real Geolocator which has no permission in CI
-              // and no GPS fix on a headless emulator. The fake
-              // satisfies the production interface end-to-end so the
-              // publish path runs linearly with no permission-denied
-              // early exits.
-              //
-              // The CANARY coordinate, not `aliceFake*`: Alice's position is
-              // the value the wire-canary oracle forbids in every recorded
-              // frame, and it only means something if the production publish
-              // path actually carried it. The peers' cross-decrypt assertions
-              // below assert the same value, so this is a substitution, not a
-              // relaxation. `aliceFake*` stays in use by the M11 group, which
-              // pumps its own app instance and plants nothing.
-              locationServiceProvider.overrideWithValue(
-                FakeLocationService(
-                  latitude: _canaries.latitude,
-                  longitude: _canaries.longitude,
-                ),
-              ),
-            ],
-            child: const HavenApp(),
-          ),
-        );
-        // pumpUntilFound, not pumpAndSettle — MapShell's initState
-        // installs three periodic timers (evolution 60 s, location-
-        // receive 30 s, foreground heartbeat) that fire before
-        // pumpAndSettle ever sees an empty frame queue, leaving the
-        // test silently blocked on this await for the full outer
-        // timeout. See `_lib/pump_helpers.dart` for the canonical
-        // rationale.
-        await pumpUntilFound(
-          tester,
-          find.byType(MapShell),
-          description: 'MapShell after pumpWidget',
-        );
-
-        // -----------------------------------------------------------
-        // PHASE 2a — Alice creates a 2-member circle (Alice + Bob)
-        // via UI.
-        //
-        // Carol's KeyPackage is already published to the relay in
-        // setUpAll (her bootstrap call above), but she is NOT invited
-        // at creation time. The Add-member flow (Phase 2b) invites her
-        // post-creation, which is the core scenario this test adds.
-        // -----------------------------------------------------------
-        final initCommitPubkey = await _aliceCreatesTwoMemberCircle(
-          tester: tester,
-          ctx: ctx,
-          bob: bob,
-        );
-
-        // -----------------------------------------------------------
-        // PHASE 3a — Bob accepts his invitation via FFI.
-        //
-        // The production InvitationPoller + accept_invitation chain
-        // runs identically; only the UI rebuild is skipped. After
-        // accept, Bob's local MDK state has exactly [Alice, Bob].
-        // -----------------------------------------------------------
-        final bobCircle = await bob.acceptInvitationViaRelay(
-          relay: ctx.relay,
-        );
-        _assertCircleHasMembers(
-          label: 'bob (after 2-member create)',
-          circle: bobCircle,
-          expectedPubkeyHexes: <String>[
-            _alicePubkeyHex(),
-            bob.pubkeyHex,
+            ),
           ],
-        );
+          child: const HavenApp(),
+        ),
+      );
+      // pumpUntilFound, not pumpAndSettle — MapShell's initState
+      // installs three periodic timers (evolution 60 s, location-
+      // receive 30 s, foreground heartbeat) that fire before
+      // pumpAndSettle ever sees an empty frame queue, leaving the
+      // test silently blocked on this await for the full outer
+      // timeout. See `_lib/pump_helpers.dart` for the canonical
+      // rationale.
+      await pumpUntilFound(
+        tester,
+        find.byType(MapShell),
+        description: 'MapShell after pumpWidget',
+      );
 
-        // -----------------------------------------------------------
-        // PRE-ADD LOCATION — 2-member phase (Alice + Bob only).
-        //
-        // Bob publishes a location while the group is at the init
-        // epoch (before Alice adds Carol). This event is encrypted
-        // under the init-epoch exporter secret that Carol will never
-        // hold: she joins at epochBeforeAdd+1 via the Add Welcome, so
-        // MDK never delivers the epoch-N symmetric key to her.
-        //
-        // We capture the raw relay event NOW, confirm ALICE (the other
-        // init-epoch member) CAN decrypt it via the production pipeline
-        // (proving the event is valid, on the relay, and decryptable by
-        // any holder of the init-epoch exporter secret), then pass it
-        // into _carolAcceptsAndEpochCheck so Carol's negative assertion
-        // runs after she has accepted — Phase 3b (below). Bob himself
-        // cannot serve as the control: the Dark Matter engine dedups the
-        // echo of his own message as `Stale(OwnEcho)` (pinned below).
-        //
-        // Placement rationale: this MUST be BEFORE the AddMemberPage
-        // UI gestures in _aliceAddsCarolViaUi so it does not
-        // interleave with the Add flow. The subscription and publish
-        // are fully resolved (relay OK + relay observable) before
-        // _aliceAddsCarolViaUi touches the UI.
-        // -----------------------------------------------------------
-        final mlsGroupId = bobCircle.circle.mlsGroupId;
+      // -----------------------------------------------------------
+      // PHASE 2a — Alice creates a 2-member circle (Alice + Bob)
+      // via UI.
+      //
+      // Carol's KeyPackage is already published to the relay in
+      // setUpAll (her bootstrap call above), but she is NOT invited
+      // at creation time. The Add-member flow (Phase 2b) invites her
+      // post-creation, which is the core scenario this test adds.
+      // -----------------------------------------------------------
+      final initCommitPubkey = await _aliceCreatesTwoMemberCircle(
+        tester: tester,
+        ctx: ctx,
+        bob: bob,
+      );
 
-        // The family circle's real MLS group id, handed to the recording
-        // proxy for C5.8. Taken from Bob's accepted view because Alice
-        // created the circle through the UI and the drive holds no CircleFfi
-        // of her own — the id is a property of the GROUP, identical in every
-        // member's view (the UI-created circle is the same group Bob just
-        // joined). Announced here, before any 445 is published into it, so
-        // the whole of this circle's traffic is covered. See
-        // `_announceMlsGroupId` for why this must not go via the drive log.
-        await _announceMlsGroupId(
-          relay: ctx.relay,
-          mlsGroupId: mlsGroupId,
-          nostrGroupId: bobCircle.circle.nostrGroupId,
-          routing: bobCircle.circle.relays,
-          label: 'core flow: family circle',
-        );
+      // -----------------------------------------------------------
+      // PHASE 3a — Bob accepts his invitation via FFI.
+      //
+      // The production InvitationPoller + accept_invitation chain
+      // runs identically; only the UI rebuild is skipped. After
+      // accept, Bob's local MDK state has exactly [Alice, Bob].
+      // -----------------------------------------------------------
+      final bobCircle = await bob.acceptInvitationViaRelay(relay: ctx.relay);
+      _assertCircleHasMembers(
+        label: 'bob (after 2-member create)',
+        circle: bobCircle,
+        expectedPubkeyHexes: <String>[_alicePubkeyHex(), bob.pubkeyHex],
+      );
 
-        final nostrGroupIdHexForPreAdd = _hexLower(
-          bobCircle.circle.nostrGroupId,
-        );
+      // -----------------------------------------------------------
+      // PRE-ADD LOCATION — 2-member phase (Alice + Bob only).
+      //
+      // Bob publishes a location while the group is at the init
+      // epoch (before Alice adds Carol). This event is encrypted
+      // under the init-epoch exporter secret that Carol will never
+      // hold: she joins at epochBeforeAdd+1 via the Add Welcome, so
+      // MDK never delivers the epoch-N symmetric key to her.
+      //
+      // We capture the raw relay event NOW, confirm ALICE (the other
+      // init-epoch member) CAN decrypt it via the production pipeline
+      // (proving the event is valid, on the relay, and decryptable by
+      // any holder of the init-epoch exporter secret), then pass it
+      // into _carolAcceptsAndEpochCheck so Carol's negative assertion
+      // runs after she has accepted — Phase 3b (below). Bob himself
+      // cannot serve as the control: the Dark Matter engine dedups the
+      // echo of his own message as `Stale(OwnEcho)` (pinned below).
+      //
+      // Placement rationale: this MUST be BEFORE the AddMemberPage
+      // UI gestures in _aliceAddsCarolViaUi so it does not
+      // interleave with the Add flow. The subscription and publish
+      // are fully resolved (relay OK + relay observable) before
+      // _aliceAddsCarolViaUi touches the UI.
+      // -----------------------------------------------------------
+      final mlsGroupId = bobCircle.circle.mlsGroupId;
 
-        // Baseline for the epoch guard below: decrypting a pure application
-        // message must never advance an epoch, so Alice's epoch after the
-        // positive control must equal this pre-publish capture.
-        final aliceEpochBeforePreAdd = await _aliceEpochForTest(
-          tester,
-          mlsGroupId,
-        );
+      // The family circle's real MLS group id, handed to the recording
+      // proxy for C5.8. Taken from Bob's accepted view because Alice
+      // created the circle through the UI and the drive holds no CircleFfi
+      // of her own — the id is a property of the GROUP, identical in every
+      // member's view (the UI-created circle is the same group Bob just
+      // joined). Announced here, before any 445 is published into it, so
+      // the whole of this circle's traffic is covered. See
+      // `_announceMlsGroupId` for why this must not go via the drive log.
+      await _announceMlsGroupId(
+        relay: ctx.relay,
+        mlsGroupId: mlsGroupId,
+        nostrGroupId: bobCircle.circle.nostrGroupId,
+        routing: bobCircle.circle.relays,
+        label: 'core flow: family circle',
+      );
 
-        // Subscribe for the pre-add location event BEFORE Bob publishes
-        // so we never race the relay's delivery latency.
-        final preAddEventFuture = ctx.relay.firstWhere(
-          filter: <String, dynamic>{
-            'kinds': const <int>[445],
-            '#h': <String>[nostrGroupIdHexForPreAdd],
-            'since': DateTime.now().millisecondsSinceEpoch ~/ 1000,
-            'limit': 5,
-          },
-        );
+      final nostrGroupIdHexForPreAdd = _hexLower(bobCircle.circle.nostrGroupId);
 
-        // Bob publishes a location at the init epoch (2-member group;
-        // Carol has NOT joined yet). publishLocation encrypts via Bob's
-        // local MDK which holds epoch secrets Carol will never possess.
-        final preAddEventId = await bob.publishLocation(
-          circle: bobCircle,
-          latitude: bobFakeLatitude,
-          longitude: bobFakeLongitude,
-          relay: ctx.relay,
-        );
-        await _needles.declare('event_id', preAddEventId);
+      // Baseline for the epoch guard below: decrypting a pure application
+      // message must never advance an epoch, so Alice's epoch after the
+      // positive control must equal this pre-publish capture.
+      final aliceEpochBeforePreAdd = await _aliceEpochForTest(
+        tester,
+        mlsGroupId,
+      );
 
-        // Wait for the event to be observable on the relay (non-vacuous:
-        // proves it is genuinely stored, not just queued).
-        final preAddEvent = await preAddEventFuture;
-        expect(
-          preAddEvent.id,
-          equals(preAddEventId),
-          reason:
-              'PRE-ADD: the first kind-445 landing after the subscription '
-              'should be the event Bob just published '
-              '(id=${_eventHandle(preAddEventId)}). A mismatch means a stale '
-              'or unexpected event arrived instead.',
-        );
+      // Subscribe for the pre-add location event BEFORE Bob publishes
+      // so we never race the relay's delivery latency.
+      final preAddEventFuture = ctx.relay.firstWhere(
+        filter: <String, dynamic>{
+          'kinds': const <int>[445],
+          '#h': <String>[nostrGroupIdHexForPreAdd],
+          'since': DateTime.now().millisecondsSinceEpoch ~/ 1000,
+          'limit': 5,
+        },
+      );
 
-        // Positive control: ALICE — a member at the init epoch who is NOT
-        // the sender — must decrypt Bob's pre-add location through the
-        // production pipeline (fetch/stream → decrypt → persist →
-        // memberLocationsProvider). This proves the captured event is a
-        // valid, decryptable init-epoch ciphertext, so Carol's later
-        // negative assertion cannot pass vacuously on a malformed event.
-        //
-        // Bob CANNOT be the control under Dark Matter: the engine records
-        // every sent message (transport id AND content-derived id) and
-        // classifies its own echo as `Stale(OwnEcho)` with no surfaced
-        // events — by design, since MLS consumes the sender ratchet secret
-        // at encryption. His own-echo no-op is pinned separately below.
-        //
-        // Probe shape follows the FE-3 de-flake pattern (see the Phase 4
-        // probe doc): pump a few frames for the app's own background
-        // pollers, then read the provider's CURRENT AsyncValue
-        // synchronously — no test-owned invalidate/await to orphan.
-        final preAddContainer = ProviderScope.containerOf(
-          tester.element(find.byType(HavenApp)),
-          listen: false,
-        );
-        var alicePreAddLocs = <MemberLocation>[];
-        await _pollUntil<bool>(
-          describe:
-              "alice: memberLocationsProvider surfacing Bob's PRE-ADD "
-              'location (positive control for the forward-secrecy '
-              'negative assertion)',
-          probe: () async {
-            await tester.pump(const Duration(milliseconds: 100));
-            await tester.pump(const Duration(milliseconds: 100));
-            await tester.pump(const Duration(milliseconds: 100));
-            alicePreAddLocs =
-                preAddContainer.read(memberLocationsProvider).valueOrNull ??
-                alicePreAddLocs;
-            return alicePreAddLocs.any(
-              (l) => l.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase(),
-            );
-          },
-          satisfied: (seen) => seen,
-        );
-        _assertMemberLocationCoordinates(
-          label: 'alice → bob (PRE-ADD positive control)',
-          locs: alicePreAddLocs,
-          senderPubkeyHex: bob.pubkeyHex,
-          expectedLatitude: bobFakeLatitude,
-          expectedLongitude: bobFakeLongitude,
-        );
+      // Bob publishes a location at the init epoch (2-member group;
+      // Carol has NOT joined yet). publishLocation encrypts via Bob's
+      // local MDK which holds epoch secrets Carol will never possess.
+      final preAddEventId = await bob.publishLocation(
+        circle: bobCircle,
+        latitude: bobFakeLatitude,
+        longitude: bobFakeLongitude,
+        relay: ctx.relay,
+      );
+      await _needles.declare('event_id', preAddEventId);
 
-        // Guard: decrypting a pure application message must NOT advance
-        // Alice's MLS epoch (no auto-commit). A drift here would silently
-        // offset the epochBeforeAdd baseline captured below and make the
-        // subsequent "+1" epoch assertion vacuous.
-        final aliceEpochAfterPreAdd = await _aliceEpochForTest(
-          tester,
-          mlsGroupId,
-        );
-        final preAddDriftDelta =
-            aliceEpochAfterPreAdd - aliceEpochBeforePreAdd;
-        expect(
-          aliceEpochAfterPreAdd,
-          equals(aliceEpochBeforePreAdd),
-          reason:
-              'PRE-ADD epoch baseline: Alice must not advance her MLS epoch '
-              "while decrypting Bob's pre-add location message "
-              '(delta=$preAddDriftDelta). A drift means the engine '
-              'auto-committed during a pure application-message decrypt.',
-        );
+      // Wait for the event to be observable on the relay (non-vacuous:
+      // proves it is genuinely stored, not just queued).
+      final preAddEvent = await preAddEventFuture;
+      expect(
+        preAddEvent.id,
+        equals(preAddEventId),
+        reason:
+            'PRE-ADD: the first kind-445 landing after the subscription '
+            'should be the event Bob just published '
+            '(id=${_eventHandle(preAddEventId)}). A mismatch means a stale '
+            'or unexpected event arrived instead.',
+      );
 
-        // Own-echo pin: replaying Bob's OWN event into his engine must be a
-        // clean no-op — no decrypt (the engine dedups its own echo as
-        // `Stale(OwnEcho)`), no failure, and critically no group update
-        // that would advance his epoch and corrupt the bobEpochBeforeAdd
-        // baseline captured below.
-        final preAddBobSummary = await bob.applyArrivalOrdered(
-          <TestRelayEvent>[preAddEvent],
-          relay: ctx.relay,
-        );
-        expect(
-          (
-            preAddBobSummary.locationsProcessed,
-            preAddBobSummary.decryptFailed,
-            preAddBobSummary.groupUpdatesProcessed,
-          ),
-          equals((0, 0, 0)),
-          reason:
-              "PRE-ADD own-echo pin: Bob's engine must treat the echo of "
-              'his own freshly-published event as a clean no-op '
-              '(Stale/OwnEcho dedup) — no location surfaced, no decrypt '
-              'failure, no group update. Got locations='
-              '${preAddBobSummary.locationsProcessed}, decryptFailed='
-              '${preAddBobSummary.decryptFailed}, groupUpdates='
-              '${preAddBobSummary.groupUpdatesProcessed}.',
-        );
-        debugPrint(
-          '[e2e_combined] PRE-ADD location publish + Alice-positive-control '
-          '+ Bob own-echo pin OK — eventId=${_eventHandle(preAddEventId)}',
-        );
-
-        final epochBeforeAdd = await _aliceEpochForTest(tester, mlsGroupId);
-        final bobEpochBeforeAdd = await bob.currentEpoch(mlsGroupId);
-        // Never the absolute epoch (Log anonymity pillar) — only whether the
-        // two members already agree before the Add commit.
-        final preAddEpochDelta = bobEpochBeforeAdd - epochBeforeAdd;
-        debugPrint(
-          '[e2e_combined] PHASE 2b pre-add epoch — '
-          // harness-log-ok: an in-run delta, never the absolute epoch.
-          'bob-vs-alice delta=$preAddEpochDelta (expected 0)',
-        );
-
-        final carolCircle = await _aliceAddsCarolViaUi(
-          tester: tester,
-          ctx: ctx,
-          bob: bob,
-          carol: carol,
-          initCommitPubkey: initCommitPubkey,
-          epochBeforeAdd: epochBeforeAdd,
-          bobEpochBeforeAdd: bobEpochBeforeAdd,
-          bobCircle: bobCircle,
-        );
-
-        // -----------------------------------------------------------
-        // PHASE 3b — Carol accepts her invitation via FFI.
-        //
-        // Carol joins at the post-add epoch. After accept:
-        //   - All three peers see [Alice, Bob, Carol].
-        //   - Carol's epoch equals Alice's current epoch (joined at
-        //     the Add epoch — the same epoch the Add commit created).
-        //   - A fresh KeyPackage from Carol appears on the relay
-        //     (her consumed KP is rotated on accept).
-        // A behavioral forward-secrecy cross-check proves Carol can
-        // decrypt post-add traffic but not pre-add traffic.
-        // -----------------------------------------------------------
-        await _carolAcceptsAndEpochCheck(
-          tester: tester,
-          ctx: ctx,
-          carol: carol,
-          bob: bob,
-          carolCircle: carolCircle,
-          mlsGroupId: mlsGroupId,
-          epochBeforeAdd: epochBeforeAdd,
-          preAddLocationEvent: preAddEvent,
-        );
-
-        // -----------------------------------------------------------
-        // WIRE CANARY — plant the petname.
-        //
-        // Deliberately BEFORE Phase 4: the petname has no legitimate
-        // carrier (that is precisely what makes it a canary), so its
-        // positive control is *opportunity* coverage — proof that the
-        // journal recorded real client->relay traffic from Alice's
-        // stack AFTER the local override existed. Phase 4's publish is
-        // the first such event, and it is causally after this call
-        // returns, which is a stronger ordering claim than any
-        // comparison of one-second `created_at` stamps could make.
-        // -----------------------------------------------------------
-        await _plantPetnameCanary(
-          tester: tester,
-          memberPubkeyHex: bob.pubkeyHex,
-        );
-
-        // -----------------------------------------------------------
-        // PHASE 4 — Three-way location sharing.
-        //
-        // Alice's `locationPublisherProvider` produces an encrypted
-        // kind-445 to the relay; Bob and Carol publish via FFI; all
-        // three observe each other.
-        // -----------------------------------------------------------
-        await _publishAndObserveThreeWayLocations(
-          tester: tester,
-          ctx: ctx,
-          bob: bob,
-          carol: carol,
-          bobCircle: bobCircle,
-          carolCircle: carolCircle,
-        );
-
-        // Relay-layer privacy invariants on the kind-445 traffic
-        // produced so far (ephemeral-key-per-message, no real MLS
-        // group id on the wire). Robust to any UI change.
-        await _assertWirePrivacyInvariants(
-          relay: ctx.relay,
-          circle: bobCircle,
-          identityPubkeyHexes: <String>{
-            _alicePubkeyHex().toLowerCase(),
-            bob.pubkeyHex.toLowerCase(),
-            carol.pubkeyHex.toLowerCase(),
-          },
-        );
-
-        // Production-provider assertion: Alice's circlesProvider must
-        // reflect the "Family" circle with exactly 3 accepted members,
-        // proving that her production circle/evolution state (not merely
-        // the memberLocationsProvider) has converged end-to-end.
-        await _assertAliceCirclesProviderHasFamily(
-          tester: tester,
-          expectedMemberPubkeyHexes: <String>[
-            _alicePubkeyHex(),
-            bob.pubkeyHex,
-            carol.pubkeyHex,
-          ],
-        );
-
-        // -----------------------------------------------------------
-        // PHASE 5 — Alice (sole admin) leaves via UI.
-        //
-        // `LeavePlan::AdminHandoff` runs invisibly: promote the
-        // lex-smallest non-self member, self-demote, then publish a
-        // SelfRemove PROPOSAL — three events across three MLS epochs
-        // that MUST be applied in order.
-        //
-        // We open a LIVE kind-445 subscription BEFORE Alice leaves so
-        // the commits are captured in wire-arrival order, which —
-        // because Alice publishes them sequentially (awaiting each
-        // relay OK) — is exactly MLS-epoch order. Feeding the peers
-        // events in that order avoids the sticky-`Unprocessable`
-        // cache poisoning that a post-hoc `created_at` sort cannot
-        // prevent (1-second resolution can't order same-second
-        // commits). See docs/E2E_TROUBLESHOOTING.md.
-        //
-        // The SelfRemove PROPOSAL is committed by a remaining member.
-        // Per RFC 9420 §12.1.2 (and matching whitenoise), EVERY
-        // remaining member auto-commits it, so Bob and Carol each
-        // produce a competing epoch-3→4 commit — a transient fork.
-        // The protocol resolves this by reconciliation: MDK's
-        // `is_better_candidate` deterministically elects one winner
-        // (earliest timestamp, then lowest event id) and the loser
-        // rolls back and adopts it. `_reconcileHandoff` drives both
-        // peers until that reconciliation completes and verifies it
-        // behaviorally (see its doc) before Phase 6 proceeds.
-        //
-        // The inbox is shared by both peers (the commits are the same
-        // events on the relay); each peer applies them to its own MDK.
-        // -----------------------------------------------------------
-        // Record epochs for Bob and Carol BEFORE Alice leaves, so we can
-        // assert the committer's epoch advanced by exactly 1 after the
-        // handoff reconciliation. carolCircle was returned by
-        // _aliceAddsCarolViaUi (which internally called
-        // carol.acceptInvitationViaRelay); its mlsGroupId is stable
-        // throughout the group lifetime.
-        final bobEpochBeforeHandoff =
-            await bob.currentEpoch(bobCircle.circle.mlsGroupId);
-        final carolEpochBeforeHandoff =
-            await carol.currentEpoch(carolCircle.circle.mlsGroupId);
-        // Never the absolute epoch (Log anonymity pillar) — only whether the
-        // two members already agree before the handoff.
-        final preHandoffEpochDelta =
-            carolEpochBeforeHandoff - bobEpochBeforeHandoff;
-        debugPrint(
-          '[e2e_combined] PHASE 5 pre-handoff epoch — '
-          // harness-log-ok: an in-run delta, never the absolute epoch.
-          'carol-vs-bob delta=$preHandoffEpochDelta (expected 0)',
-        );
-
-        final handoffInbox = _ArrivalOrderedInbox(
-          relay: ctx.relay,
-          nostrGroupId: bobCircle.circle.nostrGroupId,
-        );
-        final CircleWithMembersFfi residualBobCircle;
-        final CircleWithMembersFfi residualCarolCircle;
-        try {
-          // A non-admin leave ends only when a remaining member commits
-          // Alice's SelfRemove proposal (or at the core's 24 h bound), and
-          // the peers here take it in only inside `_reconcileHandoff`. So:
-          // the press, its `leaving` answer, the peers' commit, and only
-          // then the tile going. Expected: the reconcile, then at once on
-          // the live configuration (the commit arrives as a group update)
-          // and within the next poll or the leave's 15 s / 45 s follow-ups
-          // on the poll one.
-          await _aliceAsksToLeaveViaUi(tester: tester);
-
-          final residual = await _reconcileHandoff(
-            bob: bob,
-            carol: carol,
-            inbox: handoffInbox,
-            relay: ctx.relay,
-            bobCircle: bobCircle,
-            carolCircle: carolCircle,
+      // Positive control: ALICE — a member at the init epoch who is NOT
+      // the sender — must decrypt Bob's pre-add location through the
+      // production pipeline (fetch/stream → decrypt → persist →
+      // memberLocationsProvider). This proves the captured event is a
+      // valid, decryptable init-epoch ciphertext, so Carol's later
+      // negative assertion cannot pass vacuously on a malformed event.
+      //
+      // Bob CANNOT be the control under Dark Matter: the engine records
+      // every sent message (transport id AND content-derived id) and
+      // classifies its own echo as `Stale(OwnEcho)` with no surfaced
+      // events — by design, since MLS consumes the sender ratchet secret
+      // at encryption. His own-echo no-op is pinned separately below.
+      //
+      // Probe shape follows the FE-3 de-flake pattern (see the Phase 4
+      // probe doc): pump a few frames for the app's own background
+      // pollers, then read the provider's CURRENT AsyncValue
+      // synchronously — no test-owned invalidate/await to orphan.
+      final preAddContainer = ProviderScope.containerOf(
+        tester.element(find.byType(HavenApp)),
+        listen: false,
+      );
+      var alicePreAddLocs = <MemberLocation>[];
+      await _pollUntil<bool>(
+        describe:
+            "alice: memberLocationsProvider surfacing Bob's PRE-ADD "
+            'location (positive control for the forward-secrecy '
+            'negative assertion)',
+        probe: () async {
+          await tester.pump(const Duration(milliseconds: 100));
+          await tester.pump(const Duration(milliseconds: 100));
+          await tester.pump(const Duration(milliseconds: 100));
+          alicePreAddLocs =
+              preAddContainer.read(memberLocationsProvider).valueOrNull ??
+              alicePreAddLocs;
+          return alicePreAddLocs.any(
+            (l) => l.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase(),
           );
-          residualBobCircle = residual.bob;
-          residualCarolCircle = residual.carol;
+        },
+        satisfied: (seen) => seen,
+      );
+      _assertMemberLocationCoordinates(
+        label: 'alice → bob (PRE-ADD positive control)',
+        locs: alicePreAddLocs,
+        senderPubkeyHex: bob.pubkeyHex,
+        expectedLatitude: bobFakeLatitude,
+        expectedLongitude: bobFakeLongitude,
+      );
 
-          await _aliceLeaveEnds(
-            tester: tester,
-            nostrGroupIdHex: _hexLower(bobCircle.circle.nostrGroupId),
-          );
+      // Guard: decrypting a pure application message must NOT advance
+      // Alice's MLS epoch (no auto-commit). A drift here would silently
+      // offset the epochBeforeAdd baseline captured below and make the
+      // subsequent "+1" epoch assertion vacuous.
+      final aliceEpochAfterPreAdd = await _aliceEpochForTest(
+        tester,
+        mlsGroupId,
+      );
+      final preAddDriftDelta = aliceEpochAfterPreAdd - aliceEpochBeforePreAdd;
+      expect(
+        aliceEpochAfterPreAdd,
+        equals(aliceEpochBeforePreAdd),
+        reason:
+            'PRE-ADD epoch baseline: Alice must not advance her MLS epoch '
+            "while decrypting Bob's pre-add location message "
+            '(delta=$preAddDriftDelta). A drift means the engine '
+            'auto-committed during a pure application-message decrypt.',
+      );
 
-          // Production-provider assertion: Alice's circlesProvider must
-          // now be empty — proving the production AdminHandoff leave
-          // path updated her real provider state, not merely that the
-          // circle tile text disappeared from the UI.
-          //
-          // NOTE — residual coverage gap (see docs/E2E_TROUBLESHOOTING.md
-          // §"Known coverage gaps"): the multi-committer fork reconciliation
-          // driven by `_reconcileHandoff` below is verified only through the
-          // synthetic FFI path (`applyArrivalOrdered`), not through a
-          // *remaining* member's production `evolutionPollerProvider`. Alice
-          // is the founding admin who leaves here; she is never a remaining
-          // member observing another admin's handoff. Closing this gap
-          // requires a 4-member circle or an admin-grant flow, and is
-          // estimated as a separate, larger change.
-          await _assertAliceCirclesProviderIsEmpty(tester: tester);
-        } finally {
-          await handoffInbox.dispose();
-        }
+      // Own-echo pin: replaying Bob's OWN event into his engine must be a
+      // clean no-op — no decrypt (the engine dedups its own echo as
+      // `Stale(OwnEcho)`), no failure, and critically no group update
+      // that would advance his epoch and corrupt the bobEpochBeforeAdd
+      // baseline captured below.
+      final preAddBobSummary = await bob.applyArrivalOrdered(<TestRelayEvent>[
+        preAddEvent,
+      ], relay: ctx.relay);
+      expect(
+        (
+          preAddBobSummary.locationsProcessed,
+          preAddBobSummary.decryptFailed,
+          preAddBobSummary.groupUpdatesProcessed,
+        ),
+        equals((0, 0, 0)),
+        reason:
+            "PRE-ADD own-echo pin: Bob's engine must treat the echo of "
+            'his own freshly-published event as a clean no-op '
+            '(Stale/OwnEcho dedup) — no location surfaced, no decrypt '
+            'failure, no group update. Got locations='
+            '${preAddBobSummary.locationsProcessed}, decryptFailed='
+            '${preAddBobSummary.decryptFailed}, groupUpdates='
+            '${preAddBobSummary.groupUpdatesProcessed}.',
+      );
+      debugPrint(
+        '[e2e_combined] PRE-ADD location publish + Alice-positive-control '
+        '+ Bob own-echo pin OK — eventId=${_eventHandle(preAddEventId)}',
+      );
 
-        // -----------------------------------------------------------
-        // Epoch-delta assertions after the AdminHandoff reconciliation.
-        //
-        // Alice's AdminHandoff emits THREE commits:
-        //   epoch N   → AdminHandoff (promote successor)
-        //   epoch N+1 → SelfDemote   (Alice demotes herself)
-        //   epoch N+2 → SelfRemove   (Alice leaves; winner commits it)
-        //
-        // The winner (sole committer per `_reconcileHandoff`'s
-        // single-committer election) advances by 3 from their
-        // pre-handoff epoch to N+3 (they finalize Alice's 3 commits +
-        // their own SelfRemove auto-commit). The loser clears their
-        // own pending auto-commit and applies the winner's commit
-        // instead, also landing at N+3.
-        //
-        // Both peers started at the same epoch (the post-add epoch ==
-        // epochBeforeAdd+1 from Phase 2b), so both must end at
-        // bobEpochBeforeHandoff+3 (== carolEpochBeforeHandoff+3 since
-        // they were equal before the handoff).
-        //
-        // (The exact delta of 3 is the AdminHandoff: AdminHandoff +
-        // SelfDemote + SelfRemove commit = 3 MLS epochs per
-        // `LeavePlan::AdminHandoff`.)
-        // -----------------------------------------------------------
-        final bobEpochAfterHandoff =
-            await bob.currentEpoch(residualBobCircle.circle.mlsGroupId);
-        final carolEpochAfterHandoff =
-            await carol.currentEpoch(residualCarolCircle.circle.mlsGroupId);
-        final bobHandoffEpochDelta =
-            bobEpochAfterHandoff - bobEpochBeforeHandoff;
-        final carolHandoffEpochDelta =
-            carolEpochAfterHandoff - carolEpochBeforeHandoff;
-        expect(
-          bobEpochAfterHandoff,
-          equals(bobEpochBeforeHandoff + 3),
-          reason:
-              "PHASE 5: Bob's epoch must advance by exactly 3 after the "
-              'AdminHandoff (3 commits: AdminHandoff → SelfDemote → '
-              // harness-log-ok: an in-run delta, never the absolute epoch.
-              'SelfRemove). delta=$bobHandoffEpochDelta.',
-        );
-        expect(
-          carolEpochAfterHandoff,
-          equals(carolEpochBeforeHandoff + 3),
-          reason:
-              "PHASE 5: Carol's epoch must advance by exactly 3 after "
-              'the AdminHandoff (single-committer election: loser '
-              "adopts winner's commit). "
-              // harness-log-ok: an in-run delta, never the absolute epoch.
-              'delta=$carolHandoffEpochDelta.',
-        );
-        debugPrint(
-          '[e2e_combined] PHASE 5 epoch deltas OK — '
-          // harness-log-ok: an in-run delta, never the absolute epoch.
-          'bob delta=$bobHandoffEpochDelta (+3), '
-          // harness-log-ok: an in-run delta, never the absolute epoch.
-          'carol delta=$carolHandoffEpochDelta (+3)',
-        );
-        _assertResidualGroupAfterHandoff(
-          label: 'bob',
-          circle: residualBobCircle,
-          selfPubkeyHex: bob.pubkeyHex,
-          peerPubkeyHex: carol.pubkeyHex,
-        );
-        _assertResidualGroupAfterHandoff(
-          label: 'carol',
-          circle: residualCarolCircle,
-          selfPubkeyHex: carol.pubkeyHex,
-          peerPubkeyHex: bob.pubkeyHex,
-        );
+      final epochBeforeAdd = await _aliceEpochForTest(tester, mlsGroupId);
+      final bobEpochBeforeAdd = await bob.currentEpoch(mlsGroupId);
+      // Never the absolute epoch (Log anonymity pillar) — only whether the
+      // two members already agree before the Add commit.
+      final preAddEpochDelta = bobEpochBeforeAdd - epochBeforeAdd;
+      debugPrint(
+        '[e2e_combined] PHASE 2b pre-add epoch — '
+        // harness-log-ok: an in-run delta, never the absolute epoch.
+        'bob-vs-alice delta=$preAddEpochDelta (expected 0)',
+      );
 
-        // -----------------------------------------------------------
-        // PHASE 6 — Non-admin leaves via FFI; admin observes.
-        //
-        // Record the admin's epoch before the non-admin leaves so we
-        // can assert it advanced by exactly 1 after the SelfRemove
-        // commit is applied. We don't know yet which of Bob/Carol is
-        // the admin; `_nonAdminLeavesAndAdminObserves` identifies that
-        // and returns the admin. We record BOTH epochs and use the
-        // admin's one after the call.
-        //
-        // Returns the admin (sole remaining member), the evicted
-        // leaver, and the admin's up-to-date 1-member residual circle
-        // so Phase 7 can drive the forward-secrecy contrast without
-        // re-deriving which peer is which.
-        // -----------------------------------------------------------
-        final bobEpochBeforeNonAdminLeave =
-            await bob.currentEpoch(residualBobCircle.circle.mlsGroupId);
-        final carolEpochBeforeNonAdminLeave =
-            await carol.currentEpoch(residualCarolCircle.circle.mlsGroupId);
-        final phase6 = await _nonAdminLeavesAndAdminObserves(
-          ctx: ctx,
-          bob: bob,
-          carol: carol,
-          bobCircle: residualBobCircle,
-          carolCircle: residualCarolCircle,
-        );
+      final carolCircle = await _aliceAddsCarolViaUi(
+        tester: tester,
+        ctx: ctx,
+        bob: bob,
+        carol: carol,
+        initCommitPubkey: initCommitPubkey,
+        epochBeforeAdd: epochBeforeAdd,
+        bobEpochBeforeAdd: bobEpochBeforeAdd,
+        bobCircle: bobCircle,
+      );
 
-        // Assert the admin's epoch advanced by exactly 1 after the
-        // non-admin's SelfRemove commit was applied. The non-admin's
-        // proposeLeave + completeLeave is one MLS commit, so the admin
-        // advances by exactly 1 when they apply it.
-        final adminEpochAfterLeave =
-            await phase6.admin.currentEpoch(
-              phase6.adminResidual.circle.mlsGroupId,
-            );
-        final adminEpochBeforeLeave = phase6.admin.role == 'bob'
-            ? bobEpochBeforeNonAdminLeave
-            : carolEpochBeforeNonAdminLeave;
-        final adminLeaveEpochDelta =
-            adminEpochAfterLeave - adminEpochBeforeLeave;
-        expect(
-          adminEpochAfterLeave,
-          equals(adminEpochBeforeLeave + 1),
-          reason:
-              "PHASE 6: the admin's epoch must advance by exactly 1 after "
-              "the non-admin's SelfRemove commit is applied. "
-              'admin=${phase6.admin.role}, '
-              // harness-log-ok: an in-run delta, never the absolute epoch.
-              'delta=$adminLeaveEpochDelta.',
-        );
-        debugPrint(
-          // harness-log-ok: fixed harness role name, not user text
-          '[e2e_combined] PHASE 6 epoch delta OK — '
-          // harness-log-ok: an in-run delta, never the absolute epoch.
-          '${phase6.admin.role}: delta=$adminLeaveEpochDelta '
-          '(+1, non-admin SelfRemove)',
-        );
+      // -----------------------------------------------------------
+      // PHASE 3b — Carol accepts her invitation via FFI.
+      //
+      // Carol joins at the post-add epoch. After accept:
+      //   - All three peers see [Alice, Bob, Carol].
+      //   - Carol's epoch equals Alice's current epoch (joined at
+      //     the Add epoch — the same epoch the Add commit created).
+      //   - A fresh KeyPackage from Carol appears on the relay
+      //     (her consumed KP is rotated on accept).
+      // A behavioral forward-secrecy cross-check proves Carol can
+      // decrypt post-add traffic but not pre-add traffic.
+      // -----------------------------------------------------------
+      await _carolAcceptsAndEpochCheck(
+        tester: tester,
+        ctx: ctx,
+        carol: carol,
+        bob: bob,
+        carolCircle: carolCircle,
+        mlsGroupId: mlsGroupId,
+        epochBeforeAdd: epochBeforeAdd,
+        preAddLocationEvent: preAddEvent,
+      );
 
-        // -----------------------------------------------------------
-        // PHASE 7 — Forward secrecy after removal.
-        //
-        // The admin publishes a FRESH post-removal location; the
-        // evicted leaver MUST NOT be able to decrypt it — the inverse
-        // of Phase 4, where cross-peer decrypt provably worked while
-        // the leaver was still a member.
-        // -----------------------------------------------------------
-        await _assertForwardSecrecyAfterRemoval(
-          ctx: ctx,
-          admin: phase6.admin,
-          leaver: phase6.leaver,
-          adminResidual: phase6.adminResidual,
-        );
+      // -----------------------------------------------------------
+      // WIRE CANARY — plant the petname.
+      //
+      // Deliberately BEFORE Phase 4: the petname has no legitimate
+      // carrier (that is precisely what makes it a canary), so its
+      // positive control is *opportunity* coverage — proof that the
+      // journal recorded real client->relay traffic from Alice's
+      // stack AFTER the local override existed. Phase 4's publish is
+      // the first such event, and it is causally after this call
+      // returns, which is a stronger ordering claim than any
+      // comparison of one-second `created_at` stamps could make.
+      // -----------------------------------------------------------
+      await _plantPetnameCanary(tester: tester, memberPubkeyHex: bob.pubkeyHex);
 
-        // Privacy model (post-public-profile migration): kind-0 profiles
-        // MAY appear, but every one observed for the entire run must be
-        // signed by a KNOWN long-term identity key. Any other author
-        // means either a profile signed by an ephemeral key (linking that
-        // key to an identity and deanonymizing the kind-445 stream) or an
-        // unexpected publisher on the hermetic relay. Asserted at the
-        // very end so it covers identity load, circle creation, invites,
-        // locations, and both leave flows.
-        final knownIdentityPubkeys = <String>{
+      // -----------------------------------------------------------
+      // PHASE 4 — Three-way location sharing.
+      //
+      // Alice's `locationPublisherProvider` produces an encrypted
+      // kind-445 to the relay; Bob and Carol publish via FFI; all
+      // three observe each other.
+      // -----------------------------------------------------------
+      await _publishAndObserveThreeWayLocations(
+        tester: tester,
+        ctx: ctx,
+        bob: bob,
+        carol: carol,
+        bobCircle: bobCircle,
+        carolCircle: carolCircle,
+      );
+
+      // Relay-layer privacy invariants on the kind-445 traffic
+      // produced so far (ephemeral-key-per-message, no real MLS
+      // group id on the wire). Robust to any UI change.
+      await _assertWirePrivacyInvariants(
+        relay: ctx.relay,
+        circle: bobCircle,
+        identityPubkeyHexes: <String>{
           _alicePubkeyHex().toLowerCase(),
           bob.pubkeyHex.toLowerCase(),
           carol.pubkeyHex.toLowerCase(),
-        };
-        for (final e in profileEvents) {
-          expect(
-            knownIdentityPubkeys.contains(e.pubkey.toLowerCase()),
-            isTrue,
-            reason:
-                'a kind-0 profile was authored by a NON-identity pubkey '
-                '(${_pkHandle(e.pubkey)}) — profiles must only ever be '
-                'signed by a long-term identity key, never an ephemeral '
-                'kind-445 key (that would deanonymize the group stream).',
-          );
-        }
+        },
+      );
 
-        // Kinds Haven never publishes, over the ENTIRE run. This is where
-        // the check lives because the watch opened before Phase 1; the
-        // same forbid-list used to be re-asserted as a one-shot REQ inside
-        // `_assertWirePrivacyInvariants`, which could only see what the
-        // relay still held at Phase 4 and nothing published after it.
-        //
-        // A bare kind-444 is reported WITH its signature state, because
-        // "a Welcome is unsigned" (Security Rule 3) and "a Welcome is
-        // never bare" are two different regressions and the message has to
-        // say which one fired.
-        final bareWelcomes = forbiddenKindEvents.where((e) => e.kind == 444);
-        final signedBareWelcomes = bareWelcomes.where((e) {
-          final dynamic sig = e.raw['sig'];
-          return sig is String && sig.isNotEmpty;
-        }).length;
-        expect(
-          forbiddenKindEvents,
-          isEmpty,
-          reason:
-              'forbidden event kind(s) observed on the relay '
-              '(${forbiddenKindEvents.map((e) => e.kind).toSet()}). Haven '
-              'must never publish a kind-3 contact list; kinds 443/10051 '
-              'are retired by the Dark Matter migration and must never be '
-              'republished (30443/10002 only); and a kind-444 Welcome must '
-              'stay gift-wrapped inside a kind-1059, never published '
-              'directly — ${bareWelcomes.length} bare Welcome(s) here, '
-              '$signedBareWelcomes of them SIGNED, which Security Rule 3 '
-              'forbids on its own.',
+      // Production-provider assertion: Alice's circlesProvider must
+      // reflect the "Family" circle with exactly 3 accepted members,
+      // proving that her production circle/evolution state (not merely
+      // the memberLocationsProvider) has converged end-to-end.
+      await _assertAliceCirclesProviderHasFamily(
+        tester: tester,
+        expectedMemberPubkeyHexes: <String>[
+          _alicePubkeyHex(),
+          bob.pubkeyHex,
+          carol.pubkeyHex,
+        ],
+      );
+
+      // -----------------------------------------------------------
+      // PHASE 5 — Alice (sole admin) leaves via UI.
+      //
+      // `LeavePlan::AdminHandoff` runs invisibly: promote the
+      // lex-smallest non-self member, self-demote, then publish a
+      // SelfRemove PROPOSAL — three events across three MLS epochs
+      // that MUST be applied in order.
+      //
+      // We open a LIVE kind-445 subscription BEFORE Alice leaves so
+      // the commits are captured in wire-arrival order, which —
+      // because Alice publishes them sequentially (awaiting each
+      // relay OK) — is exactly MLS-epoch order. Feeding the peers
+      // events in that order avoids the sticky-`Unprocessable`
+      // cache poisoning that a post-hoc `created_at` sort cannot
+      // prevent (1-second resolution can't order same-second
+      // commits). See docs/E2E_TROUBLESHOOTING.md.
+      //
+      // The SelfRemove PROPOSAL is committed by a remaining member.
+      // Per RFC 9420 §12.1.2 (and matching whitenoise), EVERY
+      // remaining member auto-commits it, so Bob and Carol each
+      // produce a competing epoch-3→4 commit — a transient fork.
+      // The protocol resolves this by reconciliation: MDK's
+      // `is_better_candidate` deterministically elects one winner
+      // (earliest timestamp, then lowest event id) and the loser
+      // rolls back and adopts it. `_reconcileHandoff` drives both
+      // peers until that reconciliation completes and verifies it
+      // behaviorally (see its doc) before Phase 6 proceeds.
+      //
+      // The inbox is shared by both peers (the commits are the same
+      // events on the relay); each peer applies them to its own MDK.
+      // -----------------------------------------------------------
+      // Record epochs for Bob and Carol BEFORE Alice leaves, so we can
+      // assert the committer's epoch advanced by exactly 1 after the
+      // handoff reconciliation. carolCircle was returned by
+      // _aliceAddsCarolViaUi (which internally called
+      // carol.acceptInvitationViaRelay); its mlsGroupId is stable
+      // throughout the group lifetime.
+      final bobEpochBeforeHandoff = await bob.currentEpoch(
+        bobCircle.circle.mlsGroupId,
+      );
+      final carolEpochBeforeHandoff = await carol.currentEpoch(
+        carolCircle.circle.mlsGroupId,
+      );
+      // Never the absolute epoch (Log anonymity pillar) — only whether the
+      // two members already agree before the handoff.
+      final preHandoffEpochDelta =
+          carolEpochBeforeHandoff - bobEpochBeforeHandoff;
+      debugPrint(
+        '[e2e_combined] PHASE 5 pre-handoff epoch — '
+        // harness-log-ok: an in-run delta, never the absolute epoch.
+        'carol-vs-bob delta=$preHandoffEpochDelta (expected 0)',
+      );
+
+      final handoffInbox = _ArrivalOrderedInbox(
+        relay: ctx.relay,
+        nostrGroupId: bobCircle.circle.nostrGroupId,
+      );
+      final CircleWithMembersFfi residualBobCircle;
+      final CircleWithMembersFfi residualCarolCircle;
+      try {
+        // A non-admin leave ends only when a remaining member commits
+        // Alice's SelfRemove proposal (or at the core's 24 h bound), and
+        // the peers here take it in only inside `_reconcileHandoff`. So:
+        // the press, its `leaving` answer, the peers' commit, and only
+        // then the tile going. Expected: the reconcile, then at once on
+        // the live configuration (the commit arrives as a group update)
+        // and within the next poll or the leave's 15 s / 45 s follow-ups
+        // on the poll one.
+        await _aliceAsksToLeaveViaUi(tester: tester);
+
+        final residual = await _reconcileHandoff(
+          bob: bob,
+          carol: carol,
+          inbox: handoffInbox,
+          relay: ctx.relay,
+          bobCircle: bobCircle,
+          carolCircle: carolCircle,
         );
+        residualBobCircle = residual.bob;
+        residualCarolCircle = residual.carol;
 
-        debugPrint('[e2e_combined] all phases complete ✓');
-      } on Object {
-        // Flush observable state into logcat before re-throwing so
-        // the CI failure artifact carries enough context to triage
-        // without re-running locally.
-        await dumpScenarioState(
+        await _aliceLeaveEnds(
           tester: tester,
-          ctx: ctx,
-          label: 'e2e_combined_failure',
+          nostrGroupIdHex: _hexLower(bobCircle.circle.nostrGroupId),
         );
-        rethrow;
+
+        // Production-provider assertion: Alice's circlesProvider must
+        // now be empty — proving the production AdminHandoff leave
+        // path updated her real provider state, not merely that the
+        // circle tile text disappeared from the UI.
+        //
+        // NOTE — residual coverage gap (see docs/E2E_TROUBLESHOOTING.md
+        // §"Known coverage gaps"): the multi-committer fork reconciliation
+        // driven by `_reconcileHandoff` below is verified only through the
+        // synthetic FFI path (`applyArrivalOrdered`), not through a
+        // *remaining* member's production `evolutionPollerProvider`. Alice
+        // is the founding admin who leaves here; she is never a remaining
+        // member observing another admin's handoff. Closing this gap
+        // requires a 4-member circle or an admin-grant flow, and is
+        // estimated as a separate, larger change.
+        await _assertAliceCirclesProviderIsEmpty(tester: tester);
       } finally {
-        await profileWatch.cancel();
-        await forbiddenKindWatch.cancel();
-        // Explicit, AWAITED teardown of the app instance this scenario pumped.
-        // Two DISTINCT process-global slots have to be handed back, in this
-        // order, or the M11 group cannot start:
-        //
-        //  1. the live-sync engine's Rust SESSION slot — MapShell.initState
-        //     started the engine flag-on. Do NOT rely on the next test's
-        //     pumpWidget() disposing MapShell (fire-and-forget
-        //     `unawaited(_liveSync?.stop())`) to clear it: FE-2 never pumps
-        //     HavenApp, so without this the engine lingers in SESSION and the
-        //     first M11 scenario's start_session would have to replace a stale,
-        //     mid-teardown slot.
-        //
-        //  2. the MLS DB's Rule-14 single-session slot, held by this app's
-        //     `CircleManagerFfi`. Stopping the engine does NOT release it — it
-        //     is owned by the circle service, and Riverpod disposing the
-        //     ProviderScope does not close it either (`circleServiceProvider`
-        //     has no onDispose, and the Rust `Drop` that releases the guard is
-        //     GC-timed). Leaving it held is what made every M11 scenario die on
-        //     "an MLS session is already open on this database": M11 pumps a
-        //     SECOND HavenApp, whose `NostrCircleService._runInitialization`
-        //     then fails closed. `closeAndInvalidate` now disposes the handle
-        //     deterministically. Engine first, service second: the engine holds
-        //     its own `Arc<CircleManager>` clone, so closing in the other order
-        //     would still leave the guard held.
-        //
-        // Both steps are idempotent, so they are safe even if this scenario
-        // failed early and the engine/service never fully came up. NOT wiped:
-        // Alice already left her circle in PHASE 5, so M11 starts from an empty
-        // circle set, and her identity/seed must survive for `f`/`g`.
-        try {
-          final container = ProviderScope.containerOf(
-            tester.element(find.byType(HavenApp)),
-            listen: false,
-          );
-          if (liveSyncEnabled) {
-            await container.read(subscriptionServiceProvider).stop();
-          }
-          await container.read(circleServiceProvider).closeAndInvalidate();
-        } on Object catch (e) {
-          debugPrint(
-            '[e2e_combined] main-scenario app teardown failed: '
-            '${e.runtimeType}',
-          );
-        }
+        await handoffInbox.dispose();
       }
-    },
-    timeout: const Timeout(_outerTestTimeout),
-  );
+
+      // -----------------------------------------------------------
+      // Epoch-delta assertions after the AdminHandoff reconciliation.
+      //
+      // Alice's AdminHandoff emits THREE commits:
+      //   epoch N   → AdminHandoff (promote successor)
+      //   epoch N+1 → SelfDemote   (Alice demotes herself)
+      //   epoch N+2 → SelfRemove   (Alice leaves; winner commits it)
+      //
+      // The winner (sole committer per `_reconcileHandoff`'s
+      // single-committer election) advances by 3 from their
+      // pre-handoff epoch to N+3 (they finalize Alice's 3 commits +
+      // their own SelfRemove auto-commit). The loser clears their
+      // own pending auto-commit and applies the winner's commit
+      // instead, also landing at N+3.
+      //
+      // Both peers started at the same epoch (the post-add epoch ==
+      // epochBeforeAdd+1 from Phase 2b), so both must end at
+      // bobEpochBeforeHandoff+3 (== carolEpochBeforeHandoff+3 since
+      // they were equal before the handoff).
+      //
+      // (The exact delta of 3 is the AdminHandoff: AdminHandoff +
+      // SelfDemote + SelfRemove commit = 3 MLS epochs per
+      // `LeavePlan::AdminHandoff`.)
+      // -----------------------------------------------------------
+      final bobEpochAfterHandoff = await bob.currentEpoch(
+        residualBobCircle.circle.mlsGroupId,
+      );
+      final carolEpochAfterHandoff = await carol.currentEpoch(
+        residualCarolCircle.circle.mlsGroupId,
+      );
+      final bobHandoffEpochDelta = bobEpochAfterHandoff - bobEpochBeforeHandoff;
+      final carolHandoffEpochDelta =
+          carolEpochAfterHandoff - carolEpochBeforeHandoff;
+      expect(
+        bobEpochAfterHandoff,
+        equals(bobEpochBeforeHandoff + 3),
+        reason:
+            "PHASE 5: Bob's epoch must advance by exactly 3 after the "
+            'AdminHandoff (3 commits: AdminHandoff → SelfDemote → '
+            // harness-log-ok: an in-run delta, never the absolute epoch.
+            'SelfRemove). delta=$bobHandoffEpochDelta.',
+      );
+      expect(
+        carolEpochAfterHandoff,
+        equals(carolEpochBeforeHandoff + 3),
+        reason:
+            "PHASE 5: Carol's epoch must advance by exactly 3 after "
+            'the AdminHandoff (single-committer election: loser '
+            "adopts winner's commit). "
+            // harness-log-ok: an in-run delta, never the absolute epoch.
+            'delta=$carolHandoffEpochDelta.',
+      );
+      debugPrint(
+        '[e2e_combined] PHASE 5 epoch deltas OK — '
+        // harness-log-ok: an in-run delta, never the absolute epoch.
+        'bob delta=$bobHandoffEpochDelta (+3), '
+        // harness-log-ok: an in-run delta, never the absolute epoch.
+        'carol delta=$carolHandoffEpochDelta (+3)',
+      );
+      _assertResidualGroupAfterHandoff(
+        label: 'bob',
+        circle: residualBobCircle,
+        selfPubkeyHex: bob.pubkeyHex,
+        peerPubkeyHex: carol.pubkeyHex,
+      );
+      _assertResidualGroupAfterHandoff(
+        label: 'carol',
+        circle: residualCarolCircle,
+        selfPubkeyHex: carol.pubkeyHex,
+        peerPubkeyHex: bob.pubkeyHex,
+      );
+
+      // -----------------------------------------------------------
+      // PHASE 6 — Non-admin leaves via FFI; admin observes.
+      //
+      // Record the admin's epoch before the non-admin leaves so we
+      // can assert it advanced by exactly 1 after the SelfRemove
+      // commit is applied. We don't know yet which of Bob/Carol is
+      // the admin; `_nonAdminLeavesAndAdminObserves` identifies that
+      // and returns the admin. We record BOTH epochs and use the
+      // admin's one after the call.
+      //
+      // Returns the admin (sole remaining member), the evicted
+      // leaver, and the admin's up-to-date 1-member residual circle
+      // so Phase 7 can drive the forward-secrecy contrast without
+      // re-deriving which peer is which.
+      // -----------------------------------------------------------
+      final bobEpochBeforeNonAdminLeave = await bob.currentEpoch(
+        residualBobCircle.circle.mlsGroupId,
+      );
+      final carolEpochBeforeNonAdminLeave = await carol.currentEpoch(
+        residualCarolCircle.circle.mlsGroupId,
+      );
+      final phase6 = await _nonAdminLeavesAndAdminObserves(
+        ctx: ctx,
+        bob: bob,
+        carol: carol,
+        bobCircle: residualBobCircle,
+        carolCircle: residualCarolCircle,
+      );
+
+      // Assert the admin's epoch advanced by exactly 1 after the
+      // non-admin's leave: the leaver only proposes, and the
+      // admin's commit of that proposal is one MLS commit.
+      final adminEpochAfterLeave = await phase6.admin.currentEpoch(
+        phase6.adminResidual.circle.mlsGroupId,
+      );
+      final adminEpochBeforeLeave = phase6.admin.role == 'bob'
+          ? bobEpochBeforeNonAdminLeave
+          : carolEpochBeforeNonAdminLeave;
+      final adminLeaveEpochDelta = adminEpochAfterLeave - adminEpochBeforeLeave;
+      expect(
+        adminEpochAfterLeave,
+        equals(adminEpochBeforeLeave + 1),
+        reason:
+            "PHASE 6: the admin's epoch must advance by exactly 1 after "
+            "the non-admin's SelfRemove commit is applied. "
+            'admin=${phase6.admin.role}, '
+            // harness-log-ok: an in-run delta, never the absolute epoch.
+            'delta=$adminLeaveEpochDelta.',
+      );
+      debugPrint(
+        // harness-log-ok: fixed harness role name, not user text
+        '[e2e_combined] PHASE 6 epoch delta OK — '
+        // harness-log-ok: an in-run delta, never the absolute epoch.
+        '${phase6.admin.role}: delta=$adminLeaveEpochDelta '
+        '(+1, non-admin SelfRemove)',
+      );
+
+      // -----------------------------------------------------------
+      // PHASE 7 — Forward secrecy after removal.
+      //
+      // The admin publishes a FRESH post-removal location; the
+      // evicted leaver MUST NOT be able to decrypt it — the inverse
+      // of Phase 4, where cross-peer decrypt provably worked while
+      // the leaver was still a member.
+      // -----------------------------------------------------------
+      await _assertForwardSecrecyAfterRemoval(
+        ctx: ctx,
+        admin: phase6.admin,
+        leaver: phase6.leaver,
+        adminResidual: phase6.adminResidual,
+      );
+
+      // Privacy model (post-public-profile migration): kind-0 profiles
+      // MAY appear, but every one observed for the entire run must be
+      // signed by a KNOWN long-term identity key. Any other author
+      // means either a profile signed by an ephemeral key (linking that
+      // key to an identity and deanonymizing the kind-445 stream) or an
+      // unexpected publisher on the hermetic relay. Asserted at the
+      // very end so it covers identity load, circle creation, invites,
+      // locations, and both leave flows.
+      final knownIdentityPubkeys = <String>{
+        _alicePubkeyHex().toLowerCase(),
+        bob.pubkeyHex.toLowerCase(),
+        carol.pubkeyHex.toLowerCase(),
+      };
+      for (final e in profileEvents) {
+        expect(
+          knownIdentityPubkeys.contains(e.pubkey.toLowerCase()),
+          isTrue,
+          reason:
+              'a kind-0 profile was authored by a NON-identity pubkey '
+              '(${_pkHandle(e.pubkey)}) — profiles must only ever be '
+              'signed by a long-term identity key, never an ephemeral '
+              'kind-445 key (that would deanonymize the group stream).',
+        );
+      }
+
+      // Kinds Haven never publishes, over the ENTIRE run. This is where
+      // the check lives because the watch opened before Phase 1; the
+      // same forbid-list used to be re-asserted as a one-shot REQ inside
+      // `_assertWirePrivacyInvariants`, which could only see what the
+      // relay still held at Phase 4 and nothing published after it.
+      //
+      // A bare kind-444 is reported WITH its signature state, because
+      // "a Welcome is unsigned" (Security Rule 3) and "a Welcome is
+      // never bare" are two different regressions and the message has to
+      // say which one fired.
+      final bareWelcomes = forbiddenKindEvents.where((e) => e.kind == 444);
+      final signedBareWelcomes = bareWelcomes.where((e) {
+        final dynamic sig = e.raw['sig'];
+        return sig is String && sig.isNotEmpty;
+      }).length;
+      expect(
+        forbiddenKindEvents,
+        isEmpty,
+        reason:
+            'forbidden event kind(s) observed on the relay '
+            '(${forbiddenKindEvents.map((e) => e.kind).toSet()}). Haven '
+            'must never publish a kind-3 contact list; kinds 443/10051 '
+            'are retired by the Dark Matter migration and must never be '
+            'republished (30443/10002 only); and a kind-444 Welcome must '
+            'stay gift-wrapped inside a kind-1059, never published '
+            'directly — ${bareWelcomes.length} bare Welcome(s) here, '
+            '$signedBareWelcomes of them SIGNED, which Security Rule 3 '
+            'forbids on its own.',
+      );
+
+      debugPrint('[e2e_combined] all phases complete ✓');
+    } on Object {
+      // Flush observable state into logcat before re-throwing so
+      // the CI failure artifact carries enough context to triage
+      // without re-running locally.
+      await dumpScenarioState(
+        tester: tester,
+        ctx: ctx,
+        label: 'e2e_combined_failure',
+      );
+      rethrow;
+    } finally {
+      await profileWatch.cancel();
+      await forbiddenKindWatch.cancel();
+      // Explicit, AWAITED teardown of the app instance this scenario pumped.
+      // Two DISTINCT process-global slots have to be handed back, in this
+      // order, or the M11 group cannot start:
+      //
+      //  1. the live-sync engine's Rust SESSION slot — MapShell.initState
+      //     started the engine flag-on. Do NOT rely on the next test's
+      //     pumpWidget() disposing MapShell (fire-and-forget
+      //     `unawaited(_liveSync?.stop())`) to clear it: FE-2 never pumps
+      //     HavenApp, so without this the engine lingers in SESSION and the
+      //     first M11 scenario's start_session would have to replace a stale,
+      //     mid-teardown slot.
+      //
+      //  2. the MLS DB's Rule-14 single-session slot, held by this app's
+      //     `CircleManagerFfi`. Stopping the engine does NOT release it — it
+      //     is owned by the circle service, and Riverpod disposing the
+      //     ProviderScope does not close it either (`circleServiceProvider`
+      //     has no onDispose, and the Rust `Drop` that releases the guard is
+      //     GC-timed). Leaving it held is what made every M11 scenario die on
+      //     "an MLS session is already open on this database": M11 pumps a
+      //     SECOND HavenApp, whose `NostrCircleService._runInitialization`
+      //     then fails closed. `closeAndInvalidate` now disposes the handle
+      //     deterministically. Engine first, service second: the engine holds
+      //     its own `Arc<CircleManager>` clone, so closing in the other order
+      //     would still leave the guard held.
+      //
+      // Both steps are idempotent, so they are safe even if this scenario
+      // failed early and the engine/service never fully came up. NOT wiped:
+      // Alice already left her circle in PHASE 5, so M11 starts from an empty
+      // circle set, and her identity/seed must survive for `f`/`g`.
+      try {
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(HavenApp)),
+          listen: false,
+        );
+        if (liveSyncEnabled) {
+          await container.read(subscriptionServiceProvider).stop();
+        }
+        await container.read(circleServiceProvider).closeAndInvalidate();
+      } on Object catch (e) {
+        debugPrint(
+          '[e2e_combined] main-scenario app teardown failed: '
+          '${e.runtimeType}',
+        );
+      }
+    }
+  }, timeout: const Timeout(_outerTestTimeout));
 
   // ===========================================================================
   // FE-2 — Decline / ignore invitation
@@ -1448,11 +1432,11 @@ void main() {
       // scenario's app pumps the offset-0 aliceSeed identity and its
       // mount-time maintain tick publishes that pubkey's 30443 to this
       // same (un-reset) relay. Reusing the exact seed here would make
-      // this bootstrap ADOPT that stale on-relay slot (action=seededD,
-      // nothing published, relaysHealed=0) and throw — the KeyPackage
-      // private material belongs to the app instance, not this fresh
-      // dataDir. FE-2 only ever references fe2Alice.pubkeyHex
-      // dynamically, so the offset changes nothing it asserts.
+      // this bootstrap publish a SECOND package under the app's own pubkey,
+      // and an inviter could fetch either — the KeyPackage private material
+      // of the app's belongs to that instance, not this fresh dataDir.
+      // FE-2 only ever references fe2Alice.pubkeyHex dynamically, so the
+      // offset changes nothing it asserts.
       fe2Alice = await SyntheticUser.bootstrap(
         role: 'fe2_alice',
         seed: aliceSeed,
@@ -1486,250 +1470,243 @@ void main() {
     });
 
     boundedTestWidgets(
-        'Dave ignores gift-wrap → never accepts (stays Pending); inviter '
-        'roster includes him (Add committed at creation)',
-        (tester) async {
-      // ------------------------------------------------------------------
-      // Step 1 — Gate on Dave's KeyPackage landing on the relay before
-      // Alice calls `fetchMemberKeypackage`. `bootstrap` publishes it
-      // synchronously but the strfry session-start adds a small latency
-      // window; `waitForKeyPackage` covers it with a 30 s budget.
-      // ------------------------------------------------------------------
-      await waitForKeyPackage(
-        relay: fe2Relay,
-        authorPubkeyHex: fe2Dave.pubkeyHex,
-      );
-
-      // ------------------------------------------------------------------
-      // Step 2 — Alice fetches Dave's KeyPackage and creates a 2-member
-      // circle. The driven create sends Dave's gift-wrapped Welcome to the
-      // relay and the helper requires its ack, so the scenario mirrors
-      // production: the gift-wrap DOES reach Dave, and Dave simply never
-      // acts on it.
-      //
-      // `fetchMemberKeypackage` lives on `RelayManagerFfi` (not
-      // `CircleManagerFfi`), so we create a dedicated relay-manager
-      // instance here. It is scoped to this test and not reused.
-      // ------------------------------------------------------------------
-      final relayManager = await RelayManagerFfi.newInstance();
-      final daveKp = (await relayManager.fetchMemberKeypackage(
-        pubkey: fe2Dave.pubkeyHex,
-        circle: fe2Alice.user.circleManager,
-      )).member;
-      if (daveKp == null) {
-        throw StateError(
-          '[FE-2] fetchMemberKeypackage returned null for Dave — '
-          "Dave's KeyPackage was not found on the relay.",
+      'Dave ignores gift-wrap → never accepts (stays Pending); inviter '
+      'roster includes him (Add committed at creation)',
+      (tester) async {
+        // ------------------------------------------------------------------
+        // Step 1 — Gate on Dave's KeyPackage landing on the relay before
+        // Alice calls `fetchMemberKeypackage`. `bootstrap` publishes it
+        // synchronously but the strfry session-start adds a small latency
+        // window; `waitForKeyPackage` covers it with a 30 s budget.
+        // ------------------------------------------------------------------
+        await waitForKeyPackage(
+          relay: fe2Relay,
+          authorPubkeyHex: fe2Dave.pubkeyHex,
         );
-      }
 
-      final aliceSecret = await fe2Alice.user.getSecretBytes();
-      final DeliveredCircle creationResult;
-      try {
-        creationResult = await createCircleDelivered(
+        // ------------------------------------------------------------------
+        // Step 2 — Alice fetches Dave's KeyPackage and creates a 2-member
+        // circle. The driven create sends Dave's gift-wrapped Welcome to the
+        // relay and the helper requires its ack, so the scenario mirrors
+        // production: the gift-wrap DOES reach Dave, and Dave simply never
+        // acts on it.
+        //
+        // `fetchMemberKeypackage` lives on `RelayManagerFfi` (not
+        // `CircleManagerFfi`), so we create a dedicated relay-manager
+        // instance here. It is scoped to this test and not reused.
+        // ------------------------------------------------------------------
+        final relayManager = await RelayManagerFfi.newInstance();
+        final daveKp = (await relayManager.fetchMemberKeypackage(
+          pubkey: fe2Dave.pubkeyHex,
+          circle: fe2Alice.user.circleManager,
+        )).member;
+        if (daveKp == null) {
+          throw StateError(
+            '[FE-2] fetchMemberKeypackage returned null for Dave — '
+            "Dave's KeyPackage was not found on the relay.",
+          );
+        }
+
+        final creationResult = await createCircleDelivered(
           manager: fe2Alice.user.circleManager,
           relayManager: relayManager,
-          identitySecretBytes: aliceSecret,
           members: <MemberKeyPackageFfi>[daveKp],
           name: 'FE-2 Circle',
           circleType: 'location_sharing',
           relays: const <String>[locationRelayUrl],
           scenario: 'FE-2',
         );
-      } finally {
-        for (var i = 0; i < aliceSecret.length; i++) {
-          aliceSecret[i] = 0;
+
+        // FE-2's circle is a circle this run created, so C5.8 must know its id
+        // too. Dave never accepts and no location is published into it, but the
+        // create itself puts gift-wraps and the group's `#h` on the wire, and
+        // "this id could not have leaked because nothing used the group" is
+        // exactly the reasoning the oracle exists to check rather than assume.
+        await _announceMlsGroupId(
+          relay: fe2Relay,
+          mlsGroupId: creationResult.circle.mlsGroupId,
+          nostrGroupId: creationResult.circle.nostrGroupId,
+          routing: creationResult.circle.relays,
+          label: 'FE-2 circle',
+        );
+
+        // ------------------------------------------------------------------
+        // Step 3 — Wait for Dave's gift-wrap to be observable on the relay
+        // before Dave "processes" it. Makes the ignore non-vacuous: Dave's
+        // processGiftWrappedInvitation succeeds because the gift-wrap is
+        // genuinely on the relay (same production path).
+        // ------------------------------------------------------------------
+        final daveGiftWrap = await fe2Relay.firstWhere(
+          filter: <String, dynamic>{
+            'kinds': <int>[1059],
+            '#p': <String>[fe2Dave.pubkeyHex],
+            'limit': 5,
+          },
+          timeout: _giftWrapDeadline,
+        );
+
+        // ------------------------------------------------------------------
+        // Step 4 — Dave processes the gift-wrap (decrypts the Welcome,
+        // stores the pending invitation in MDK) then DELIBERATELY does NOT
+        // call `acceptInvitation`. Production UI equivalent: the user opens
+        // InvitationsPage but never taps Accept.
+        // ------------------------------------------------------------------
+        final giftWrapJson = jsonEncode(daveGiftWrap.raw);
+        final daveSecret = await fe2Dave.user.getSecretBytes();
+        final InvitationFfi? pendingInvitation;
+        try {
+          pendingInvitation =
+              (await fe2Dave.user.circleManager.processGiftWrappedInvitation(
+                identitySecretBytes: daveSecret,
+                giftWrapEventJson: giftWrapJson,
+              )).invitation;
+        } finally {
+          for (var i = 0; i < daveSecret.length; i++) {
+            daveSecret[i] = 0;
+          }
         }
-      }
 
-      // FE-2's circle is a circle this run created, so C5.8 must know its id
-      // too. Dave never accepts and no location is published into it, but the
-      // create itself puts gift-wraps and the group's `#h` on the wire, and
-      // "this id could not have leaked because nothing used the group" is
-      // exactly the reasoning the oracle exists to check rather than assume.
-      await _announceMlsGroupId(
-        relay: fe2Relay,
-        mlsGroupId: creationResult.circle.mlsGroupId,
-        nostrGroupId: creationResult.circle.nostrGroupId,
-        routing: creationResult.circle.relays,
-        label: 'FE-2 circle',
-      );
+        // processGiftWrappedInvitation MUST return a non-null invitation
+        // (the gift-wrap is freshly published and well-formed). A null here
+        // means the gift-wrap failed to decrypt — regression in the NIP-59
+        // gift-wrap path or Dave's key derivation, NOT the ignore path.
+        expect(
+          pendingInvitation,
+          isNotNull,
+          reason:
+              '[FE-2] processGiftWrappedInvitation returned null for Dave. '
+              'The gift-wrap was freshly published and addressed to the '
+              'correct pubkey; a null result signals a regression in the '
+              'NIP-59 decrypt path, not the invite-ignore scenario.',
+        );
 
-      // ------------------------------------------------------------------
-      // Step 3 — Wait for Dave's gift-wrap to be observable on the relay
-      // before Dave "processes" it. Makes the ignore non-vacuous: Dave's
-      // processGiftWrappedInvitation succeeds because the gift-wrap is
-      // genuinely on the relay (same production path).
-      // ------------------------------------------------------------------
-      final daveGiftWrap = await fe2Relay.firstWhere(
-        filter: <String, dynamic>{
-          'kinds': <int>[1059],
-          '#p': <String>[fe2Dave.pubkeyHex],
-          'limit': 5,
-        },
-        timeout: _giftWrapDeadline,
-      );
+        // ------------------------------------------------------------------
+        // Step 5 — Assert the non-acceptance invariants.
+        //
+        // (a) Dave's invitation must remain PENDING — he processed the
+        //     gift-wrapped Welcome but never accepted it — and his circle
+        //     must NOT appear in the accepted (visible) set.
+        //
+        // (b) Alice's MLS roster contains BOTH herself and Dave (2 members).
+        //     `create_circle(members: [Dave])` commits the Add at group
+        //     *creation*: MDK `create_group` admits Dave into Alice's ratchet
+        //     tree immediately and returns his Welcome as the artifact he needs
+        //     to catch up. Whether Dave ever processes that Welcome has no
+        //     effect on Alice's local roster — he is a member of HER view from
+        //     creation. "Dave ignored the invite" is therefore proven by the
+        //     invitee-side checks in part (a) (his membership stays Pending and
+        //     his circle never enters the visible/Accepted set), NOT by Alice's
+        //     roster count. (Matches whitenoise-rs `case_create_group_success`:
+        //     members == invitees + creator.)
+        // ------------------------------------------------------------------
 
-      // ------------------------------------------------------------------
-      // Step 4 — Dave processes the gift-wrap (decrypts the Welcome,
-      // stores the pending invitation in MDK) then DELIBERATELY does NOT
-      // call `acceptInvitation`. Production UI equivalent: the user opens
-      // InvitationsPage but never taps Accept.
-      // ------------------------------------------------------------------
-      final giftWrapJson = jsonEncode(daveGiftWrap.raw);
-      final daveSecret = await fe2Dave.user.getSecretBytes();
-      final InvitationFfi? pendingInvitation;
-      try {
-        pendingInvitation =
-            (await fe2Dave.user.circleManager.processGiftWrappedInvitation(
-          identitySecretBytes: daveSecret,
-          giftWrapEventJson: giftWrapJson,
-        )).invitation;
-      } finally {
-        for (var i = 0; i < daveSecret.length; i++) {
-          daveSecret[i] = 0;
-        }
-      }
+        // (a) Dave's pending invitation.
+        //
+        // `getCircle` is deliberately NOT used here. It resolves the member
+        // roster through MDK's *active* group store, which holds no group for
+        // a processed-but-unaccepted Welcome: MDK keeps it as a `Pending`
+        // staged welcome until `acceptInvitation` runs `into_group`, so
+        // `getCircle` → `getMembers` returns "group not found". Production
+        // observes pending state through `getPendingInvitations()` — the same
+        // API the InvitationsPage uses (see invitation_provider.dart) — so the
+        // test asserts through that door too.
+        final davePending = await fe2Dave.user.circleManager
+            .getPendingInvitations();
+        final daveInvites = davePending
+            .where(
+              (i) => listEquals(i.mlsGroupId, pendingInvitation!.mlsGroupId),
+            )
+            .toList();
+        expect(
+          daveInvites,
+          hasLength(1),
+          reason:
+              "[FE-2] Dave's processed-but-unaccepted invitation must appear "
+              'exactly once in getPendingInvitations(). The core filters that '
+              'list to Pending-status memberships, so an entry here proves '
+              'Dave processed the gift-wrap yet never accepted — the same '
+              'guarantee as the old membershipStatus=="pending" check, via the '
+              'API production actually uses for pending invites.',
+        );
+        // The inviter is the one roster fact a pre-join preview can prove: the
+        // Welcome's GroupInfo is encrypted, so the NIP-59 seal author is all
+        // Dave's device can authenticate. Losing it would leave the accept
+        // screen unable to say who is asking.
+        expect(
+          daveInvites.single.inviterPubkey.toLowerCase(),
+          equals(fe2Alice.pubkeyHex.toLowerCase()),
+          reason:
+              '[FE-2] the pending invitation must name Alice '
+              '(${_pkHandle(fe2Alice.pubkeyHex)}) as the inviter; got '
+              '${_pkHandle(daveInvites.single.inviterPubkey)}. A mismatch '
+              'means the seal-author attribution regressed, and the accept '
+              'screen would attribute the invite to the wrong key.',
+        );
+        // Symmetric "did not auto-accept" invariant: Dave's visible set must
+        // be EMPTY. `getVisibleCircles` admits Accepted memberships only
+        // (is_visible()), so any entry here would prove an auto-accept the
+        // pending-list check alone could miss. The whole-set oracle is
+        // deliberate: pre-accept, `pendingInvitation.mlsGroupId` is the DM-4
+        // gift-wrap stand-in while an accepted circle would carry the REAL
+        // MLS group id, so a per-circle id comparison can never match and
+        // would be vacuously empty. Dave is a hermetic per-suite synthetic
+        // user whose ONLY potential circle is this invite, so an empty set is
+        // exactly "nothing was auto-accepted".
+        final daveVisible = await fe2Dave.user.circleManager
+            .getVisibleCircles();
+        expect(
+          daveVisible,
+          isEmpty,
+          reason:
+              "[FE-2] Dave's visible (Accepted) circle set must be empty — "
+              'the invite-ignore path must never auto-accept. '
+              'acceptInvitation was never called and Dave holds no other '
+              'circles, so any visible circle here means the held welcome '
+              'was ingested without consent. '
+              'Got ${daveVisible.length} visible circle(s).',
+        );
 
-      // processGiftWrappedInvitation MUST return a non-null invitation
-      // (the gift-wrap is freshly published and well-formed). A null here
-      // means the gift-wrap failed to decrypt — regression in the NIP-59
-      // gift-wrap path or Dave's key derivation, NOT the ignore path.
-      expect(
-        pendingInvitation,
-        isNotNull,
-        reason:
-            '[FE-2] processGiftWrappedInvitation returned null for Dave. '
-            'The gift-wrap was freshly published and addressed to the '
-            'correct pubkey; a null result signals a regression in the '
-            'NIP-59 decrypt path, not the invite-ignore scenario.',
-      );
+        // (b) Alice's roster: exactly 2 members (herself + Dave). Alice
+        //     committed the Add at circle creation, so Dave is in her tree even
+        //     though he never joined his own view (proven in part (a)).
+        final aliceMembers = await fe2Alice.user.circleManager.getMembers(
+          mlsGroupId: creationResult.circle.mlsGroupId,
+        );
+        expect(
+          aliceMembers.length,
+          equals(2),
+          reason:
+              '[FE-2] the inviter group has ${aliceMembers.length} member(s); '
+              'expected exactly 2 (the creator + the invited Dave). '
+              '`create_circle` commits the Add at creation, so the invitee is '
+              "in the inviter's MLS roster regardless of whether he ever "
+              'accepts the Welcome. Non-join is asserted on the invitee side '
+              'in part (a).',
+        );
+        final aliceMemberPubkeys = aliceMembers
+            .map((m) => m.pubkey.toLowerCase())
+            .toSet();
+        expect(
+          aliceMemberPubkeys,
+          unorderedEquals(<String>[
+            fe2Alice.pubkeyHex.toLowerCase(),
+            fe2Dave.pubkeyHex.toLowerCase(),
+          ]),
+          reason:
+              '[FE-2] the inviter roster must be exactly the creator '
+              '(${_pkHandle(fe2Alice.pubkeyHex)}) and the invited Dave '
+              '(${_pkHandle(fe2Dave.pubkeyHex)}). Got '
+              '${aliceMemberPubkeys.map(_pkHandle).toList()}.',
+        );
 
-      // ------------------------------------------------------------------
-      // Step 5 — Assert the non-acceptance invariants.
-      //
-      // (a) Dave's invitation must remain PENDING — he processed the
-      //     gift-wrapped Welcome but never accepted it — and his circle
-      //     must NOT appear in the accepted (visible) set.
-      //
-      // (b) Alice's MLS roster contains BOTH herself and Dave (2 members).
-      //     `create_circle(members: [Dave])` commits the Add at group
-      //     *creation*: MDK `create_group` admits Dave into Alice's ratchet
-      //     tree immediately and returns his Welcome as the artifact he needs
-      //     to catch up. Whether Dave ever processes that Welcome has no
-      //     effect on Alice's local roster — he is a member of HER view from
-      //     creation. "Dave ignored the invite" is therefore proven by the
-      //     invitee-side checks in part (a) (his membership stays Pending and
-      //     his circle never enters the visible/Accepted set), NOT by Alice's
-      //     roster count. (Matches whitenoise-rs `case_create_group_success`:
-      //     members == invitees + creator.)
-      // ------------------------------------------------------------------
-
-      // (a) Dave's pending invitation.
-      //
-      // `getCircle` is deliberately NOT used here. It resolves the member
-      // roster through MDK's *active* group store, which holds no group for
-      // a processed-but-unaccepted Welcome: MDK keeps it as a `Pending`
-      // staged welcome until `acceptInvitation` runs `into_group`, so
-      // `getCircle` → `getMembers` returns "group not found". Production
-      // observes pending state through `getPendingInvitations()` — the same
-      // API the InvitationsPage uses (see invitation_provider.dart) — so the
-      // test asserts through that door too.
-      final davePending =
-          await fe2Dave.user.circleManager.getPendingInvitations();
-      final daveInvites = davePending
-          .where(
-            (i) => listEquals(i.mlsGroupId, pendingInvitation!.mlsGroupId),
-          )
-          .toList();
-      expect(
-        daveInvites,
-        hasLength(1),
-        reason:
-            "[FE-2] Dave's processed-but-unaccepted invitation must appear "
-            'exactly once in getPendingInvitations(). The core filters that '
-            'list to Pending-status memberships, so an entry here proves '
-            'Dave processed the gift-wrap yet never accepted — the same '
-            'guarantee as the old membershipStatus=="pending" check, via the '
-            'API production actually uses for pending invites.',
-      );
-      // The inviter is the one roster fact a pre-join preview can prove: the
-      // Welcome's GroupInfo is encrypted, so the NIP-59 seal author is all
-      // Dave's device can authenticate. Losing it would leave the accept
-      // screen unable to say who is asking.
-      expect(
-        daveInvites.single.inviterPubkey.toLowerCase(),
-        equals(fe2Alice.pubkeyHex.toLowerCase()),
-        reason:
-            '[FE-2] the pending invitation must name Alice '
-            '(${_pkHandle(fe2Alice.pubkeyHex)}) as the inviter; got '
-            '${_pkHandle(daveInvites.single.inviterPubkey)}. A mismatch means '
-            'the seal-author attribution regressed, and the accept screen '
-            'would attribute the invite to the wrong key.',
-      );
-      // Symmetric "did not auto-accept" invariant: Dave's visible set must
-      // be EMPTY. `getVisibleCircles` admits Accepted memberships only
-      // (is_visible()), so any entry here would prove an auto-accept the
-      // pending-list check alone could miss. The whole-set oracle is
-      // deliberate: pre-accept, `pendingInvitation.mlsGroupId` is the DM-4
-      // gift-wrap stand-in while an accepted circle would carry the REAL
-      // MLS group id, so a per-circle id comparison can never match and
-      // would be vacuously empty. Dave is a hermetic per-suite synthetic
-      // user whose ONLY potential circle is this invite, so an empty set is
-      // exactly "nothing was auto-accepted".
-      final daveVisible =
-          await fe2Dave.user.circleManager.getVisibleCircles();
-      expect(
-        daveVisible,
-        isEmpty,
-        reason:
-            "[FE-2] Dave's visible (Accepted) circle set must be empty — "
-            'the invite-ignore path must never auto-accept. '
-            'acceptInvitation was never called and Dave holds no other '
-            'circles, so any visible circle here means the held welcome '
-            'was ingested without consent. '
-            'Got ${daveVisible.length} visible circle(s).',
-      );
-
-      // (b) Alice's roster: exactly 2 members (herself + Dave). Alice
-      //     committed the Add at circle creation, so Dave is in her tree even
-      //     though he never joined his own view (proven in part (a)).
-      final aliceMembers = await fe2Alice.user.circleManager.getMembers(
-        mlsGroupId: creationResult.circle.mlsGroupId,
-      );
-      expect(
-        aliceMembers.length,
-        equals(2),
-        reason:
-            '[FE-2] the inviter group has ${aliceMembers.length} member(s); '
-            'expected exactly 2 (the creator + the invited Dave). '
-            '`create_circle` commits the Add at creation, so the invitee is '
-            "in the inviter's MLS roster regardless of whether he ever "
-            'accepts the Welcome. Non-join is asserted on the invitee side '
-            'in part (a).',
-      );
-      final aliceMemberPubkeys =
-          aliceMembers.map((m) => m.pubkey.toLowerCase()).toSet();
-      expect(
-        aliceMemberPubkeys,
-        unorderedEquals(<String>[
-          fe2Alice.pubkeyHex.toLowerCase(),
-          fe2Dave.pubkeyHex.toLowerCase(),
-        ]),
-        reason:
-            '[FE-2] the inviter roster must be exactly the creator '
-            '(${_pkHandle(fe2Alice.pubkeyHex)}) and the invited Dave '
-            '(${_pkHandle(fe2Dave.pubkeyHex)}). Got '
-            '${aliceMemberPubkeys.map(_pkHandle).toList()}.',
-      );
-
-      debugPrint(
-        '[FE-2] invite-ignore OK — Dave has '
-        '${magnitudeBucket(daveInvites.length)} pending invitation(s) and 0 '
-        'accepted; Alice has ${magnitudeBucket(aliceMembers.length)} '
-        'member(s) (herself + the invited-but-unjoined Dave).',
-      );
-    });
+        debugPrint(
+          '[FE-2] invite-ignore OK — Dave has '
+          '${magnitudeBucket(daveInvites.length)} pending invitation(s) and 0 '
+          'accepted; Alice has ${magnitudeBucket(aliceMembers.length)} '
+          'member(s) (herself + the invited-but-unjoined Dave).',
+        );
+      },
+    );
   });
 
   // ===========================================================================
@@ -1906,8 +1883,7 @@ void main() {
             (_, next) {
               if (next.phase == InvitationPollPhase.checking) {
                 started = true;
-              } else if (started &&
-                  next.phase == InvitationPollPhase.settled) {
+              } else if (started && next.phase == InvitationPollPhase.settled) {
                 reread ??= next;
               }
             },
@@ -1990,9 +1966,8 @@ void main() {
       },
     );
 
-    // The core's promises once an admin removes this device: MDK's own rule
-    // is that a removed copy never publishes (`location_may_be_sent`,
-    // haven-core `nostr/mls/manager.rs`), and nothing the circle seals after
+    // The core's promises once an admin removes this device: a removed copy
+    // never publishes, by MDK's own rule, and nothing the circle seals after
     // the removal can be opened by it (`removed_member_cannot_decrypt_post_`
     // `removal_location`, `tests/circle_integration_test.rs`). What the user
     // is told is the core's read of the circle (`circle_recovery`, Removed),
@@ -2068,7 +2043,7 @@ void main() {
               await tester.pump(const Duration(milliseconds: 200));
               return switch (await appSends()) {
                 LocationPublishSent(acked: final acked) => acked,
-                LocationPublishDeferred() || LocationPublishInFlight() => false,
+                LocationPublishDeferred() || LocationPublishStopped() => false,
               };
             },
             satisfied: (acked) => acked,
@@ -2076,9 +2051,9 @@ void main() {
             budget: kUiAppearsTimeout,
           );
           expect(
-            (await invRelay.storedIds(filter: groupTraffic))
-                .difference(beforeControl)
-                .isNotEmpty,
+            (await invRelay.storedIds(
+              filter: groupTraffic,
+            )).difference(beforeControl).isNotEmpty,
             isTrue,
             reason: "[INV-removed] the member app's send must reach the relay.",
           );
@@ -2120,10 +2095,9 @@ void main() {
             reason: '[INV-removed] the removal is one commit.',
           );
           expect(
-            setEquals(
-              await _rosterOf(bob, circle.mlsGroupId),
-              <String>{bob.pubkeyHex.toLowerCase()},
-            ),
+            setEquals(await _rosterOf(bob, circle.mlsGroupId), <String>{
+              bob.pubkeyHex.toLowerCase(),
+            }),
             isTrue,
             reason: "[INV-removed] the app must be off the admin's roster.",
           );
@@ -2192,8 +2166,9 @@ void main() {
           );
           expect(
             setEquals(
-              (await invRelay.storedIds(filter: groupTraffic))
-                  .difference(beforeRemoved),
+              (await invRelay.storedIds(
+                filter: groupTraffic,
+              )).difference(beforeRemoved),
               <String>{newest},
             ),
             isTrue,
@@ -2205,8 +2180,7 @@ void main() {
 
           // The verdict Circle details shows for the selected circle, read
           // afresh each time from the core.
-          open.read(selectedCircleIdProvider.notifier).state = circle
-              .mlsGroupId
+          open.read(selectedCircleIdProvider.notifier).state = circle.mlsGroupId
               .toList();
           final shown = await _pollUntil<SharingHealthShown>(
             probe: () async {
@@ -2442,8 +2416,9 @@ void main() {
                 'the mid-session re-subscribe.',
           );
 
-          final carolCircle =
-              await carol.acceptInvitationViaRelay(relay: m11Relay);
+          final carolCircle = await carol.acceptInvitationViaRelay(
+            relay: m11Relay,
+          );
           await _m11Settle(tester, generation);
           await carol.publishLocation(
             circle: carolCircle,
@@ -2504,8 +2479,9 @@ void main() {
             name: 'M11 H1',
           );
           await bob.acceptInvitationViaRelay(relay: m11Relay);
-          final carolCircle =
-              await carol.acceptInvitationViaRelay(relay: m11Relay);
+          final carolCircle = await carol.acceptInvitationViaRelay(
+            relay: m11Relay,
+          );
           await _m11Settle(tester, generation);
 
           final mlsGroupId = circle.mlsGroupId.toList();
@@ -2538,7 +2514,8 @@ void main() {
           // Remove Bob through the production path: the fanout driver, from
           // the app in front of its user. It must be acknowledged and applied,
           // never merely awaiting its relays.
-          final removal = await container.read(circleServiceProvider)
+          final removal = await container
+              .read(circleServiceProvider)
               .removeMember(
                 mlsGroupId: mlsGroupId,
                 memberPubkeyHex: bob.pubkeyHex,
@@ -2633,7 +2610,7 @@ void main() {
 
           // Bob leaves as a non-admin (publishes a SelfRemove). Alice's engine
           // must converge it (auto-commit / REV-1 backstop) and evict Bob.
-          await bob.leaveAsNonAdmin(circle: bobCircle, relay: m11Relay);
+          await bob.leaveAsNonAdmin(circle: bobCircle);
           await _m11PumpUntilRosterDrops(
             tester,
             container,
@@ -2711,24 +2688,15 @@ void main() {
           // Bob (a SyntheticUser, no engine) creates a circle inviting Alice;
           // the resulting Welcome carries the NIP-59 back-dated (±48 h)
           // created_at the FFI stamps.
-          final bobSecret = await bob.user.getSecretBytes();
-          final DeliveredCircle creation;
-          try {
-            creation = await createCircleDelivered(
-              manager: bob.user.circleManager,
-              relayManager: relayManager,
-              identitySecretBytes: bobSecret,
-              members: <MemberKeyPackageFfi>[aliceKp],
-              name: 'M11 f Circle',
-              circleType: 'location_sharing',
-              relays: const <String>[locationRelayUrl],
-              scenario: 'M11:f',
-            );
-          } finally {
-            for (var i = 0; i < bobSecret.length; i++) {
-              bobSecret[i] = 0;
-            }
-          }
+          final creation = await createCircleDelivered(
+            manager: bob.user.circleManager,
+            relayManager: relayManager,
+            members: <MemberKeyPackageFfi>[aliceKp],
+            name: 'M11 f Circle',
+            circleType: 'location_sharing',
+            relays: const <String>[locationRelayUrl],
+            scenario: 'M11:f',
+          );
           // Bob is the creator here, but the id is the group's, not the
           // creator's — Alice joins this same group and the engine subscribes
           // to it, so its frames are in the journal C5.8 scans.
@@ -2846,8 +2814,7 @@ void main() {
             invitees: <SyntheticUser>[bob],
             name: 'M11 d',
           );
-          final bobCircle =
-              await bob.acceptInvitationViaRelay(relay: m11Relay);
+          final bobCircle = await bob.acceptInvitationViaRelay(relay: m11Relay);
           await _m11Settle(tester, generation);
 
           // Sanity: the engine is genuinely live before "stopping" it.
@@ -2873,17 +2840,17 @@ void main() {
           );
 
           // The missed location MUST carry a strictly-LATER `created_at` second
-          // than the pre-stop sanity location above. The member-location cache is
-          // timestamp-wins with a STRICT `isAfter`, one slot per sender
+          // than the pre-stop sanity location above. The member-location cache
+          // is timestamp-wins with a STRICT `isAfter`, one slot per sender
           // (location_sharing_service.dart ~605), so a missed location that
           // shares the sanity location's whole second is DISCARDED as not-newer
-          // and never surfaces — the scenario would then time out even though the
-          // engine redelivered it. Earlier runs incidentally spaced the two
+          // and never surfaces — the scenario would then time out even though
+          // the engine redelivered it. Earlier runs incidentally spaced the two
           // publishes apart because the engine `stop()` hung for ~25s; now that
           // stop() completes in ~1ms they would otherwise land in the SAME
-          // second. This short real-time gap restores the realistic spacing this
-          // scenario models (a peer whose position changes over time) and makes
-          // the redelivery assertion deterministic.
+          // second. This short real-time gap restores the realistic spacing
+          // this scenario models (a peer whose position changes over time) and
+          // makes the redelivery assertion deterministic.
           await Future<void>.delayed(const Duration(seconds: 2));
 
           // Bob publishes the "missed" location while Alice's engine is
@@ -2970,8 +2937,7 @@ void main() {
             invitees: <SyntheticUser>[bob],
             name: 'M11 e (Bob)',
           );
-          final bobCircle =
-              await bob.acceptInvitationViaRelay(relay: m11Relay);
+          final bobCircle = await bob.acceptInvitationViaRelay(relay: m11Relay);
           await _m11Settle(tester, generation);
 
           final circle2 = await _m11AliceCreatesCircle(
@@ -2981,8 +2947,9 @@ void main() {
             invitees: <SyntheticUser>[carol],
             name: 'M11 e (Carol)',
           );
-          final carolCircle =
-              await carol.acceptInvitationViaRelay(relay: m11Relay);
+          final carolCircle = await carol.acceptInvitationViaRelay(
+            relay: m11Relay,
+          );
           // ONE settle covers both circles — the same engine re-subscribes
           // onto the union of accepted circles (LiveSyncResubscriber).
           await _m11Settle(tester, generation);
@@ -3003,8 +2970,9 @@ void main() {
           // memberLocationsProvider is scoped to the SELECTED circle; the
           // underlying cache is per-circle and selection-independent, so
           // selecting each circle in turn surfaces its own delivery.
-          container.read(selectedCircleIdProvider.notifier).state =
-              circle1.mlsGroupId.toList();
+          container.read(selectedCircleIdProvider.notifier).state = circle1
+              .mlsGroupId
+              .toList();
           await _m11AwaitLiveLocation(
             tester,
             container,
@@ -3012,8 +2980,9 @@ void main() {
             senderPubkeyHex: bob.pubkeyHex,
           );
 
-          container.read(selectedCircleIdProvider.notifier).state =
-              circle2.mlsGroupId.toList();
+          container.read(selectedCircleIdProvider.notifier).state = circle2
+              .mlsGroupId
+              .toList();
           await _m11AwaitLiveLocation(
             tester,
             container,
@@ -3137,8 +3106,7 @@ void main() {
             invitees: <SyntheticUser>[bob],
             name: 'M11 g',
           );
-          final bobCircle =
-              await bob.acceptInvitationViaRelay(relay: m11Relay);
+          final bobCircle = await bob.acceptInvitationViaRelay(relay: m11Relay);
           await _m11Settle(tester, generation);
 
           await bob.publishLocation(
@@ -3157,8 +3125,7 @@ void main() {
           expect(
             locs
                 .where(
-                  (l) =>
-                      l.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase(),
+                  (l) => l.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase(),
                 )
                 .length,
             1,
@@ -3174,12 +3141,12 @@ void main() {
           expect(
             locs
                 .where(
-                  (l) =>
-                      l.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase(),
+                  (l) => l.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase(),
                 )
                 .length,
             1,
-            reason: '[M11:g] the SAME location redelivered must not '
+            reason:
+                '[M11:g] the SAME location redelivered must not '
                 "produce a second marker — location_sharing_service.dart's "
                 'timestamp-wins, pubkey-keyed cache merge (a Map, not a '
                 'List) is structurally idempotent; NOT a _seenEventIds set.',
@@ -3218,24 +3185,15 @@ void main() {
             m11Relay,
             _alicePubkeyHex(),
           );
-          final bobSecret = await bob.user.getSecretBytes();
-          final DeliveredCircle creation;
-          try {
-            creation = await createCircleDelivered(
-              manager: bob.user.circleManager,
-              relayManager: relayManager,
-              identitySecretBytes: bobSecret,
-              members: <MemberKeyPackageFfi>[aliceKp],
-              name: 'M11 g Circle',
-              circleType: 'location_sharing',
-              relays: const <String>[locationRelayUrl],
-              scenario: 'M11:g',
-            );
-          } finally {
-            for (var i = 0; i < bobSecret.length; i++) {
-              bobSecret[i] = 0;
-            }
-          }
+          final creation = await createCircleDelivered(
+            manager: bob.user.circleManager,
+            relayManager: relayManager,
+            members: <MemberKeyPackageFfi>[aliceKp],
+            name: 'M11 g Circle',
+            circleType: 'location_sharing',
+            relays: const <String>[locationRelayUrl],
+            scenario: 'M11:g',
+          );
           // Same reasoning as scenario f: a group Alice joins, so its id is a
           // value C5.8 has to be able to search for.
           await _announceMlsGroupId(
@@ -3268,9 +3226,7 @@ void main() {
             pendingInvitationsProvider.future,
           );
           expect(
-            invitations
-                .where((i) => listEquals(i.mlsGroupId, gWrapId))
-                .length,
+            invitations.where((i) => listEquals(i.mlsGroupId, gWrapId)).length,
             1,
           );
 
@@ -3281,15 +3237,12 @@ void main() {
           await _m11ForceResubscribe(container);
           await _m11Settle(tester, generation);
           container.invalidate(pendingInvitationsProvider);
-          invitations = await container.read(
-            pendingInvitationsProvider.future,
-          );
+          invitations = await container.read(pendingInvitationsProvider.future);
           expect(
-            invitations
-                .where((i) => listEquals(i.mlsGroupId, gWrapId))
-                .length,
+            invitations.where((i) => listEquals(i.mlsGroupId, gWrapId)).length,
             1,
-            reason: '[M11:g] the SAME gift-wrap redelivered must not '
+            reason:
+                '[M11:g] the SAME gift-wrap redelivered must not '
                 'produce a second pendingInvitation — '
                 'processGiftWrappedInvitation returns null the second time, '
                 "backed by haven-core's is_gift_wrap_processed dedup.",
@@ -3455,8 +3408,9 @@ void main() {
         );
       }
 
-      final carrierEvents =
-          manifest.carrierEventIds.values.expand((e) => e).length;
+      final carrierEvents = manifest.carrierEventIds.values
+          .expand((e) => e)
+          .length;
       debugPrint(
         '[e2e_combined] wire-canary manifest announced '
         '(${magnitudeBucket(CanaryId.all.length)} canaries, '
@@ -3519,10 +3473,7 @@ Future<String> _aliceCreatesTwoMemberCircle({
   // Bob's KeyPackage was published synchronously in setUpAll. Assert its
   // availability before Alice opens CreateCirclePage so we never race the
   // relay's session-start latency.
-  await waitForKeyPackage(
-    relay: ctx.relay,
-    authorPubkeyHex: bob.pubkeyHex,
-  );
+  await waitForKeyPackage(relay: ctx.relay, authorPubkeyHex: bob.pubkeyHex);
 
   // Open Bob's gift-wrap subscription BEFORE Alice taps Create so we never
   // miss the event. NIP-59 gift-wraps use ephemeral outer keys, so we filter
@@ -3553,10 +3504,7 @@ Future<String> _aliceCreatesTwoMemberCircle({
 
   // Member selection — enter Bob's npub only. Carol will be added later
   // via the AddMemberPage UI in Phase 2b.
-  await tester.enterText(
-    find.byKey(WidgetKeys.memberSearchInput),
-    bob.npub,
-  );
+  await tester.enterText(find.byKey(WidgetKeys.memberSearchInput), bob.npub);
   await tester.testTextInput.receiveAction(TextInputAction.done);
   // Wait for the Continue button to be tappable (enabled state flips once
   // Bob's npub validates against the relay's KP fetch).
@@ -3582,10 +3530,7 @@ Future<String> _aliceCreatesTwoMemberCircle({
     find.byType(NameCirclePage),
     description: 'NameCirclePage after Continue tap',
   );
-  await tester.enterText(
-    find.byKey(WidgetKeys.circleNameInput),
-    _circleName,
-  );
+  await tester.enterText(find.byKey(WidgetKeys.circleNameInput), _circleName);
   await tapWhenHittable(tester, find.byKey(WidgetKeys.createCircleConfirm));
   // `_createCircle` awaits the relay publish of every Welcome BEFORE it
   // auto-selects the new circle and pops NameCirclePage + CreateCirclePage
@@ -3837,16 +3782,15 @@ Future<CircleWithMembersFfi> _aliceAddsCarolViaUi({
   // generation-token guard fixes for the M11 group). `.ignore()` only
   // silences that premature report; the real completion (value or rethrow)
   // still surfaces normally at the `await` below.
-  final carolGiftWrapFuture =
-      ctx.relay.firstWhere(
-        filter: <String, dynamic>{
-          'kinds': const <int>[1059],
-          '#p': <String>[carol.pubkeyHex],
-          'limit': 10,
-        },
-        matcher: (event) => !preAddCarolWrapIds.contains(event.id),
-        timeout: _giftWrapDeadline,
-      )..ignore();
+  final carolGiftWrapFuture = ctx.relay.firstWhere(
+    filter: <String, dynamic>{
+      'kinds': const <int>[1059],
+      '#p': <String>[carol.pubkeyHex],
+      'limit': 10,
+    },
+    matcher: (event) => !preAddCarolWrapIds.contains(event.id),
+    timeout: _giftWrapDeadline,
+  )..ignore();
   // The kind-445 stream for this group is NOT commits-only: location updates
   // are also kind-445 with the same #h tag, so one can land inside this
   // `since` window and race the Add commit. Location updates carry a NIP-40
@@ -3858,17 +3802,16 @@ Future<CircleWithMembersFfi> _aliceAddsCarolViaUi({
   // it.
   // See carolGiftWrapFuture's `.ignore()` doc above — same premature-
   // unhandled-error hazard, same fix.
-  final addCommitFuture =
-      ctx.relay.firstWhere(
-        filter: <String, dynamic>{
-          'kinds': const <int>[445],
-          '#h': <String>[nostrGroupIdHex],
-          'since': sinceSecs,
-          'limit': 10,
-        },
-        matcher: (event) => event.tag('expiration') == null,
-        timeout: _giftWrapDeadline,
-      )..ignore();
+  final addCommitFuture = ctx.relay.firstWhere(
+    filter: <String, dynamic>{
+      'kinds': const <int>[445],
+      '#h': <String>[nostrGroupIdHex],
+      'since': sinceSecs,
+      'limit': 10,
+    },
+    matcher: (event) => event.tag('expiration') == null,
+    timeout: _giftWrapDeadline,
+  )..ignore();
 
   // -------------------------------------------------------------------
   // Drive Alice's UI: circle-details sheet → Add member → AddMemberPage.
@@ -3907,10 +3850,7 @@ Future<CircleWithMembersFfi> _aliceAddsCarolViaUi({
   // Enter Carol's npub into the search field. The UI is the same
   // MemberSearchField + PendingMemberTile picker used in CreateCirclePage,
   // sharing the WidgetKeys.memberSearchInput key.
-  await tester.enterText(
-    find.byKey(WidgetKeys.memberSearchInput),
-    carol.npub,
-  );
+  await tester.enterText(find.byKey(WidgetKeys.memberSearchInput), carol.npub);
   await tester.testTextInput.receiveAction(TextInputAction.done);
 
   // Wait for the confirm button to become enabled (Carol's npub validates
@@ -3957,8 +3897,7 @@ Future<CircleWithMembersFfi> _aliceAddsCarolViaUi({
         'with her pubkey.',
   );
   expect(
-    pTag!.length >= 2 &&
-        pTag[1].toLowerCase() == carol.pubkeyHex.toLowerCase(),
+    pTag!.length >= 2 && pTag[1].toLowerCase() == carol.pubkeyHex.toLowerCase(),
     isTrue,
     reason:
         "PHASE 2b: Carol's gift-wrap #p tag must equal her pubkey hex. "
@@ -3970,8 +3909,7 @@ Future<CircleWithMembersFfi> _aliceAddsCarolViaUi({
   expect(
     hTag,
     isNotNull,
-    reason:
-        'PHASE 2b: the Add kind-445 commit must carry an #h tag.',
+    reason: 'PHASE 2b: the Add kind-445 commit must carry an #h tag.',
   );
   final hTagHandle = hTag!.length >= 2
       ? logAliasHandle(LogAliasClass.circle, hTag[1])
@@ -4212,9 +4150,7 @@ Future<CircleWithMembersFfi> _aliceAddsCarolViaUi({
   );
 
   // Now Carol can accept. Return carolCircle from acceptInvitationViaRelay.
-  final accepted = await carol.acceptInvitationViaRelay(
-    relay: ctx.relay,
-  );
+  final accepted = await carol.acceptInvitationViaRelay(relay: ctx.relay);
   return accepted;
 }
 
@@ -4268,8 +4204,9 @@ Future<void> _carolAcceptsAndEpochCheck({
 
   // Bob's circle after he processed the Add commit (epoch drain in Phase 2b).
   // Re-read his current circle state from MDK.
-  final bobCircleRefreshed =
-      await bob.getCircle(Uint8List.fromList(mlsGroupId));
+  final bobCircleRefreshed = await bob.getCircle(
+    Uint8List.fromList(mlsGroupId),
+  );
   if (bobCircleRefreshed == null) {
     throw StateError(
       '[e2e_combined:bob] circle vanished from local MDK after Add commit '
@@ -4474,10 +4411,9 @@ Future<void> _carolAcceptsAndEpochCheck({
   // assertion fires only if Carol actually decrypts Bob's pre-add
   // ciphertext, which would be a cryptographic protocol violation.
   // -------------------------------------------------------------------
-  final carolPreAddSummary = await carol.applyArrivalOrdered(
-    <TestRelayEvent>[preAddLocationEvent],
-    relay: ctx.relay,
-  );
+  final carolPreAddSummary = await carol.applyArrivalOrdered(<TestRelayEvent>[
+    preAddLocationEvent,
+  ], relay: ctx.relay);
   final bobHex = bob.pubkeyHex.toLowerCase();
   final carolDecryptedPreAdd =
       carolPreAddSummary.decryptedLocationSenders.contains(bobHex) ||
@@ -4768,8 +4704,7 @@ Future<void> _publishAndObserveThreeWayLocations({
       // doc above. This synchronous read of the CURRENT `AsyncValue`
       // cannot be orphaned by a concurrent background invalidate.
       final locs =
-          container.read(memberLocationsProvider).valueOrNull ??
-          aliceLastLocs;
+          container.read(memberLocationsProvider).valueOrNull ?? aliceLastLocs;
 
       aliceLastLocs = locs;
       final present = locs.map((l) => l.pubkey.toLowerCase()).toSet();
@@ -4898,8 +4833,7 @@ Future<void> _publishAndObserveThreeWayLocations({
   // scenario that fed the location service a canary and then quietly failed
   // to publish. The host compares it numerically against the manifest within
   // ~11 m; nothing but the canary is within 2000 km of that point.
-  final aliceAsBobSawIt =
-      bobDecryptedCoords[_alicePubkeyHex().toLowerCase()];
+  final aliceAsBobSawIt = bobDecryptedCoords[_alicePubkeyHex().toLowerCase()];
   expect(
     aliceAsBobSawIt,
     isNotNull,
@@ -5125,9 +5059,7 @@ Future<void> _aliceLeaveEnds({
 
   expect(find.byType(MapShell), findsOneWidget);
   expect(
-    find
-        .byKey(WidgetKeys.circleSelectorActive(nostrGroupIdHex))
-        .evaluate(),
+    find.byKey(WidgetKeys.circleSelectorActive(nostrGroupIdHex)).evaluate(),
     isEmpty,
     reason:
         'After AdminHandoff completes, the '
@@ -5347,7 +5279,8 @@ _reconcileHandoff({
   // each round so each peer sees whatever the other just published.
   var probeRound = 0;
   final converged = await _pollUntil<_HandoffConvergence>(
-    describe: "${bob.role} + ${carol.role} converging on Alice's "
+    describe:
+        "${bob.role} + ${carol.role} converging on Alice's "
         'handoff burst (both peers auto-commit the SelfRemove; the engine '
         'must resolve the resulting fork onto ONE branch, proven by '
         '${carol.role} decrypting a location ${bob.role} minted at his '
@@ -5369,7 +5302,8 @@ _reconcileHandoff({
       // another kind-445 on the wire for nothing. `!bobHasAlice` already
       // promotes `bobCircleNow` to non-null (it is false only when the
       // handle exists), so no second null check is needed.
-      final crossDecrypted = !bobHasAlice &&
+      final crossDecrypted =
+          !bobHasAlice &&
           !carolHasAlice &&
           bobEpoch == carolEpoch &&
           await _bobLocationReadableByCarol(
@@ -5565,10 +5499,7 @@ void _assertResidualGroupAfterHandoff({
   final memberSet = circle.members.map((m) => m.pubkey.toLowerCase()).toSet();
   expect(
     memberSet,
-    equals(<String>{
-      selfPubkeyHex.toLowerCase(),
-      peerPubkeyHex.toLowerCase(),
-    }),
+    equals(<String>{selfPubkeyHex.toLowerCase(), peerPubkeyHex.toLowerCase()}),
     reason:
         '$label: residual member set does not match {self, peer}. '
         'Either an extra member was added or one of self/peer was '
@@ -5823,10 +5754,7 @@ Future<void> _announceMlsGroupId({
   // `#h` REQ and NEG-OPEN of this circle to these relays, and reports an
   // undeclared circle as a META-FLOOR. Every circle-creation path funnels
   // through here, so the announce-site lint pins this declaration too.
-  await relay.declareCircleRouting(
-    nostrGroupId: nostrGroupId,
-    relays: routing,
-  );
+  await relay.declareCircleRouting(nostrGroupId: nostrGroupId, relays: routing);
 }
 
 // =============================================================================
@@ -5850,9 +5778,9 @@ _nonAdminLeavesAndAdminObserves({
   // Identify the non-admin from Bob's residual-group view (Carol's
   // and Bob's views agree on the admin set per `select_successor`'s
   // determinism — the lex-smallest of {bob, carol} is admin).
-  final bobIsAdmin = bobCircle.members.firstWhere(
-    (m) => m.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase(),
-  ).isAdmin;
+  final bobIsAdmin = bobCircle.members
+      .firstWhere((m) => m.pubkey.toLowerCase() == bob.pubkeyHex.toLowerCase())
+      .isAdmin;
 
   // Drive the non-admin's leave via FFI, then drive the admin's
   // drain until the leaver's pubkey is gone.
@@ -5877,10 +5805,7 @@ _nonAdminLeavesAndAdminObserves({
   // Choose the non-admin's circle handle (the up-to-date residual
   // view from the previous phase).
   final nonAdminCircle = nonAdmin == bob ? bobCircle : carolCircle;
-  await nonAdmin.leaveAsNonAdmin(
-    circle: nonAdminCircle,
-    relay: ctx.relay,
-  );
+  await nonAdmin.leaveAsNonAdmin(circle: nonAdminCircle);
 
   // Admin drains until the leaver's pubkey is gone. The nostr/MLS
   // group id is stable across rounds, so the drain filter and the
@@ -5955,18 +5880,11 @@ _nonAdminLeavesAndAdminObserves({
 /// client uses. The leaver MUST NOT decrypt it.
 ///
 /// This asserts the end-to-end "removed member cannot read post-removal
-/// traffic" property. In Haven that holds via the COMBINATION of two
-/// real, user-facing mechanisms:
-///   1. `leaveAsNonAdmin` → `complete_leave` purges the leaver's local
-///      MDK group state (forward-secrecy-on-leave), so there is no key
-///      material to decrypt with; and
-///   2. the admin's SelfRemove commit advanced the group to a new epoch
-///      whose secrets the leaver never held.
-///
-/// It deliberately does NOT assert the narrower "even with retained
-/// pre-removal state, the ratchet alone blocks it" property — Haven's
-/// purge-on-leave makes that moot, and keeping the leaver's state alive
-/// just to test the ratchet in isolation would not reflect production.
+/// traffic" property. It holds because the admin's SelfRemove commit advanced
+/// the group to a new epoch whose secrets the leaver never held: the leaver
+/// still has its pre-removal state when this phase begins, since a driven
+/// leave ends, and that state is forgotten, only once the leaver has taken
+/// the commit in.
 ///
 /// ## Why this is the inverse of Phase 4
 ///
@@ -5978,8 +5896,9 @@ _nonAdminLeavesAndAdminObserves({
 /// ## Robustness
 ///
 /// A null / `Unprocessable` / `PreviouslyFailed` result and a thrown FFI
-/// error ALL legitimately mean "cannot decrypt" (the wiped group and the
-/// epoch advance both manifest that way), and the drain path
+/// error ALL legitimately mean "cannot decrypt" (an epoch it holds no
+/// secrets for and a group it was removed from both manifest that way),
+/// and the drain path
 /// (`_applyEventsInOrder`) already absorbs each into "not decrypted"
 /// without adding the sender. So the assertion is simply "the admin's
 /// pubkey is absent from the leaver's decrypted set", which fails ONLY
@@ -6029,8 +5948,8 @@ Future<void> _assertForwardSecrecyAfterRemoval({
   );
 
   // Step 3 — the evicted leaver attempts to decrypt via the SAME
-  // drain/apply path a live client uses. `complete_leave` purged the
-  // leaver's local group state, so MDK has nothing to decrypt with;
+  // drain/apply path a live client uses. It holds no secrets of the
+  // epoch its removal began, so MDK has nothing to decrypt with;
   // the drain absorbs the null/Unprocessable/throw without adding the
   // admin to its decrypted set. Poll a few times so a slow relay
   // round-trip cannot produce a false "can't decrypt".
@@ -6041,7 +5960,7 @@ Future<void> _assertForwardSecrecyAfterRemoval({
     // the passed circle to build the relay filter and FFI lookup; both
     // are stable across the leave, so reusing the admin's `adminResidual`
     // handle here just targets the right group — the decrypt itself runs
-    // against the LEAVER's own (now-purged) MDK state.
+    // against the LEAVER's own MDK state.
     final summary = await leaver.drainPendingCommits(
       relay: ctx.relay,
       circle: adminResidual,
@@ -6067,8 +5986,7 @@ Future<void> _assertForwardSecrecyAfterRemoval({
         'FORWARD SECRECY VIOLATION: ${leaver.role} was removed from the '
         "circle yet decrypted ${admin.role}'s post-removal kind-445 "
         '(event ${_eventHandle(eventId)}). A removed member MUST NOT read '
-        'messages sent after their removal — broken if `complete_leave` '
-        "failed to purge the leaver's MLS state or the post-removal "
+        'messages sent after their removal — broken if the post-removal '
         'epoch advance did not take effect. Leaver decrypted-location '
         'keys: ${lastKeys.map(_pkHandle).toList()}.',
   );
@@ -6097,9 +6015,9 @@ void _assertMemberLocationCoordinates({
   required double expectedLongitude,
 }) {
   const epsilon = _coordEpsilon;
-  final entry = locs.where(
-    (l) => l.pubkey.toLowerCase() == senderPubkeyHex.toLowerCase(),
-  ).firstOrNull;
+  final entry = locs
+      .where((l) => l.pubkey.toLowerCase() == senderPubkeyHex.toLowerCase())
+      .firstOrNull;
   expect(
     entry,
     isNotNull,
@@ -6353,10 +6271,10 @@ Future<void> _assertAliceCirclesProviderHasFamily({
         'different circle.',
   );
 
-  final expectedSet =
-      expectedMemberPubkeyHexes.map((p) => p.toLowerCase()).toSet();
-  final actualSet =
-      family.members.map((m) => m.pubkey.toLowerCase()).toSet();
+  final expectedSet = expectedMemberPubkeyHexes
+      .map((p) => p.toLowerCase())
+      .toSet();
+  final actualSet = family.members.map((m) => m.pubkey.toLowerCase()).toSet();
   expect(
     actualSet,
     equals(expectedSet),
@@ -6568,14 +6486,10 @@ void boundedTestWidgets(
   String description,
   Future<void> Function(WidgetTester tester) callback,
 ) {
-  testWidgets(
-    description,
-    (tester) async {
-      installThrowTimeErrorLogging();
-      await callback(tester);
-    },
-    timeout: const Timeout(Duration(minutes: 4)),
-  );
+  testWidgets(description, (tester) async {
+    installThrowTimeErrorLogging();
+    await callback(tester);
+  }, timeout: const Timeout(Duration(minutes: 4)));
 }
 
 // -----------------------------------------------------------------------
@@ -6827,33 +6741,22 @@ Future<CircleFfi> _m11AliceCreatesCircle({
 
   await settleLiveSession(tester, container);
 
-  // Create on Alice's production manager. Copy the secret into a buffer we own
-  // and zeroize it straight after (Security Rule 9); the identity service owns
-  // the original's lifetime.
-  final secret = Uint8List.fromList(
-    await container.read(identityNotifierProvider.notifier).getSecretBytes(),
-  );
+  // Create on Alice's production manager.
   // Publishes the Welcomes and requires every relay ack: an invitee whose
   // Welcome never landed never joins. See `createCircleDelivered`'s doc.
-  final DeliveredCircle result;
-  try {
-    result = await createCircleDelivered(
-      manager: manager,
-      relayManager: relayManager,
-      identitySecretBytes: secret,
-      members: members,
-      name: name,
-      circleType: 'location_sharing',
-      // The location relay, never the account's inbox relay: a circle's
-      // kind-445s belong on the location plane (C8 holds them there). The
-      // Welcomes go to each invitee's own inbox list, which every synthetic
-      // peer publishes at bootstrap.
-      relays: const <String>[locationRelayUrl],
-      scenario: 'M11',
-    );
-  } finally {
-    secret.fillRange(0, secret.length, 0);
-  }
+  final result = await createCircleDelivered(
+    manager: manager,
+    relayManager: relayManager,
+    members: members,
+    name: name,
+    circleType: 'location_sharing',
+    // The location relay, never the account's inbox relay: a circle's
+    // kind-445s belong on the location plane (C8 holds them there). The
+    // Welcomes go to each invitee's own inbox list, which every synthetic
+    // peer publishes at bootstrap.
+    relays: const <String>[locationRelayUrl],
+    scenario: 'M11',
+  );
 
   // Every M11 circle Alice creates funnels through here, so one announcement
   // at this point covers all of them — including the two the multi-circle
@@ -6977,10 +6880,7 @@ Future<void> _m11WipeAliceMlsState(
 /// superseded: this is the exact call site that races the NEXT scenario's
 /// own `pumpWidget`/`pumpUntilFound` into flutter_test's "Guarded function
 /// conflict" (see the M11 supersession guard doc above `boundedTestWidgets`).
-Future<void> _m11TeardownWidgetTree(
-  WidgetTester tester,
-  int generation,
-) async {
+Future<void> _m11TeardownWidgetTree(WidgetTester tester, int generation) async {
   if (_m11Superseded(generation)) return;
   // Bounded like the other teardown steps: `tester.pumpWidget` is a GUARDED
   // WidgetTester call, so if it never settles, `.timeout()` cannot un-leak
@@ -7095,8 +6995,10 @@ Future<void> _m11PumpUntilRosterDrops(
       // past its deadline (mirrors _pollUntil's hardening for a documented
       // 9-min hang). A TimeoutException is an Object, so it is caught below
       // and retried until the outer deadline expires.
-      roster = await _m11AliceRoster(container, mlsGroupId)
-          .timeout(const Duration(seconds: 5));
+      roster = await _m11AliceRoster(
+        container,
+        mlsGroupId,
+      ).timeout(const Duration(seconds: 5));
     } on Object {
       continue; // group momentarily mid-commit or a stuck probe; retry
     }
@@ -7223,10 +7125,7 @@ Future<({DeliveredCircle creation, String wrapId})> _invInviteAndOpen(
   await _needles.declare('pubkey', bob.pubkeyHex);
   await _needles.declare('circle_name', name);
   await waitForKeyPackage(relay: relay, authorPubkeyHex: _alicePubkeyHex());
-  await waitForInboxRelayList(
-    relay: relay,
-    authorPubkeyHex: _alicePubkeyHex(),
-  );
+  await waitForInboxRelayList(relay: relay, authorPubkeyHex: _alicePubkeyHex());
   final relayManager = await RelayManagerFfi.newInstance();
   final DeliveredCircle creation;
   final Set<String> sent;
@@ -7241,21 +7140,15 @@ Future<({DeliveredCircle creation, String wrapId})> _invInviteAndOpen(
       );
     }
     final held = await _giftWrapIdSnapshot(relay, _alicePubkeyHex());
-    final bobSecret = await bob.user.getSecretBytes();
-    try {
-      creation = await createCircleDelivered(
-        manager: bob.user.circleManager,
-        relayManager: relayManager,
-        identitySecretBytes: bobSecret,
-        members: <MemberKeyPackageFfi>[aliceKp],
-        name: name,
-        circleType: 'location_sharing',
-        relays: const <String>[locationRelayUrl],
-        scenario: scenario,
-      );
-    } finally {
-      bobSecret.fillRange(0, bobSecret.length, 0);
-    }
+    creation = await createCircleDelivered(
+      manager: bob.user.circleManager,
+      relayManager: relayManager,
+      members: <MemberKeyPackageFfi>[aliceKp],
+      name: name,
+      circleType: 'location_sharing',
+      relays: const <String>[locationRelayUrl],
+      scenario: scenario,
+    );
     sent = (await _giftWrapIdSnapshot(
       relay,
       _alicePubkeyHex(),

@@ -66,7 +66,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.11.1';
 
   @override
-  int get rustContentHash => -364686357;
+  int get rustContentHash => -2069047079;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -81,17 +81,12 @@ abstract class RustLibApi extends BaseApi {
     required ChangeNoticeFfi that,
   });
 
-  Future<void> crateApiCircleManagerFfiAbandonCircleLocalOnly({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
-  });
-
   Future<AcceptInvitationOutcomeFfi> crateApiCircleManagerFfiAcceptInvitation({
     required CircleManagerFfi that,
     required List<int> giftWrapId,
   });
 
-  bool crateApiCircleManagerFfiAcknowledgeShownNotice({
+  Future<bool> crateApiCircleManagerFfiAcknowledgeShownNotice({
     required CircleManagerFfi that,
     required ChangeNoticeFfi notice,
   });
@@ -121,7 +116,7 @@ abstract class RustLibApi extends BaseApi {
     required RelayTypeFfi relayType,
   });
 
-  ChangeNoticeFfi crateApiCircleManagerFfiChangeNotice({
+  Future<ChangeNoticeFfi> crateApiCircleManagerFfiChangeNotice({
     required CircleManagerFfi that,
     required List<int> mlsGroupId,
   });
@@ -139,11 +134,6 @@ abstract class RustLibApi extends BaseApi {
 
   Future<CircleSelectionFfi> crateApiCircleManagerFfiCircleSelection({
     required CircleManagerFfi that,
-  });
-
-  Future<void> crateApiCircleManagerFfiCompleteLeave({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
   });
 
   Future<AcceptInvitationOutcomeFfi>
@@ -302,12 +292,6 @@ abstract class RustLibApi extends BaseApi {
     required CircleManagerFfi that,
   });
 
-  Future<LeavePlanFfi> crateApiCircleManagerFfiPlanLeave({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
-    required String selfPubkeyHex,
-  });
-
   Future<GiftWrapIntakeFfi>
   crateApiCircleManagerFfiProcessGiftWrappedInvitation({
     required CircleManagerFfi that,
@@ -321,11 +305,6 @@ abstract class RustLibApi extends BaseApi {
 
   Future<ProfilePoolStatusFfi> crateApiCircleManagerFfiProfilePoolStatus({
     required CircleManagerFfi that,
-  });
-
-  Future<String?> crateApiCircleManagerFfiProposeLeave({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
   });
 
   Future<int> crateApiCircleManagerFfiPruneExpiredLastKnown({
@@ -476,17 +455,12 @@ abstract class RustLibApi extends BaseApi {
     required String pubkeyHex,
   });
 
-  Future<ConvergenceSweepFfi> crateApiCircleManagerFfiSweepUnresolvableInputs({
-    required CircleManagerFfi that,
-    required BigInt nowSecs,
-  });
-
   Future<ProfileSyncResultFfi> crateApiCircleManagerFfiSyncMyProfile({
     required CircleManagerFfi that,
     Uint8List? identitySecretBytes,
   });
 
-  List<String> crateApiCircleManagerFfiUnmadeRemovalMembers({
+  Future<List<String>> crateApiCircleManagerFfiUnmadeRemovalMembers({
     required CircleManagerFfi that,
     required List<int> mlsGroupId,
   });
@@ -541,6 +515,8 @@ abstract class RustLibApi extends BaseApi {
 
   bool crateApiLiveSyncFfiIsRunning({required LiveSyncFfi that});
 
+  void crateApiLiveSyncFfiLeaveFront({required LiveSyncFfi that});
+
   LiveLifecycleFfi crateApiLiveSyncFfiLifecycle({required LiveSyncFfi that});
 
   Stream<FfiRelayEvent> crateApiLiveSyncFfiLiveEvents({
@@ -552,17 +528,17 @@ abstract class RustLibApi extends BaseApi {
     required String ownPubkeyHex,
   });
 
-  Future<void> crateApiLiveSyncFfiOpenBackgroundBurst({
-    required LiveSyncFfi that,
-  });
-
   Future<BurstOpenFfi> crateApiLiveSyncFfiOpenBackgroundBurstWithin({
     required LiveSyncFfi that,
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   });
 
   Future<void> crateApiLiveSyncFfiPauseSubscriptions({
     required LiveSyncFfi that,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<int> crateApiLiveSyncFfiPoolSubscriptionCount({
@@ -579,14 +555,24 @@ abstract class RustLibApi extends BaseApi {
     required bool foreground,
   });
 
+  Future<void> crateApiLiveSyncFfiRunBurstMaintenance({
+    required LiveSyncFfi that,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
+  });
+
   Future<void> crateApiLiveSyncFfiSettleBeforePause({
     required LiveSyncFfi that,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<void> crateApiLiveSyncFfiStartSession({
     required LiveSyncFfi that,
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<void> crateApiLiveSyncFfiStartSessionIntoBurst({
@@ -594,6 +580,8 @@ abstract class RustLibApi extends BaseApi {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   });
 
   Future<void> crateApiLiveSyncFfiStopSession({required LiveSyncFfi that});
@@ -717,6 +705,10 @@ abstract class RustLibApi extends BaseApi {
     required bool foreground,
   });
 
+  BigInt crateApiRelayManagerFfiBackgroundSendsEpoch({
+    required RelayManagerFfi that,
+  });
+
   Future<RecoveryCauseFfi?> crateApiRelayManagerFfiCircleRecovery({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
@@ -727,7 +719,6 @@ abstract class RustLibApi extends BaseApi {
   Future<CircleCreationOutcomeFfi> crateApiRelayManagerFfiCreateCircleDriven({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     String? description,
@@ -739,6 +730,10 @@ abstract class RustLibApi extends BaseApi {
   Future<void> crateApiRelayManagerFfiDisconnectRelay({
     required RelayManagerFfi that,
     required String url,
+  });
+
+  void crateApiRelayManagerFfiEndBackgroundSends({
+    required RelayManagerFfi that,
   });
 
   Future<List<String>> crateApiRelayManagerFfiFetchGiftWraps({
@@ -785,19 +780,19 @@ abstract class RustLibApi extends BaseApi {
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<LeaveOutcomeFfi> crateApiRelayManagerFfiLeaveDriven({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   });
 
   Future<KpMaintenanceOutcomeFfi> crateApiRelayManagerFfiMaintainKeyPackage({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   });
 
   Future<RelayListMaintenanceOutcomeFfi>
@@ -806,6 +801,7 @@ abstract class RustLibApi extends BaseApi {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<RelayManagerFfi> crateApiRelayManagerFfiNewInstance();
@@ -818,14 +814,7 @@ abstract class RustLibApi extends BaseApi {
 
   Future<LocationPublishFfi> crateApiRelayManagerFfiPublishLocationDriven({
     required RelayManagerFfi that,
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
-  });
-
-  Future<ReinviteDrivenFfi> crateApiRelayManagerFfiReinviteDriven({
-    required RelayManagerFfi that,
-    required CircleManagerFfi circle,
-    required bool foreground,
   });
 
   Future<EvolutionOutcomeFfi> crateApiRelayManagerFfiRemoveMembersDriven({
@@ -847,6 +836,7 @@ abstract class RustLibApi extends BaseApi {
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<LeaveOutcomeFfi> crateApiRelayManagerFfiResumeLeaveDriven({
@@ -854,18 +844,22 @@ abstract class RustLibApi extends BaseApi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<CatchupResultFfi> crateApiRelayManagerFfiRunCatchupAllCircles({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required BackgroundSendsFfi sends,
   });
 
   Future<CatchupResultFfi> crateApiRelayManagerFfiRunRefusedRefetch({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   });
 
   Future<SealOutcomeFfi> crateApiRelayManagerFfiSealLocationDriven({
@@ -874,6 +868,7 @@ abstract class RustLibApi extends BaseApi {
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
+    required BigInt sendsEpoch,
   });
 
   Future<EvolutionOutcomeFfi> crateApiRelayManagerFfiSelfDemoteDriven({
@@ -904,8 +899,6 @@ abstract class RustLibApi extends BaseApi {
   Future<CircleNamesPreviewFfi> crateApiCircleNamesPreview({
     required String dataDir,
   });
-
-  Future<ConvergenceSweepFfi> crateApiConvergenceSweepFfiDefault();
 
   List<String> crateApiDefaultRelays();
 
@@ -1140,44 +1133,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateApiCircleManagerFfiAbandonCircleLocalOnly({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            that,
-            serializer,
-          );
-          sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 2,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiCircleManagerFfiAbandonCircleLocalOnlyConstMeta,
-        argValues: [that, mlsGroupId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiCircleManagerFfiAbandonCircleLocalOnlyConstMeta =>
-      const TaskConstMeta(
-        debugName: "CircleManagerFfi_abandon_circle_local_only",
-        argNames: ["that", "mlsGroupId"],
-      );
-
-  @override
   Future<AcceptInvitationOutcomeFfi> crateApiCircleManagerFfiAcceptInvitation({
     required CircleManagerFfi that,
     required List<int> giftWrapId,
@@ -1194,7 +1149,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 3,
+            funcId: 2,
             port: port_,
           );
         },
@@ -1216,13 +1171,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  bool crateApiCircleManagerFfiAcknowledgeShownNotice({
+  Future<bool> crateApiCircleManagerFfiAcknowledgeShownNotice({
     required CircleManagerFfi that,
     required ChangeNoticeFfi notice,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
             that,
@@ -1232,11 +1187,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             notice,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 4)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 3,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
-          decodeErrorData: null,
+          decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiCircleManagerFfiAcknowledgeShownNoticeConstMeta,
         argValues: [that, notice],
@@ -1270,7 +1230,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 5,
+            funcId: 4,
             port: port_,
           );
         },
@@ -1310,7 +1270,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 6,
+            funcId: 5,
             port: port_,
           );
         },
@@ -1352,7 +1312,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 7,
+            funcId: 6,
             port: port_,
           );
         },
@@ -1392,7 +1352,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 8,
+            funcId: 7,
             port: port_,
           );
         },
@@ -1414,20 +1374,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  ChangeNoticeFfi crateApiCircleManagerFfiChangeNotice({
+  Future<ChangeNoticeFfi> crateApiCircleManagerFfiChangeNotice({
     required CircleManagerFfi that,
     required List<int> mlsGroupId,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
             that,
             serializer,
           );
           sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 8,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -1466,7 +1431,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 10,
+            funcId: 9,
             port: port_,
           );
         },
@@ -1504,7 +1469,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 10,
             port: port_,
           );
         },
@@ -1540,7 +1505,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 12,
+            funcId: 11,
             port: port_,
           );
         },
@@ -1559,44 +1524,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "CircleManagerFfi_circle_selection",
         argNames: ["that"],
-      );
-
-  @override
-  Future<void> crateApiCircleManagerFfiCompleteLeave({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            that,
-            serializer,
-          );
-          sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 13,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiCircleManagerFfiCompleteLeaveConstMeta,
-        argValues: [that, mlsGroupId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiCircleManagerFfiCompleteLeaveConstMeta =>
-      const TaskConstMeta(
-        debugName: "CircleManagerFfi_complete_leave",
-        argNames: ["that", "mlsGroupId"],
       );
 
   @override
@@ -1619,7 +1546,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 14,
+            funcId: 12,
             port: port_,
           );
         },
@@ -1657,7 +1584,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 15,
+            funcId: 13,
             port: port_,
           );
         },
@@ -1695,7 +1622,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 16,
+            funcId: 14,
             port: port_,
           );
         },
@@ -1733,7 +1660,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 17,
+            funcId: 15,
             port: port_,
           );
         },
@@ -1771,7 +1698,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 18,
+            funcId: 16,
             port: port_,
           );
         },
@@ -1809,7 +1736,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 19,
+            funcId: 17,
             port: port_,
           );
         },
@@ -1847,7 +1774,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 20,
+            funcId: 18,
             port: port_,
           );
         },
@@ -1885,7 +1812,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 21,
+            funcId: 19,
             port: port_,
           );
         },
@@ -1923,7 +1850,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 22,
+            funcId: 20,
             port: port_,
           );
         },
@@ -1961,7 +1888,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 23,
+            funcId: 21,
             port: port_,
           );
         },
@@ -2001,7 +1928,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 24,
+            funcId: 22,
             port: port_,
           );
         },
@@ -2041,7 +1968,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 25,
+            funcId: 23,
             port: port_,
           );
         },
@@ -2077,7 +2004,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 26,
+            funcId: 24,
             port: port_,
           );
         },
@@ -2115,7 +2042,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 25,
             port: port_,
           );
         },
@@ -2153,7 +2080,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 26,
             port: port_,
           );
         },
@@ -2191,7 +2118,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 29,
+            funcId: 27,
             port: port_,
           );
         },
@@ -2227,7 +2154,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 30,
+            funcId: 28,
             port: port_,
           );
         },
@@ -2265,7 +2192,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 31,
+            funcId: 29,
             port: port_,
           );
         },
@@ -2303,7 +2230,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 32,
+            funcId: 30,
             port: port_,
           );
         },
@@ -2339,7 +2266,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 33,
+            funcId: 31,
             port: port_,
           );
         },
@@ -2377,7 +2304,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 34,
+            funcId: 32,
             port: port_,
           );
         },
@@ -2415,7 +2342,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 35,
+            funcId: 33,
             port: port_,
           );
         },
@@ -2453,7 +2380,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 36,
+            funcId: 34,
             port: port_,
           );
         },
@@ -2489,7 +2416,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 37,
+            funcId: 35,
             port: port_,
           );
         },
@@ -2527,7 +2454,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 38,
+            funcId: 36,
             port: port_,
           );
         },
@@ -2565,7 +2492,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 39,
+            funcId: 37,
             port: port_,
           );
         },
@@ -2600,14 +2527,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 40,
+            funcId: 38,
             port: port_,
           );
         },
         codec: SseCodec(
           decodeSuccessData:
               sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi,
-          decodeErrorData: sse_decode_String,
+          decodeErrorData: sse_decode_open_failure_ffi,
         ),
         constMeta: kCrateApiCircleManagerFfiNewConstMeta,
         argValues: [dataDir, identitySecretBytes],
@@ -2641,7 +2568,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 41,
+            funcId: 39,
             port: port_,
           );
         },
@@ -2681,7 +2608,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 42,
+            funcId: 40,
             port: port_,
           );
         },
@@ -2719,7 +2646,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 43,
+            funcId: 41,
             port: port_,
           );
         },
@@ -2753,7 +2680,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 44)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 42)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_own_relay_board_ffi,
@@ -2770,46 +2697,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "CircleManagerFfi_own_relay_board",
         argNames: ["that"],
-      );
-
-  @override
-  Future<LeavePlanFfi> crateApiCircleManagerFfiPlanLeave({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
-    required String selfPubkeyHex,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            that,
-            serializer,
-          );
-          sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
-          sse_encode_String(selfPubkeyHex, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 45,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_leave_plan_ffi,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiCircleManagerFfiPlanLeaveConstMeta,
-        argValues: [that, mlsGroupId, selfPubkeyHex],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiCircleManagerFfiPlanLeaveConstMeta =>
-      const TaskConstMeta(
-        debugName: "CircleManagerFfi_plan_leave",
-        argNames: ["that", "mlsGroupId", "selfPubkeyHex"],
       );
 
   @override
@@ -2832,7 +2719,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 46,
+            funcId: 43,
             port: port_,
           );
         },
@@ -2870,7 +2757,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 47,
+            funcId: 44,
             port: port_,
           );
         },
@@ -2906,7 +2793,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 48,
+            funcId: 45,
             port: port_,
           );
         },
@@ -2928,44 +2815,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<String?> crateApiCircleManagerFfiProposeLeave({
-    required CircleManagerFfi that,
-    required List<int> mlsGroupId,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            that,
-            serializer,
-          );
-          sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 49,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_opt_String,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiCircleManagerFfiProposeLeaveConstMeta,
-        argValues: [that, mlsGroupId],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiCircleManagerFfiProposeLeaveConstMeta =>
-      const TaskConstMeta(
-        debugName: "CircleManagerFfi_propose_leave",
-        argNames: ["that", "mlsGroupId"],
-      );
-
-  @override
   Future<int> crateApiCircleManagerFfiPruneExpiredLastKnown({
     required CircleManagerFfi that,
     required PlatformInt64 nowUnixSecs,
@@ -2982,7 +2831,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 50,
+            funcId: 46,
             port: port_,
           );
         },
@@ -3020,7 +2869,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 51,
+            funcId: 47,
             port: port_,
           );
         },
@@ -3059,7 +2908,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 52,
+            funcId: 48,
             port: port_,
           );
         },
@@ -3097,7 +2946,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 53,
+            funcId: 49,
             port: port_,
           );
         },
@@ -3142,7 +2991,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 54,
+            funcId: 50,
             port: port_,
           );
         },
@@ -3188,7 +3037,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 55,
+            funcId: 51,
             port: port_,
           );
         },
@@ -3227,7 +3076,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 56,
+            funcId: 52,
             port: port_,
           );
         },
@@ -3265,7 +3114,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 57,
+            funcId: 53,
             port: port_,
           );
         },
@@ -3305,7 +3154,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 58,
+            funcId: 54,
             port: port_,
           );
         },
@@ -3341,7 +3190,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 59,
+            funcId: 55,
             port: port_,
           );
         },
@@ -3381,7 +3230,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 60,
+            funcId: 56,
             port: port_,
           );
         },
@@ -3417,7 +3266,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 61,
+            funcId: 57,
             port: port_,
           );
         },
@@ -3457,7 +3306,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 62,
+            funcId: 58,
             port: port_,
           );
         },
@@ -3493,7 +3342,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 59,
             port: port_,
           );
         },
@@ -3533,7 +3382,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 60,
             port: port_,
           );
         },
@@ -3571,7 +3420,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 65,
+            funcId: 61,
             port: port_,
           );
         },
@@ -3611,7 +3460,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 66,
+            funcId: 62,
             port: port_,
           );
         },
@@ -3650,7 +3499,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 67,
+            funcId: 63,
             port: port_,
           );
         },
@@ -3687,7 +3536,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 68,
+            funcId: 64,
             port: port_,
           );
         },
@@ -3722,7 +3571,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 69)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 65)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_session_open_timing_ffi,
@@ -3758,7 +3607,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 70,
+            funcId: 66,
             port: port_,
           );
         },
@@ -3800,7 +3649,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 71,
+            funcId: 67,
             port: port_,
           );
         },
@@ -3837,7 +3686,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_String(pubkeyHex, serializer);
           sse_encode_opt_String(nickname, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 72)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 68)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -3875,7 +3724,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 73,
+            funcId: 69,
             port: port_,
           );
         },
@@ -3912,7 +3761,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_list_prim_u_8_loose(identitySecretBytes, serializer);
           sse_encode_list_String(eventIds, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 74)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 70)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -3951,7 +3800,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 75,
+            funcId: 71,
             port: port_,
           );
         },
@@ -3992,7 +3841,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 76,
+            funcId: 72,
             port: port_,
           );
         },
@@ -4014,44 +3863,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<ConvergenceSweepFfi> crateApiCircleManagerFfiSweepUnresolvableInputs({
-    required CircleManagerFfi that,
-    required BigInt nowSecs,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            that,
-            serializer,
-          );
-          sse_encode_u_64(nowSecs, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 77,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_convergence_sweep_ffi,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiCircleManagerFfiSweepUnresolvableInputsConstMeta,
-        argValues: [that, nowSecs],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiCircleManagerFfiSweepUnresolvableInputsConstMeta =>
-      const TaskConstMeta(
-        debugName: "CircleManagerFfi_sweep_unresolvable_inputs",
-        argNames: ["that", "nowSecs"],
-      );
-
-  @override
   Future<ProfileSyncResultFfi> crateApiCircleManagerFfiSyncMyProfile({
     required CircleManagerFfi that,
     Uint8List? identitySecretBytes,
@@ -4068,7 +3879,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 78,
+            funcId: 73,
             port: port_,
           );
         },
@@ -4090,20 +3901,25 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  List<String> crateApiCircleManagerFfiUnmadeRemovalMembers({
+  Future<List<String>> crateApiCircleManagerFfiUnmadeRemovalMembers({
     required CircleManagerFfi that,
     required List<int> mlsGroupId,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
             that,
             serializer,
           );
           sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 79)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 74,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_String,
@@ -4139,7 +3955,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 80,
+            funcId: 75,
             port: port_,
           );
         },
@@ -4175,7 +3991,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 81,
+            funcId: 76,
             port: port_,
           );
         },
@@ -4214,7 +4030,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 82,
+            funcId: 77,
             port: port_,
           );
         },
@@ -4244,7 +4060,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 83,
+            funcId: 78,
             port: port_,
           );
         },
@@ -4275,7 +4091,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 84)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 79)!;
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -4308,7 +4124,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 85,
+            funcId: 80,
             port: port_,
           );
         },
@@ -4339,7 +4155,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 86)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 81)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -4367,7 +4183,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 87,
+            funcId: 82,
             port: port_,
           );
         },
@@ -4403,7 +4219,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             settings,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 88)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 83)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -4438,7 +4254,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_f_64(latitude, serializer);
           sse_encode_f_64(longitude, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 89)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 84)!;
         },
         codec: SseCodec(
           decodeSuccessData:
@@ -4475,7 +4291,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 90,
+            funcId: 85,
             port: port_,
           );
         },
@@ -4505,7 +4321,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 91,
+            funcId: 86,
             port: port_,
           );
         },
@@ -4541,7 +4357,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 92,
+            funcId: 87,
             port: port_,
           );
         },
@@ -4572,7 +4388,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 93)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 88)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -4601,7 +4417,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 94)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 89)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bool,
@@ -4621,6 +4437,35 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  void crateApiLiveSyncFfiLeaveFront({required LiveSyncFfi that}) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveSyncFfi(
+            that,
+            serializer,
+          );
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 90)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiLiveSyncFfiLeaveFrontConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLiveSyncFfiLeaveFrontConstMeta =>
+      const TaskConstMeta(
+        debugName: "LiveSyncFfi_leave_front",
+        argNames: ["that"],
+      );
+
+  @override
   LiveLifecycleFfi crateApiLiveSyncFfiLifecycle({required LiveSyncFfi that}) {
     return handler.executeSync(
       SyncTask(
@@ -4630,7 +4475,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 95)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 91)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_live_lifecycle_ffi,
@@ -4667,7 +4512,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             pdeCallFfi(
               generalizedFrbRustBinding,
               serializer,
-              funcId: 96,
+              funcId: 92,
               port: port_,
             );
           },
@@ -4707,7 +4552,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 97,
+            funcId: 93,
             port: port_,
           );
         },
@@ -4730,45 +4575,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateApiLiveSyncFfiOpenBackgroundBurst({
-    required LiveSyncFfi that,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveSyncFfi(
-            that,
-            serializer,
-          );
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 98,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_unit,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiLiveSyncFfiOpenBackgroundBurstConstMeta,
-        argValues: [that],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiLiveSyncFfiOpenBackgroundBurstConstMeta =>
-      const TaskConstMeta(
-        debugName: "LiveSyncFfi_open_background_burst",
-        argNames: ["that"],
-      );
-
-  @override
   Future<BurstOpenFfi> crateApiLiveSyncFfiOpenBackgroundBurstWithin({
     required LiveSyncFfi that,
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -4779,10 +4590,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_u_64(budgetMs, serializer);
+          sse_encode_bool(sendsPermitted, serializer);
+          sse_encode_u_64(sendsEpoch, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 99,
+            funcId: 94,
             port: port_,
           );
         },
@@ -4791,7 +4604,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiLiveSyncFfiOpenBackgroundBurstWithinConstMeta,
-        argValues: [that, budgetMs],
+        argValues: [that, budgetMs, sendsPermitted, sendsEpoch],
         apiImpl: this,
       ),
     );
@@ -4800,12 +4613,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiLiveSyncFfiOpenBackgroundBurstWithinConstMeta =>
       const TaskConstMeta(
         debugName: "LiveSyncFfi_open_background_burst_within",
-        argNames: ["that", "budgetMs"],
+        argNames: ["that", "budgetMs", "sendsPermitted", "sendsEpoch"],
       );
 
   @override
   Future<void> crateApiLiveSyncFfiPauseSubscriptions({
     required LiveSyncFfi that,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -4815,10 +4630,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
+          sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 100,
+            funcId: 95,
             port: port_,
           );
         },
@@ -4827,7 +4647,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiLiveSyncFfiPauseSubscriptionsConstMeta,
-        argValues: [that],
+        argValues: [that, foreground, background],
         apiImpl: this,
       ),
     );
@@ -4836,7 +4656,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiLiveSyncFfiPauseSubscriptionsConstMeta =>
       const TaskConstMeta(
         debugName: "LiveSyncFfi_pause_subscriptions",
-        argNames: ["that"],
+        argNames: ["that", "foreground", "background"],
       );
 
   @override
@@ -4854,7 +4674,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 101,
+            funcId: 96,
             port: port_,
           );
         },
@@ -4892,7 +4712,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 102,
+            funcId: 97,
             port: port_,
           );
         },
@@ -4930,7 +4750,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 103,
+            funcId: 98,
             port: port_,
           );
         },
@@ -4952,8 +4772,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
-  Future<void> crateApiLiveSyncFfiSettleBeforePause({
+  Future<void> crateApiLiveSyncFfiRunBurstMaintenance({
     required LiveSyncFfi that,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -4963,10 +4785,55 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
+          sse_encode_bool(sendsPermitted, serializer);
+          sse_encode_u_64(sendsEpoch, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 104,
+            funcId: 99,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiLiveSyncFfiRunBurstMaintenanceConstMeta,
+        argValues: [that, sendsPermitted, sendsEpoch],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLiveSyncFfiRunBurstMaintenanceConstMeta =>
+      const TaskConstMeta(
+        debugName: "LiveSyncFfi_run_burst_maintenance",
+        argNames: ["that", "sendsPermitted", "sendsEpoch"],
+      );
+
+  @override
+  Future<void> crateApiLiveSyncFfiSettleBeforePause({
+    required LiveSyncFfi that,
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerLiveSyncFfi(
+            that,
+            serializer,
+          );
+          sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 100,
             port: port_,
           );
         },
@@ -4975,7 +4842,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiLiveSyncFfiSettleBeforePauseConstMeta,
-        argValues: [that],
+        argValues: [that, foreground, background],
         apiImpl: this,
       ),
     );
@@ -4984,7 +4851,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiLiveSyncFfiSettleBeforePauseConstMeta =>
       const TaskConstMeta(
         debugName: "LiveSyncFfi_settle_before_pause",
-        argNames: ["that"],
+        argNames: ["that", "foreground", "background"],
       );
 
   @override
@@ -4992,6 +4859,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required LiveSyncFfi that,
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -5003,10 +4872,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_list_ffi_group_spec(groups, serializer);
           sse_encode_list_String(inboxRelays, serializer);
+          sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 105,
+            funcId: 101,
             port: port_,
           );
         },
@@ -5015,7 +4889,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiLiveSyncFfiStartSessionConstMeta,
-        argValues: [that, groups, inboxRelays],
+        argValues: [that, groups, inboxRelays, foreground, background],
         apiImpl: this,
       ),
     );
@@ -5024,7 +4898,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiLiveSyncFfiStartSessionConstMeta =>
       const TaskConstMeta(
         debugName: "LiveSyncFfi_start_session",
-        argNames: ["that", "groups", "inboxRelays"],
+        argNames: ["that", "groups", "inboxRelays", "foreground", "background"],
       );
 
   @override
@@ -5033,6 +4907,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -5045,10 +4921,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_list_ffi_group_spec(groups, serializer);
           sse_encode_list_String(inboxRelays, serializer);
           sse_encode_u_64(budgetMs, serializer);
+          sse_encode_bool(sendsPermitted, serializer);
+          sse_encode_u_64(sendsEpoch, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 106,
+            funcId: 102,
             port: port_,
           );
         },
@@ -5057,7 +4935,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiLiveSyncFfiStartSessionIntoBurstConstMeta,
-        argValues: [that, groups, inboxRelays, budgetMs],
+        argValues: [
+          that,
+          groups,
+          inboxRelays,
+          budgetMs,
+          sendsPermitted,
+          sendsEpoch,
+        ],
         apiImpl: this,
       ),
     );
@@ -5066,7 +4951,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiLiveSyncFfiStartSessionIntoBurstConstMeta =>
       const TaskConstMeta(
         debugName: "LiveSyncFfi_start_session_into_burst",
-        argNames: ["that", "groups", "inboxRelays", "budgetMs"],
+        argNames: [
+          "that",
+          "groups",
+          "inboxRelays",
+          "budgetMs",
+          "sendsPermitted",
+          "sendsEpoch",
+        ],
       );
 
   @override
@@ -5082,7 +4974,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 107,
+            funcId: 103,
             port: port_,
           );
         },
@@ -5120,7 +5012,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 108,
+            funcId: 104,
             port: port_,
           );
         },
@@ -5158,7 +5050,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 109,
+            funcId: 105,
             port: port_,
           );
         },
@@ -5194,7 +5086,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 110,
+            funcId: 106,
             port: port_,
           );
         },
@@ -5224,7 +5116,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 111,
+            funcId: 107,
             port: port_,
           );
         },
@@ -5263,7 +5155,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 112,
+            funcId: 108,
           )!;
         },
         codec: SseCodec(
@@ -5294,7 +5186,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 113,
+            funcId: 109,
           )!;
         },
         codec: SseCodec(
@@ -5329,7 +5221,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 114,
+            funcId: 110,
           )!;
         },
         codec: SseCodec(
@@ -5364,7 +5256,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 115,
+            funcId: 111,
           )!;
         },
         codec: SseCodec(
@@ -5397,7 +5289,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 116,
+            funcId: 112,
           )!;
         },
         codec: SseCodec(
@@ -5430,7 +5322,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 117,
+            funcId: 113,
           )!;
         },
         codec: SseCodec(
@@ -5463,7 +5355,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 118,
+            funcId: 114,
           )!;
         },
         codec: SseCodec(
@@ -5496,7 +5388,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 119,
+            funcId: 115,
           )!;
         },
         codec: SseCodec(
@@ -5531,7 +5423,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 120,
+            funcId: 116,
           )!;
         },
         codec: SseCodec(
@@ -5563,7 +5455,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 121,
+            funcId: 117,
             port: port_,
           );
         },
@@ -5600,7 +5492,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 122,
+            funcId: 118,
           )!;
         },
         codec: SseCodec(
@@ -5635,7 +5527,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 123,
+            funcId: 119,
             port: port_,
           );
         },
@@ -5671,7 +5563,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 124,
+            funcId: 120,
             port: port_,
           );
         },
@@ -5701,7 +5593,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 125,
+            funcId: 121,
             port: port_,
           );
         },
@@ -5738,7 +5630,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 126,
+            funcId: 122,
             port: port_,
           );
         },
@@ -5774,7 +5666,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 127,
+            funcId: 123,
             port: port_,
           );
         },
@@ -5810,7 +5702,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 128,
+            funcId: 124,
           )!;
         },
         codec: SseCodec(
@@ -5845,7 +5737,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 129,
+            funcId: 125,
             port: port_,
           );
         },
@@ -5881,7 +5773,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 130,
+            funcId: 126,
           )!;
         },
         codec: SseCodec(
@@ -5918,7 +5810,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 131,
+            funcId: 127,
             port: port_,
           );
         },
@@ -5956,7 +5848,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 132,
+            funcId: 128,
             port: port_,
           );
         },
@@ -5986,7 +5878,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 133,
+            funcId: 129,
             port: port_,
           );
         },
@@ -6020,7 +5912,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 134,
+            funcId: 130,
           )!;
         },
         codec: SseCodec(
@@ -6057,7 +5949,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 135,
+            funcId: 131,
             port: port_,
           );
         },
@@ -6104,7 +5996,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 136,
+            funcId: 132,
             port: port_,
           );
         },
@@ -6151,7 +6043,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 137,
+            funcId: 133,
             port: port_,
           );
         },
@@ -6170,6 +6062,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "RelayManagerFfi_admin_handoff_driven",
         argNames: ["that", "circle", "mlsGroupId", "successor", "foreground"],
+      );
+
+  @override
+  BigInt crateApiRelayManagerFfiBackgroundSendsEpoch({
+    required RelayManagerFfi that,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRelayManagerFfi(
+            that,
+            serializer,
+          );
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 134,
+          )!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_64,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiRelayManagerFfiBackgroundSendsEpochConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRelayManagerFfiBackgroundSendsEpochConstMeta =>
+      const TaskConstMeta(
+        debugName: "RelayManagerFfi_background_sends_epoch",
+        argNames: ["that"],
       );
 
   @override
@@ -6196,7 +6123,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 138,
+            funcId: 135,
             port: port_,
           );
         },
@@ -6221,7 +6148,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Future<CircleCreationOutcomeFfi> crateApiRelayManagerFfiCreateCircleDriven({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     String? description,
@@ -6241,7 +6167,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             circle,
             serializer,
           );
-          sse_encode_list_prim_u_8_loose(identitySecretBytes, serializer);
           sse_encode_list_member_key_package_ffi(members, serializer);
           sse_encode_String(name, serializer);
           sse_encode_opt_String(description, serializer);
@@ -6251,7 +6176,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 139,
+            funcId: 136,
             port: port_,
           );
         },
@@ -6263,7 +6188,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         argValues: [
           that,
           circle,
-          identitySecretBytes,
           members,
           name,
           description,
@@ -6282,7 +6206,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
         argNames: [
           "that",
           "circle",
-          "identitySecretBytes",
           "members",
           "name",
           "description",
@@ -6309,7 +6232,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 140,
+            funcId: 137,
             port: port_,
           );
         },
@@ -6328,6 +6251,41 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(
         debugName: "RelayManagerFfi_disconnect_relay",
         argNames: ["that", "url"],
+      );
+
+  @override
+  void crateApiRelayManagerFfiEndBackgroundSends({
+    required RelayManagerFfi that,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRelayManagerFfi(
+            that,
+            serializer,
+          );
+          return pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 138,
+          )!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiRelayManagerFfiEndBackgroundSendsConstMeta,
+        argValues: [that],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRelayManagerFfiEndBackgroundSendsConstMeta =>
+      const TaskConstMeta(
+        debugName: "RelayManagerFfi_end_background_sends",
+        argNames: ["that"],
       );
 
   @override
@@ -6354,7 +6312,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 141,
+            funcId: 139,
             port: port_,
           );
         },
@@ -6400,7 +6358,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 142,
+            funcId: 140,
             port: port_,
           );
         },
@@ -6444,7 +6402,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 143,
+            funcId: 141,
             port: port_,
           );
         },
@@ -6489,7 +6447,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 144,
+            funcId: 142,
             port: port_,
           );
         },
@@ -6527,7 +6485,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 145,
+            funcId: 143,
             port: port_,
           );
         },
@@ -6563,7 +6521,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 146,
+            funcId: 144,
             port: port_,
           );
         },
@@ -6590,6 +6548,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -6605,10 +6564,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_String(eventJson, serializer);
           sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 147,
+            funcId: 145,
             port: port_,
           );
         },
@@ -6617,7 +6580,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiIngestDrivenConstMeta,
-        argValues: [that, circle, eventJson, foreground],
+        argValues: [that, circle, eventJson, foreground, background],
         apiImpl: this,
       ),
     );
@@ -6626,7 +6589,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiIngestDrivenConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_ingest_driven",
-        argNames: ["that", "circle", "eventJson", "foreground"],
+        argNames: ["that", "circle", "eventJson", "foreground", "background"],
       );
 
   @override
@@ -6634,7 +6597,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -6649,11 +6611,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
-          sse_encode_bool(foreground, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 148,
+            funcId: 146,
             port: port_,
           );
         },
@@ -6662,7 +6623,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiLeaveDrivenConstMeta,
-        argValues: [that, circle, mlsGroupId, foreground],
+        argValues: [that, circle, mlsGroupId],
         apiImpl: this,
       ),
     );
@@ -6671,58 +6632,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiLeaveDrivenConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_leave_driven",
-        argNames: ["that", "circle", "mlsGroupId", "foreground"],
+        argNames: ["that", "circle", "mlsGroupId"],
       );
 
   @override
   Future<KpMaintenanceOutcomeFfi> crateApiRelayManagerFfiMaintainKeyPackage({
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRelayManagerFfi(
-            that,
-            serializer,
-          );
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            circle,
-            serializer,
-          );
-          sse_encode_list_prim_u_8_loose(identitySecretBytes, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 149,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_kp_maintenance_outcome_ffi,
-          decodeErrorData: sse_decode_String,
-        ),
-        constMeta: kCrateApiRelayManagerFfiMaintainKeyPackageConstMeta,
-        argValues: [that, circle, identitySecretBytes],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiRelayManagerFfiMaintainKeyPackageConstMeta =>
-      const TaskConstMeta(
-        debugName: "RelayManagerFfi_maintain_key_package",
-        argNames: ["that", "circle", "identitySecretBytes"],
-      );
-
-  @override
-  Future<RelayListMaintenanceOutcomeFfi>
-  crateApiRelayManagerFfiMaintainRelayList({
-    required RelayManagerFfi that,
-    required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required bool foreground,
   }) {
     return handler.executeNormal(
@@ -6737,12 +6653,62 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             circle,
             serializer,
           );
-          sse_encode_list_prim_u_8_loose(identitySecretBytes, serializer);
           sse_encode_bool(foreground, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 150,
+            funcId: 147,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_kp_maintenance_outcome_ffi,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiRelayManagerFfiMaintainKeyPackageConstMeta,
+        argValues: [that, circle, foreground],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiRelayManagerFfiMaintainKeyPackageConstMeta =>
+      const TaskConstMeta(
+        debugName: "RelayManagerFfi_maintain_key_package",
+        argNames: ["that", "circle", "foreground"],
+      );
+
+  @override
+  Future<RelayListMaintenanceOutcomeFfi>
+  crateApiRelayManagerFfiMaintainRelayList({
+    required RelayManagerFfi that,
+    required CircleManagerFfi circle,
+    required List<int> identitySecretBytes,
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRelayManagerFfi(
+            that,
+            serializer,
+          );
+          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
+            circle,
+            serializer,
+          );
+          sse_encode_list_prim_u_8_loose(identitySecretBytes, serializer);
+          sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 148,
             port: port_,
           );
         },
@@ -6751,7 +6717,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiMaintainRelayListConstMeta,
-        argValues: [that, circle, identitySecretBytes, foreground],
+        argValues: [that, circle, identitySecretBytes, foreground, background],
         apiImpl: this,
       ),
     );
@@ -6760,7 +6726,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiMaintainRelayListConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_maintain_relay_list",
-        argNames: ["that", "circle", "identitySecretBytes", "foreground"],
+        argNames: [
+          "that",
+          "circle",
+          "identitySecretBytes",
+          "foreground",
+          "background",
+        ],
       );
 
   @override
@@ -6772,7 +6744,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 151,
+            funcId: 149,
             port: port_,
           );
         },
@@ -6813,7 +6785,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 152,
+            funcId: 150,
             port: port_,
           );
         },
@@ -6837,7 +6809,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   @override
   Future<LocationPublishFfi> crateApiRelayManagerFfiPublishLocationDriven({
     required RelayManagerFfi that,
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
   }) {
     return handler.executeNormal(
@@ -6848,10 +6819,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             that,
             serializer,
           );
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            circle,
-            serializer,
-          );
           sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSealedLocationFfi(
             sealed,
             serializer,
@@ -6859,7 +6826,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 153,
+            funcId: 151,
             port: port_,
           );
         },
@@ -6868,7 +6835,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: null,
         ),
         constMeta: kCrateApiRelayManagerFfiPublishLocationDrivenConstMeta,
-        argValues: [that, circle, sealed],
+        argValues: [that, sealed],
         apiImpl: this,
       ),
     );
@@ -6877,50 +6844,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiPublishLocationDrivenConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_publish_location_driven",
-        argNames: ["that", "circle", "sealed"],
-      );
-
-  @override
-  Future<ReinviteDrivenFfi> crateApiRelayManagerFfiReinviteDriven({
-    required RelayManagerFfi that,
-    required CircleManagerFfi circle,
-    required bool foreground,
-  }) {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerRelayManagerFfi(
-            that,
-            serializer,
-          );
-          sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerCircleManagerFfi(
-            circle,
-            serializer,
-          );
-          sse_encode_bool(foreground, serializer);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 154,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_reinvite_driven_ffi,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiRelayManagerFfiReinviteDrivenConstMeta,
-        argValues: [that, circle, foreground],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiRelayManagerFfiReinviteDrivenConstMeta =>
-      const TaskConstMeta(
-        debugName: "RelayManagerFfi_reinvite_driven",
-        argNames: ["that", "circle", "foreground"],
+        argNames: ["that", "sealed"],
       );
 
   @override
@@ -6949,7 +6873,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 155,
+            funcId: 152,
             port: port_,
           );
         },
@@ -7000,7 +6924,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 156,
+            funcId: 153,
             port: port_,
           );
         },
@@ -7026,6 +6950,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -7040,10 +6965,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 157,
+            funcId: 154,
             port: port_,
           );
         },
@@ -7052,7 +6981,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: null,
         ),
         constMeta: kCrateApiRelayManagerFfiResumeDrivenConstMeta,
-        argValues: [that, circle, foreground],
+        argValues: [that, circle, foreground, background],
         apiImpl: this,
       ),
     );
@@ -7061,7 +6990,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiResumeDrivenConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_resume_driven",
-        argNames: ["that", "circle", "foreground"],
+        argNames: ["that", "circle", "foreground", "background"],
       );
 
   @override
@@ -7070,6 +6999,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -7085,10 +7015,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           );
           sse_encode_list_prim_u_8_loose(mlsGroupId, serializer);
           sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 158,
+            funcId: 155,
             port: port_,
           );
         },
@@ -7097,7 +7031,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiResumeLeaveDrivenConstMeta,
-        argValues: [that, circle, mlsGroupId, foreground],
+        argValues: [that, circle, mlsGroupId, foreground, background],
         apiImpl: this,
       ),
     );
@@ -7106,7 +7040,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiResumeLeaveDrivenConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_resume_leave_driven",
-        argNames: ["that", "circle", "mlsGroupId", "foreground"],
+        argNames: ["that", "circle", "mlsGroupId", "foreground", "background"],
       );
 
   @override
@@ -7114,6 +7048,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required BackgroundSendsFfi sends,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -7128,10 +7063,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_u_64(maxDurationSecs, serializer);
+          sse_encode_box_autoadd_background_sends_ffi(sends, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 159,
+            funcId: 156,
             port: port_,
           );
         },
@@ -7140,7 +7076,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiRunCatchupAllCirclesConstMeta,
-        argValues: [that, circle, maxDurationSecs],
+        argValues: [that, circle, maxDurationSecs, sends],
         apiImpl: this,
       ),
     );
@@ -7149,7 +7085,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiRunCatchupAllCirclesConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_run_catchup_all_circles",
-        argNames: ["that", "circle", "maxDurationSecs"],
+        argNames: ["that", "circle", "maxDurationSecs", "sends"],
       );
 
   @override
@@ -7157,6 +7093,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required RelayManagerFfi that,
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -7171,10 +7109,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_u_64(maxDurationSecs, serializer);
+          sse_encode_bool(foreground, serializer);
+          sse_encode_opt_box_autoadd_background_sends_ffi(
+            background,
+            serializer,
+          );
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 160,
+            funcId: 157,
             port: port_,
           );
         },
@@ -7183,7 +7126,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiRunRefusedRefetchConstMeta,
-        argValues: [that, circle, maxDurationSecs],
+        argValues: [that, circle, maxDurationSecs, foreground, background],
         apiImpl: this,
       ),
     );
@@ -7192,7 +7135,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiRunRefusedRefetchConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_run_refused_refetch",
-        argNames: ["that", "circle", "maxDurationSecs"],
+        argNames: [
+          "that",
+          "circle",
+          "maxDurationSecs",
+          "foreground",
+          "background",
+        ],
       );
 
   @override
@@ -7202,6 +7151,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
+    required BigInt sendsEpoch,
   }) {
     return handler.executeNormal(
       NormalTask(
@@ -7221,10 +7171,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             serializer,
           );
           sse_encode_bool(foreground, serializer);
+          sse_encode_u_64(sendsEpoch, serializer);
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 161,
+            funcId: 158,
             port: port_,
           );
         },
@@ -7233,7 +7184,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           decodeErrorData: sse_decode_String,
         ),
         constMeta: kCrateApiRelayManagerFfiSealLocationDrivenConstMeta,
-        argValues: [that, circle, mlsGroupId, location, foreground],
+        argValues: [that, circle, mlsGroupId, location, foreground, sendsEpoch],
         apiImpl: this,
       ),
     );
@@ -7242,7 +7193,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   TaskConstMeta get kCrateApiRelayManagerFfiSealLocationDrivenConstMeta =>
       const TaskConstMeta(
         debugName: "RelayManagerFfi_seal_location_driven",
-        argNames: ["that", "circle", "mlsGroupId", "location", "foreground"],
+        argNames: [
+          "that",
+          "circle",
+          "mlsGroupId",
+          "location",
+          "foreground",
+          "sendsEpoch",
+        ],
       );
 
   @override
@@ -7269,7 +7227,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 162,
+            funcId: 159,
             port: port_,
           );
         },
@@ -7305,7 +7263,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 163,
+            funcId: 160,
             port: port_,
           );
         },
@@ -7352,7 +7310,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 164,
+            funcId: 161,
             port: port_,
           );
         },
@@ -7383,7 +7341,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 165,
+            funcId: 162,
           )!;
         },
         codec: SseCodec(
@@ -7412,7 +7370,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 166,
+            funcId: 163,
           )!;
         },
         codec: SseCodec(
@@ -7441,7 +7399,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 167,
+            funcId: 164,
           )!;
         },
         codec: SseCodec(
@@ -7470,7 +7428,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 168,
+            funcId: 165,
             port: port_,
           );
         },
@@ -7500,7 +7458,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 169,
+            funcId: 166,
             port: port_,
           );
         },
@@ -7521,36 +7479,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
-  Future<ConvergenceSweepFfi> crateApiConvergenceSweepFfiDefault() {
-    return handler.executeNormal(
-      NormalTask(
-        callFfi: (port_) {
-          final serializer = SseSerializer(generalizedFrbRustBinding);
-          pdeCallFfi(
-            generalizedFrbRustBinding,
-            serializer,
-            funcId: 170,
-            port: port_,
-          );
-        },
-        codec: SseCodec(
-          decodeSuccessData: sse_decode_convergence_sweep_ffi,
-          decodeErrorData: null,
-        ),
-        constMeta: kCrateApiConvergenceSweepFfiDefaultConstMeta,
-        argValues: [],
-        apiImpl: this,
-      ),
-    );
-  }
-
-  TaskConstMeta get kCrateApiConvergenceSweepFfiDefaultConstMeta =>
-      const TaskConstMeta(
-        debugName: "convergence_sweep_ffi_default",
-        argNames: [],
-      );
-
-  @override
   List<String> crateApiDefaultRelays() {
     return handler.executeSync(
       SyncTask(
@@ -7559,7 +7487,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 171,
+            funcId: 167,
           )!;
         },
         codec: SseCodec(
@@ -7585,7 +7513,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 172,
+            funcId: 168,
           )!;
         },
         codec: SseCodec(
@@ -7612,7 +7540,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 173,
+            funcId: 169,
           )!;
         },
         codec: SseCodec(
@@ -7638,7 +7566,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 174,
+            funcId: 170,
             port: port_,
           );
         },
@@ -7668,7 +7596,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 175,
+            funcId: 171,
           )!;
         },
         codec: SseCodec(
@@ -7697,7 +7625,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 176,
+            funcId: 172,
             port: port_,
           );
         },
@@ -7724,7 +7652,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 177,
+            funcId: 173,
             port: port_,
           );
         },
@@ -7752,7 +7680,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 178,
+            funcId: 174,
             port: port_,
           );
         },
@@ -7784,7 +7712,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 179,
+            funcId: 175,
           )!;
         },
         codec: SseCodec(
@@ -7815,7 +7743,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 180,
+            funcId: 176,
             port: port_,
           );
         },
@@ -7850,7 +7778,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 181,
+            funcId: 177,
             port: port_,
           );
         },
@@ -7881,7 +7809,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 182,
+            funcId: 178,
             port: port_,
           );
         },
@@ -7910,7 +7838,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 183,
+            funcId: 179,
           )!;
         },
         codec: SseCodec(
@@ -7942,7 +7870,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 184,
+            funcId: 180,
           )!;
         },
         codec: SseCodec(
@@ -7972,7 +7900,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 185,
+            funcId: 181,
           )!;
         },
         codec: SseCodec(
@@ -8002,7 +7930,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 186,
+            funcId: 182,
           )!;
         },
         codec: SseCodec(
@@ -8032,7 +7960,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 187,
+            funcId: 183,
           )!;
         },
         codec: SseCodec(
@@ -8062,7 +7990,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 188,
+            funcId: 184,
           )!;
         },
         codec: SseCodec(
@@ -8092,7 +8020,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 189,
+            funcId: 185,
           )!;
         },
         codec: SseCodec(
@@ -8122,7 +8050,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 190,
+            funcId: 186,
           )!;
         },
         codec: SseCodec(
@@ -8152,7 +8080,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 191,
+            funcId: 187,
           )!;
         },
         codec: SseCodec(
@@ -8182,7 +8110,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           return pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 192,
+            funcId: 188,
           )!;
         },
         codec: SseCodec(
@@ -8218,7 +8146,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 193,
+            funcId: 189,
             port: port_,
           );
         },
@@ -8258,7 +8186,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 194,
+            funcId: 190,
             port: port_,
           );
         },
@@ -8288,7 +8216,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 195,
+            funcId: 191,
             port: port_,
           );
         },
@@ -8334,7 +8262,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 196,
+            funcId: 192,
             port: port_,
           );
         },
@@ -8400,7 +8328,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 197,
+            funcId: 193,
             port: port_,
           );
         },
@@ -8439,7 +8367,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 198,
+            funcId: 194,
             port: port_,
           );
         },
@@ -8466,7 +8394,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 199,
+            funcId: 195,
             port: port_,
           );
         },
@@ -8501,7 +8429,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 200,
+            funcId: 196,
             port: port_,
           );
         },
@@ -8532,7 +8460,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 201,
+            funcId: 197,
             port: port_,
           );
         },
@@ -8952,6 +8880,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BackgroundSendsFfi dco_decode_background_sends_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    return BackgroundSendsFfi(
+      permitted: dco_decode_bool(arr[0]),
+      windowMs: dco_decode_opt_box_autoadd_u_64(arr[1]),
+      epoch: dco_decode_u_64(arr[2]),
+    );
+  }
+
+  @protected
   BacklogOutcomeFfi dco_decode_backlog_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return BacklogOutcomeFfi.values[raw as int];
@@ -8978,6 +8919,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AcceptFailureFfi dco_decode_box_autoadd_accept_failure_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_accept_failure_ffi(raw);
+  }
+
+  @protected
+  BackgroundSendsFfi dco_decode_box_autoadd_background_sends_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return dco_decode_background_sends_ffi(raw);
   }
 
   @protected
@@ -9020,14 +8967,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dco_decode_device_clock_complaint_ffi(raw);
-  }
-
-  @protected
-  EvolutionOutcomeFfi dco_decode_box_autoadd_evolution_outcome_ffi(
-    dynamic raw,
-  ) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return dco_decode_evolution_outcome_ffi(raw);
   }
 
   @protected
@@ -9223,14 +9162,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   CircleCreationOutcomeFfi dco_decode_circle_creation_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return CircleCreationOutcomeFfi(
       circle: dco_decode_opt_box_autoadd_circle_ffi(arr[0]),
       refusal: dco_decode_opt_box_autoadd_refusal_ffi(arr[1]),
       welcomesSent: dco_decode_u_32(arr[2]),
       welcomesTotal: dco_decode_u_32(arr[3]),
       unsentRecipients: dco_decode_list_String(arr[4]),
+      reinviteOwed: dco_decode_bool(arr[5]),
+      welcomeTooLarge: dco_decode_bool(arr[6]),
     );
   }
 
@@ -9353,20 +9294,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  ConvergenceSweepFfi dco_decode_convergence_sweep_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 4)
-      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
-    return ConvergenceSweepFfi(
-      disposedMessages: dco_decode_u_32(arr[0]),
-      discardedIntents: dco_decode_u_32(arr[1]),
-      gatingRows: dco_decode_u_32(arr[2]),
-      settled: dco_decode_bool(arr[3]),
-    );
-  }
-
-  @protected
   DecryptedLocationFfi dco_decode_decrypted_location_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -9411,20 +9338,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   EvolutionOutcomeFfi dco_decode_evolution_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 9)
-      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    if (arr.length != 11)
+      throw Exception('unexpected arr length: expect 11 but see ${arr.length}');
     return EvolutionOutcomeFfi(
       status: dco_decode_publish_status_ffi(arr[0]),
       refusal: dco_decode_opt_box_autoadd_refusal_ffi(arr[1]),
       welcomesDelivered: dco_decode_u_32(arr[2]),
       welcomesTotal: dco_decode_u_32(arr[3]),
       reinviteOwed: dco_decode_bool(arr[4]),
-      retryAfterMs: dco_decode_opt_box_autoadd_u_64(arr[5]),
-      replayed: dco_decode_list_location_message_result_ffi(arr[6]),
+      welcomeTooLarge: dco_decode_bool(arr[5]),
+      retryAfterMs: dco_decode_opt_box_autoadd_u_64(arr[6]),
+      replayed: dco_decode_list_location_message_result_ffi(arr[7]),
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
-        arr[7],
+        arr[8],
       ),
-      alreadySo: dco_decode_opt_box_autoadd_bool(arr[8]),
+      alreadySo: dco_decode_opt_box_autoadd_bool(arr[9]),
+      changeNewlyAccepted: dco_decode_bool(arr[10]),
     );
   }
 
@@ -9450,8 +9379,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   FfiRelayEvent dco_decode_ffi_relay_event(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 9)
-      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return FfiRelayEvent(
       kind: dco_decode_ffi_relay_event_kind(arr[0]),
       nostrGroupId: dco_decode_opt_list_prim_u_8_strict(arr[1]),
@@ -9464,6 +9393,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[8],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[9]),
     );
   }
 
@@ -9527,8 +9457,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   IngestOutcomeFfi dco_decode_ingest_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return IngestOutcomeFfi(
       verdict: dco_decode_receive_verdict_ffi(arr[0]),
       replayed: dco_decode_list_location_message_result_ffi(arr[1]),
@@ -9538,6 +9468,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[5],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[6]),
     );
   }
 
@@ -9572,8 +9503,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   KpMaintenanceOutcomeFfi dco_decode_kp_maintenance_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 9)
-      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
+    if (arr.length != 10)
+      throw Exception('unexpected arr length: expect 10 but see ${arr.length}');
     return KpMaintenanceOutcomeFfi(
       action: dco_decode_kp_maintenance_action_ffi(arr[0]),
       canonicalOnRelays: dco_decode_u_32(arr[1]),
@@ -9583,7 +9514,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       relayErrors: dco_decode_u_32(arr[5]),
       expiredInitKeyPurged: dco_decode_bool(arr[6]),
       publishedCurrent: dco_decode_bool(arr[7]),
-      retiredMalformedSlot: dco_decode_bool(arr[8]),
+      clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
+        arr[8],
+      ),
+      newlyAccepted: dco_decode_bool(arr[9]),
     );
   }
 
@@ -9611,39 +9545,34 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   LeaveOutcomeFfi dco_decode_leave_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return LeaveOutcomeFfi(
       status: dco_decode_leave_status_ffi(arr[0]),
       retryAfterMs: dco_decode_opt_box_autoadd_u_64(arr[1]),
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[2],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[3]),
     );
-  }
-
-  @protected
-  LeavePlanFfi dco_decode_leave_plan_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
-    return LeavePlanFfi(
-      kind: dco_decode_leave_plan_kind_ffi(arr[0]),
-      successorHex: dco_decode_opt_String(arr[1]),
-    );
-  }
-
-  @protected
-  LeavePlanKindFfi dco_decode_leave_plan_kind_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return LeavePlanKindFfi.values[raw as int];
   }
 
   @protected
   LeaveStatusFfi dco_decode_leave_status_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return LeaveStatusFfi.values[raw as int];
+  }
+
+  @protected
+  LeftCircleFfi dco_decode_left_circle_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 2)
+      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
+    return LeftCircleFfi(
+      mlsGroupId: dco_decode_list_prim_u_8_strict(arr[0]),
+      nostrGroupId: dco_decode_list_prim_u_8_strict(arr[1]),
+    );
   }
 
   @protected
@@ -9706,6 +9635,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return (raw as List<dynamic>)
         .map(dco_decode_last_known_location_ffi)
         .toList();
+  }
+
+  @protected
+  List<LeftCircleFfi> dco_decode_list_left_circle_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_left_circle_ffi).toList();
   }
 
   @protected
@@ -9803,12 +9738,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  List<RequeuedRemovalFfi> dco_decode_list_requeued_removal_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return (raw as List<dynamic>).map(dco_decode_requeued_removal_ffi).toList();
-  }
-
-  @protected
   List<SessionOpenTimingFfi> dco_decode_list_session_open_timing_ffi(
     dynamic raw,
   ) {
@@ -9816,12 +9745,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return (raw as List<dynamic>)
         .map(dco_decode_session_open_timing_ffi)
         .toList();
-  }
-
-  @protected
-  List<WithdrawnChangeFfi> dco_decode_list_withdrawn_change_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return (raw as List<dynamic>).map(dco_decode_withdrawn_change_ffi).toList();
   }
 
   @protected
@@ -9904,6 +9827,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  OpenFailureFfi dco_decode_open_failure_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    final arr = raw as List<dynamic>;
+    if (arr.length != 1)
+      throw Exception('unexpected arr length: expect 1 but see ${arr.length}');
+    return OpenFailureFfi(kind: dco_decode_open_failure_kind_ffi(arr[0]));
+  }
+
+  @protected
+  OpenFailureKindFfi dco_decode_open_failure_kind_ffi(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return OpenFailureKindFfi.values[raw as int];
+  }
+
+  @protected
   String? dco_decode_opt_String(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_String(raw);
@@ -9926,6 +9864,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AcceptFailureFfi? dco_decode_opt_box_autoadd_accept_failure_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw == null ? null : dco_decode_box_autoadd_accept_failure_ffi(raw);
+  }
+
+  @protected
+  BackgroundSendsFfi? dco_decode_opt_box_autoadd_background_sends_ffi(
+    dynamic raw,
+  ) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return raw == null
+        ? null
+        : dco_decode_box_autoadd_background_sends_ffi(raw);
   }
 
   @protected
@@ -9973,16 +9921,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     return raw == null
         ? null
         : dco_decode_box_autoadd_device_clock_complaint_ffi(raw);
-  }
-
-  @protected
-  EvolutionOutcomeFfi? dco_decode_opt_box_autoadd_evolution_outcome_ffi(
-    dynamic raw,
-  ) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw == null
-        ? null
-        : dco_decode_box_autoadd_evolution_outcome_ffi(raw);
   }
 
   @protected
@@ -10342,18 +10280,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  ReinviteDrivenFfi dco_decode_reinvite_driven_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
-    return ReinviteDrivenFfi(
-      reinvites: dco_decode_list_reinvite_ffi(arr[0]),
-      drive: dco_decode_resume_outcome_ffi(arr[1]),
-    );
-  }
-
-  @protected
   ReinviteFfi dco_decode_reinvite_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
@@ -10434,14 +10360,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 6)
+      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
     return RelayListCategoryOutcomeFfi(
       action: dco_decode_relay_list_action_ffi(arr[0]),
       respondersProbed: dco_decode_u_32(arr[1]),
       relaysHealed: dco_decode_u_32(arr[2]),
       relayErrors: dco_decode_u_32(arr[3]),
       ownConfirmed: dco_decode_bool(arr[4]),
+      clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
+        arr[5],
+      ),
     );
   }
 
@@ -10488,32 +10417,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   RepairOutcomeFfi dco_decode_repair_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 3)
+      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
     return RepairOutcomeFfi(
       kind: dco_decode_repair_kind_ffi(arr[0]),
-      rotated: dco_decode_opt_box_autoadd_evolution_outcome_ffi(arr[1]),
-      skipped: dco_decode_opt_box_autoadd_skip_reason_ffi(arr[2]),
-      heldBy: dco_decode_opt_box_autoadd_send_held_ffi(arr[3]),
-      refusal: dco_decode_opt_box_autoadd_refusal_ffi(arr[4]),
-    );
-  }
-
-  @protected
-  RequeueOutcomeFfi dco_decode_requeue_outcome_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return RequeueOutcomeFfi.values[raw as int];
-  }
-
-  @protected
-  RequeuedRemovalFfi dco_decode_requeued_removal_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 2)
-      throw Exception('unexpected arr length: expect 2 but see ${arr.length}');
-    return RequeuedRemovalFfi(
-      mlsGroupId: dco_decode_list_prim_u_8_strict(arr[0]),
-      outcome: dco_decode_requeue_outcome_ffi(arr[1]),
+      skipped: dco_decode_opt_box_autoadd_skip_reason_ffi(arr[1]),
+      refusal: dco_decode_opt_box_autoadd_refusal_ffi(arr[2]),
     );
   }
 
@@ -10521,17 +10430,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ResumeOutcomeFfi dco_decode_resume_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 9)
+      throw Exception('unexpected arr length: expect 9 but see ${arr.length}');
     return ResumeOutcomeFfi(
-      withdrawn: dco_decode_list_withdrawn_change_ffi(arr[0]),
-      requeued: dco_decode_list_requeued_removal_ffi(arr[1]),
-      replayed: dco_decode_list_location_message_result_ffi(arr[2]),
+      replayed: dco_decode_list_location_message_result_ffi(arr[0]),
+      reinvites: dco_decode_list_reinvite_ffi(arr[1]),
+      left: dco_decode_list_left_circle_ffi(arr[2]),
       retryAfterMs: dco_decode_opt_box_autoadd_u_64(arr[3]),
-      errored: dco_decode_bool(arr[4]),
+      maintenanceAfterMs: dco_decode_opt_box_autoadd_u_64(arr[4]),
+      cutShort: dco_decode_bool(arr[5]),
+      errored: dco_decode_bool(arr[6]),
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
-        arr[5],
+        arr[7],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[8]),
     );
   }
 
@@ -10539,8 +10451,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   SealOutcomeFfi dco_decode_seal_outcome_ffi(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 7)
-      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return SealOutcomeFfi(
       sealed:
           dco_decode_opt_box_autoadd_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerSealedLocationFfi(
@@ -10554,6 +10466,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       clockRejected: dco_decode_opt_box_autoadd_device_clock_complaint_ffi(
         arr[6],
       ),
+      changeNewlyAccepted: dco_decode_bool(arr[7]),
     );
   }
 
@@ -10679,31 +10592,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BigInt dco_decode_usize(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return dcoDecodeU64(raw);
-  }
-
-  @protected
-  WithdrawnChangeFfi dco_decode_withdrawn_change_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
-    return WithdrawnChangeFfi(
-      mlsGroupId: dco_decode_list_prim_u_8_strict(arr[0]),
-      kind: dco_decode_withdrawn_kind_ffi(arr[1]),
-      outcome: dco_decode_withdrawn_outcome_ffi(arr[2]),
-    );
-  }
-
-  @protected
-  WithdrawnKindFfi dco_decode_withdrawn_kind_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return WithdrawnKindFfi.values[raw as int];
-  }
-
-  @protected
-  WithdrawnOutcomeFfi dco_decode_withdrawn_outcome_ffi(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return WithdrawnOutcomeFfi.values[raw as int];
   }
 
   @protected
@@ -11122,6 +11010,21 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  BackgroundSendsFfi sse_decode_background_sends_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_permitted = sse_decode_bool(deserializer);
+    var var_windowMs = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_epoch = sse_decode_u_64(deserializer);
+    return BackgroundSendsFfi(
+      permitted: var_permitted,
+      windowMs: var_windowMs,
+      epoch: var_epoch,
+    );
+  }
+
+  @protected
   BacklogOutcomeFfi sse_decode_backlog_outcome_ffi(
     SseDeserializer deserializer,
   ) {
@@ -11153,6 +11056,14 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_accept_failure_ffi(deserializer));
+  }
+
+  @protected
+  BackgroundSendsFfi sse_decode_box_autoadd_background_sends_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    return (sse_decode_background_sends_ffi(deserializer));
   }
 
   @protected
@@ -11195,14 +11106,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return (sse_decode_device_clock_complaint_ffi(deserializer));
-  }
-
-  @protected
-  EvolutionOutcomeFfi sse_decode_box_autoadd_evolution_outcome_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    return (sse_decode_evolution_outcome_ffi(deserializer));
   }
 
   @protected
@@ -11438,12 +11341,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_welcomesSent = sse_decode_u_32(deserializer);
     var var_welcomesTotal = sse_decode_u_32(deserializer);
     var var_unsentRecipients = sse_decode_list_String(deserializer);
+    var var_reinviteOwed = sse_decode_bool(deserializer);
+    var var_welcomeTooLarge = sse_decode_bool(deserializer);
     return CircleCreationOutcomeFfi(
       circle: var_circle,
       refusal: var_refusal,
       welcomesSent: var_welcomesSent,
       welcomesTotal: var_welcomesTotal,
       unsentRecipients: var_unsentRecipients,
+      reinviteOwed: var_reinviteOwed,
+      welcomeTooLarge: var_welcomeTooLarge,
     );
   }
 
@@ -11585,23 +11492,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  ConvergenceSweepFfi sse_decode_convergence_sweep_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_disposedMessages = sse_decode_u_32(deserializer);
-    var var_discardedIntents = sse_decode_u_32(deserializer);
-    var var_gatingRows = sse_decode_u_32(deserializer);
-    var var_settled = sse_decode_bool(deserializer);
-    return ConvergenceSweepFfi(
-      disposedMessages: var_disposedMessages,
-      discardedIntents: var_discardedIntents,
-      gatingRows: var_gatingRows,
-      settled: var_settled,
-    );
-  }
-
-  @protected
   DecryptedLocationFfi sse_decode_decrypted_location_ffi(
     SseDeserializer deserializer,
   ) {
@@ -11663,6 +11553,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_welcomesDelivered = sse_decode_u_32(deserializer);
     var var_welcomesTotal = sse_decode_u_32(deserializer);
     var var_reinviteOwed = sse_decode_bool(deserializer);
+    var var_welcomeTooLarge = sse_decode_bool(deserializer);
     var var_retryAfterMs = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_replayed = sse_decode_list_location_message_result_ffi(
       deserializer,
@@ -11670,16 +11561,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
     var var_alreadySo = sse_decode_opt_box_autoadd_bool(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return EvolutionOutcomeFfi(
       status: var_status,
       refusal: var_refusal,
       welcomesDelivered: var_welcomesDelivered,
       welcomesTotal: var_welcomesTotal,
       reinviteOwed: var_reinviteOwed,
+      welcomeTooLarge: var_welcomeTooLarge,
       retryAfterMs: var_retryAfterMs,
       replayed: var_replayed,
       clockRejected: var_clockRejected,
       alreadySo: var_alreadySo,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -11714,6 +11608,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     );
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return FfiRelayEvent(
       kind: var_kind,
       nostrGroupId: var_nostrGroupId,
@@ -11724,6 +11619,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       statusReason: var_statusReason,
       unrecoverableNostrGroupId: var_unrecoverableNostrGroupId,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -11808,6 +11704,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_refusal = sse_decode_opt_box_autoadd_refusal_ffi(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return IngestOutcomeFfi(
       verdict: var_verdict,
       replayed: var_replayed,
@@ -11815,6 +11712,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       errored: var_errored,
       refusal: var_refusal,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -11866,7 +11764,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_relayErrors = sse_decode_u_32(deserializer);
     var var_expiredInitKeyPurged = sse_decode_bool(deserializer);
     var var_publishedCurrent = sse_decode_bool(deserializer);
-    var var_retiredMalformedSlot = sse_decode_bool(deserializer);
+    var var_clockRejected =
+        sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_newlyAccepted = sse_decode_bool(deserializer);
     return KpMaintenanceOutcomeFfi(
       action: var_action,
       canonicalOnRelays: var_canonicalOnRelays,
@@ -11876,7 +11776,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       relayErrors: var_relayErrors,
       expiredInitKeyPurged: var_expiredInitKeyPurged,
       publishedCurrent: var_publishedCurrent,
-      retiredMalformedSlot: var_retiredMalformedSlot,
+      clockRejected: var_clockRejected,
+      newlyAccepted: var_newlyAccepted,
     );
   }
 
@@ -11916,28 +11817,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_retryAfterMs = sse_decode_opt_box_autoadd_u_64(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return LeaveOutcomeFfi(
       status: var_status,
       retryAfterMs: var_retryAfterMs,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
-  }
-
-  @protected
-  LeavePlanFfi sse_decode_leave_plan_ffi(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_kind = sse_decode_leave_plan_kind_ffi(deserializer);
-    var var_successorHex = sse_decode_opt_String(deserializer);
-    return LeavePlanFfi(kind: var_kind, successorHex: var_successorHex);
-  }
-
-  @protected
-  LeavePlanKindFfi sse_decode_leave_plan_kind_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return LeavePlanKindFfi.values[inner];
   }
 
   @protected
@@ -11945,6 +11831,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var inner = sse_decode_i_32(deserializer);
     return LeaveStatusFfi.values[inner];
+  }
+
+  @protected
+  LeftCircleFfi sse_decode_left_circle_ffi(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_mlsGroupId = sse_decode_list_prim_u_8_strict(deserializer);
+    var var_nostrGroupId = sse_decode_list_prim_u_8_strict(deserializer);
+    return LeftCircleFfi(
+      mlsGroupId: var_mlsGroupId,
+      nostrGroupId: var_nostrGroupId,
+    );
   }
 
   @protected
@@ -12065,6 +11962,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <LastKnownLocationFfi>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_last_known_location_ffi(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<LeftCircleFfi> sse_decode_list_left_circle_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <LeftCircleFfi>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_left_circle_ffi(deserializer));
     }
     return ans_;
   }
@@ -12234,20 +12145,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  List<RequeuedRemovalFfi> sse_decode_list_requeued_removal_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    var len_ = sse_decode_i_32(deserializer);
-    var ans_ = <RequeuedRemovalFfi>[];
-    for (var idx_ = 0; idx_ < len_; ++idx_) {
-      ans_.add(sse_decode_requeued_removal_ffi(deserializer));
-    }
-    return ans_;
-  }
-
-  @protected
   List<SessionOpenTimingFfi> sse_decode_list_session_open_timing_ffi(
     SseDeserializer deserializer,
   ) {
@@ -12257,20 +12154,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <SessionOpenTimingFfi>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_session_open_timing_ffi(deserializer));
-    }
-    return ans_;
-  }
-
-  @protected
-  List<WithdrawnChangeFfi> sse_decode_list_withdrawn_change_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    var len_ = sse_decode_i_32(deserializer);
-    var ans_ = <WithdrawnChangeFfi>[];
-    for (var idx_ = 0; idx_ < len_; ++idx_) {
-      ans_.add(sse_decode_withdrawn_change_ffi(deserializer));
     }
     return ans_;
   }
@@ -12376,6 +12259,22 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  OpenFailureFfi sse_decode_open_failure_ffi(SseDeserializer deserializer) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var var_kind = sse_decode_open_failure_kind_ffi(deserializer);
+    return OpenFailureFfi(kind: var_kind);
+  }
+
+  @protected
+  OpenFailureKindFfi sse_decode_open_failure_kind_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    var inner = sse_decode_i_32(deserializer);
+    return OpenFailureKindFfi.values[inner];
+  }
+
+  @protected
   String? sse_decode_opt_String(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -12410,6 +12309,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_accept_failure_ffi(deserializer));
+    } else {
+      return null;
+    }
+  }
+
+  @protected
+  BackgroundSendsFfi? sse_decode_opt_box_autoadd_background_sends_ffi(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    if (sse_decode_bool(deserializer)) {
+      return (sse_decode_box_autoadd_background_sends_ffi(deserializer));
     } else {
       return null;
     }
@@ -12487,19 +12399,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
     if (sse_decode_bool(deserializer)) {
       return (sse_decode_box_autoadd_device_clock_complaint_ffi(deserializer));
-    } else {
-      return null;
-    }
-  }
-
-  @protected
-  EvolutionOutcomeFfi? sse_decode_opt_box_autoadd_evolution_outcome_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    if (sse_decode_bool(deserializer)) {
-      return (sse_decode_box_autoadd_evolution_outcome_ffi(deserializer));
     } else {
       return null;
     }
@@ -12995,16 +12894,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  ReinviteDrivenFfi sse_decode_reinvite_driven_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_reinvites = sse_decode_list_reinvite_ffi(deserializer);
-    var var_drive = sse_decode_resume_outcome_ffi(deserializer);
-    return ReinviteDrivenFfi(reinvites: var_reinvites, drive: var_drive);
-  }
-
-  @protected
   ReinviteFfi sse_decode_reinvite_ffi(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_mlsGroupId = sse_decode_list_prim_u_8_strict(deserializer);
@@ -13095,12 +12984,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_relaysHealed = sse_decode_u_32(deserializer);
     var var_relayErrors = sse_decode_u_32(deserializer);
     var var_ownConfirmed = sse_decode_bool(deserializer);
+    var var_clockRejected =
+        sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
     return RelayListCategoryOutcomeFfi(
       action: var_action,
       respondersProbed: var_respondersProbed,
       relaysHealed: var_relaysHealed,
       relayErrors: var_relayErrors,
       ownConfirmed: var_ownConfirmed,
+      clockRejected: var_clockRejected,
     );
   }
 
@@ -13154,59 +13046,40 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   RepairOutcomeFfi sse_decode_repair_outcome_ffi(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_kind = sse_decode_repair_kind_ffi(deserializer);
-    var var_rotated = sse_decode_opt_box_autoadd_evolution_outcome_ffi(
-      deserializer,
-    );
     var var_skipped = sse_decode_opt_box_autoadd_skip_reason_ffi(deserializer);
-    var var_heldBy = sse_decode_opt_box_autoadd_send_held_ffi(deserializer);
     var var_refusal = sse_decode_opt_box_autoadd_refusal_ffi(deserializer);
     return RepairOutcomeFfi(
       kind: var_kind,
-      rotated: var_rotated,
       skipped: var_skipped,
-      heldBy: var_heldBy,
       refusal: var_refusal,
     );
   }
 
   @protected
-  RequeueOutcomeFfi sse_decode_requeue_outcome_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return RequeueOutcomeFfi.values[inner];
-  }
-
-  @protected
-  RequeuedRemovalFfi sse_decode_requeued_removal_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_mlsGroupId = sse_decode_list_prim_u_8_strict(deserializer);
-    var var_outcome = sse_decode_requeue_outcome_ffi(deserializer);
-    return RequeuedRemovalFfi(mlsGroupId: var_mlsGroupId, outcome: var_outcome);
-  }
-
-  @protected
   ResumeOutcomeFfi sse_decode_resume_outcome_ffi(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_withdrawn = sse_decode_list_withdrawn_change_ffi(deserializer);
-    var var_requeued = sse_decode_list_requeued_removal_ffi(deserializer);
     var var_replayed = sse_decode_list_location_message_result_ffi(
       deserializer,
     );
+    var var_reinvites = sse_decode_list_reinvite_ffi(deserializer);
+    var var_left = sse_decode_list_left_circle_ffi(deserializer);
     var var_retryAfterMs = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_maintenanceAfterMs = sse_decode_opt_box_autoadd_u_64(deserializer);
+    var var_cutShort = sse_decode_bool(deserializer);
     var var_errored = sse_decode_bool(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return ResumeOutcomeFfi(
-      withdrawn: var_withdrawn,
-      requeued: var_requeued,
       replayed: var_replayed,
+      reinvites: var_reinvites,
+      left: var_left,
       retryAfterMs: var_retryAfterMs,
+      maintenanceAfterMs: var_maintenanceAfterMs,
+      cutShort: var_cutShort,
       errored: var_errored,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -13226,6 +13099,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_errored = sse_decode_bool(deserializer);
     var var_clockRejected =
         sse_decode_opt_box_autoadd_device_clock_complaint_ffi(deserializer);
+    var var_changeNewlyAccepted = sse_decode_bool(deserializer);
     return SealOutcomeFfi(
       sealed: var_sealed,
       heldBy: var_heldBy,
@@ -13234,6 +13108,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       retryAfterMs: var_retryAfterMs,
       errored: var_errored,
       clockRejected: var_clockRejected,
+      changeNewlyAccepted: var_changeNewlyAccepted,
     );
   }
 
@@ -13375,37 +13250,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   BigInt sse_decode_usize(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     return deserializer.buffer.getBigUint64();
-  }
-
-  @protected
-  WithdrawnChangeFfi sse_decode_withdrawn_change_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var var_mlsGroupId = sse_decode_list_prim_u_8_strict(deserializer);
-    var var_kind = sse_decode_withdrawn_kind_ffi(deserializer);
-    var var_outcome = sse_decode_withdrawn_outcome_ffi(deserializer);
-    return WithdrawnChangeFfi(
-      mlsGroupId: var_mlsGroupId,
-      kind: var_kind,
-      outcome: var_outcome,
-    );
-  }
-
-  @protected
-  WithdrawnKindFfi sse_decode_withdrawn_kind_ffi(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return WithdrawnKindFfi.values[inner];
-  }
-
-  @protected
-  WithdrawnOutcomeFfi sse_decode_withdrawn_outcome_ffi(
-    SseDeserializer deserializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var inner = sse_decode_i_32(deserializer);
-    return WithdrawnOutcomeFfi.values[inner];
   }
 
   @protected
@@ -13863,6 +13707,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_background_sends_ffi(
+    BackgroundSendsFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_bool(self.permitted, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.windowMs, serializer);
+    sse_encode_u_64(self.epoch, serializer);
+  }
+
+  @protected
   void sse_encode_backlog_outcome_ffi(
     BacklogOutcomeFfi self,
     SseSerializer serializer,
@@ -13897,6 +13752,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_accept_failure_ffi(self, serializer);
+  }
+
+  @protected
+  void sse_encode_box_autoadd_background_sends_ffi(
+    BackgroundSendsFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_background_sends_ffi(self, serializer);
   }
 
   @protected
@@ -13948,15 +13812,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_device_clock_complaint_ffi(self, serializer);
-  }
-
-  @protected
-  void sse_encode_box_autoadd_evolution_outcome_ffi(
-    EvolutionOutcomeFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_evolution_outcome_ffi(self, serializer);
   }
 
   @protected
@@ -14197,6 +14052,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.welcomesSent, serializer);
     sse_encode_u_32(self.welcomesTotal, serializer);
     sse_encode_list_String(self.unsentRecipients, serializer);
+    sse_encode_bool(self.reinviteOwed, serializer);
+    sse_encode_bool(self.welcomeTooLarge, serializer);
   }
 
   @protected
@@ -14305,18 +14162,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_convergence_sweep_ffi(
-    ConvergenceSweepFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_u_32(self.disposedMessages, serializer);
-    sse_encode_u_32(self.discardedIntents, serializer);
-    sse_encode_u_32(self.gatingRows, serializer);
-    sse_encode_bool(self.settled, serializer);
-  }
-
-  @protected
   void sse_encode_decrypted_location_ffi(
     DecryptedLocationFfi self,
     SseSerializer serializer,
@@ -14370,6 +14215,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.welcomesDelivered, serializer);
     sse_encode_u_32(self.welcomesTotal, serializer);
     sse_encode_bool(self.reinviteOwed, serializer);
+    sse_encode_bool(self.welcomeTooLarge, serializer);
     sse_encode_opt_box_autoadd_u_64(self.retryAfterMs, serializer);
     sse_encode_list_location_message_result_ffi(self.replayed, serializer);
     sse_encode_opt_box_autoadd_device_clock_complaint_ffi(
@@ -14377,6 +14223,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       serializer,
     );
     sse_encode_opt_box_autoadd_bool(self.alreadySo, serializer);
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -14416,6 +14263,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -14500,6 +14348,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -14544,7 +14393,11 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.relayErrors, serializer);
     sse_encode_bool(self.expiredInitKeyPurged, serializer);
     sse_encode_bool(self.publishedCurrent, serializer);
-    sse_encode_bool(self.retiredMalformedSlot, serializer);
+    sse_encode_opt_box_autoadd_device_clock_complaint_ffi(
+      self.clockRejected,
+      serializer,
+    );
+    sse_encode_bool(self.newlyAccepted, serializer);
   }
 
   @protected
@@ -14577,22 +14430,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
-  }
-
-  @protected
-  void sse_encode_leave_plan_ffi(LeavePlanFfi self, SseSerializer serializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_leave_plan_kind_ffi(self.kind, serializer);
-    sse_encode_opt_String(self.successorHex, serializer);
-  }
-
-  @protected
-  void sse_encode_leave_plan_kind_ffi(
-    LeavePlanKindFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -14602,6 +14440,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
+  void sse_encode_left_circle_ffi(
+    LeftCircleFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_list_prim_u_8_strict(self.mlsGroupId, serializer);
+    sse_encode_list_prim_u_8_strict(self.nostrGroupId, serializer);
   }
 
   @protected
@@ -14706,6 +14554,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_last_known_location_ffi(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_left_circle_ffi(
+    List<LeftCircleFfi> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_left_circle_ffi(item, serializer);
     }
   }
 
@@ -14864,18 +14724,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_list_requeued_removal_ffi(
-    List<RequeuedRemovalFfi> self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.length, serializer);
-    for (final item in self) {
-      sse_encode_requeued_removal_ffi(item, serializer);
-    }
-  }
-
-  @protected
   void sse_encode_list_session_open_timing_ffi(
     List<SessionOpenTimingFfi> self,
     SseSerializer serializer,
@@ -14884,18 +14732,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_session_open_timing_ffi(item, serializer);
-    }
-  }
-
-  @protected
-  void sse_encode_list_withdrawn_change_ffi(
-    List<WithdrawnChangeFfi> self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.length, serializer);
-    for (final item in self) {
-      sse_encode_withdrawn_change_ffi(item, serializer);
     }
   }
 
@@ -14992,6 +14828,24 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
+  void sse_encode_open_failure_ffi(
+    OpenFailureFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_open_failure_kind_ffi(self.kind, serializer);
+  }
+
+  @protected
+  void sse_encode_open_failure_kind_ffi(
+    OpenFailureKindFfi self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.index, serializer);
+  }
+
+  @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
 
@@ -15028,6 +14882,19 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_accept_failure_ffi(self, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_opt_box_autoadd_background_sends_ffi(
+    BackgroundSendsFfi? self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    sse_encode_bool(self != null, serializer);
+    if (self != null) {
+      sse_encode_box_autoadd_background_sends_ffi(self, serializer);
     }
   }
 
@@ -15103,19 +14970,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self != null, serializer);
     if (self != null) {
       sse_encode_box_autoadd_device_clock_complaint_ffi(self, serializer);
-    }
-  }
-
-  @protected
-  void sse_encode_opt_box_autoadd_evolution_outcome_ffi(
-    EvolutionOutcomeFfi? self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-
-    sse_encode_bool(self != null, serializer);
-    if (self != null) {
-      sse_encode_box_autoadd_evolution_outcome_ffi(self, serializer);
     }
   }
 
@@ -15567,16 +15421,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_reinvite_driven_ffi(
-    ReinviteDrivenFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_list_reinvite_ffi(self.reinvites, serializer);
-    sse_encode_resume_outcome_ffi(self.drive, serializer);
-  }
-
-  @protected
   void sse_encode_reinvite_ffi(ReinviteFfi self, SseSerializer serializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_list_prim_u_8_strict(self.mlsGroupId, serializer);
@@ -15655,6 +15499,10 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.relaysHealed, serializer);
     sse_encode_u_32(self.relayErrors, serializer);
     sse_encode_bool(self.ownConfirmed, serializer);
+    sse_encode_opt_box_autoadd_device_clock_complaint_ffi(
+      self.clockRejected,
+      serializer,
+    );
   }
 
   @protected
@@ -15703,29 +15551,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_repair_kind_ffi(self.kind, serializer);
-    sse_encode_opt_box_autoadd_evolution_outcome_ffi(self.rotated, serializer);
     sse_encode_opt_box_autoadd_skip_reason_ffi(self.skipped, serializer);
-    sse_encode_opt_box_autoadd_send_held_ffi(self.heldBy, serializer);
     sse_encode_opt_box_autoadd_refusal_ffi(self.refusal, serializer);
-  }
-
-  @protected
-  void sse_encode_requeue_outcome_ffi(
-    RequeueOutcomeFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
-  }
-
-  @protected
-  void sse_encode_requeued_removal_ffi(
-    RequeuedRemovalFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_list_prim_u_8_strict(self.mlsGroupId, serializer);
-    sse_encode_requeue_outcome_ffi(self.outcome, serializer);
   }
 
   @protected
@@ -15734,15 +15561,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     SseSerializer serializer,
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_list_withdrawn_change_ffi(self.withdrawn, serializer);
-    sse_encode_list_requeued_removal_ffi(self.requeued, serializer);
     sse_encode_list_location_message_result_ffi(self.replayed, serializer);
+    sse_encode_list_reinvite_ffi(self.reinvites, serializer);
+    sse_encode_list_left_circle_ffi(self.left, serializer);
     sse_encode_opt_box_autoadd_u_64(self.retryAfterMs, serializer);
+    sse_encode_opt_box_autoadd_u_64(self.maintenanceAfterMs, serializer);
+    sse_encode_bool(self.cutShort, serializer);
     sse_encode_bool(self.errored, serializer);
     sse_encode_opt_box_autoadd_device_clock_complaint_ffi(
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -15764,6 +15594,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       self.clockRejected,
       serializer,
     );
+    sse_encode_bool(self.changeNewlyAccepted, serializer);
   }
 
   @protected
@@ -15885,35 +15716,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     // Codec=Sse (Serialization based), see doc to use other codecs
     serializer.buffer.putBigUint64(self);
   }
-
-  @protected
-  void sse_encode_withdrawn_change_ffi(
-    WithdrawnChangeFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_list_prim_u_8_strict(self.mlsGroupId, serializer);
-    sse_encode_withdrawn_kind_ffi(self.kind, serializer);
-    sse_encode_withdrawn_outcome_ffi(self.outcome, serializer);
-  }
-
-  @protected
-  void sse_encode_withdrawn_kind_ffi(
-    WithdrawnKindFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
-  }
-
-  @protected
-  void sse_encode_withdrawn_outcome_ffi(
-    WithdrawnOutcomeFfi self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.index, serializer);
-  }
 }
 
 @sealed
@@ -15963,15 +15765,6 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
         .rust_arc_decrement_strong_count_CircleManagerFfiPtr,
   );
 
-  /// Wipes local state for the `Abandon` plan — sole-member cleanup with
-  /// no MLS commit and no relay publish. Refreshes the member directory for
-  /// the same reason as [`complete_leave`](Self::complete_leave).
-  Future<void> abandonCircleLocalOnly({required List<int> mlsGroupId}) =>
-      RustLib.instance.api.crateApiCircleManagerFfiAbandonCircleLocalOnly(
-        that: this,
-        mlsGroupId: mlsGroupId,
-      );
-
   /// Accepts an invitation to join a circle, keyed by the gift-wrap event id.
   ///
   /// Feeds the still-encrypted 1059 held for `gift_wrap_id` (the stand-in
@@ -15980,7 +15773,9 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   /// that can never be accepted on this device comes back as the typed
   /// [`AcceptFailureFfi::NeedsNewInvite`], already resolved like a decline;
   /// one that would replace a circle this device still holds comes back as
-  /// [`AcceptFailureFfi::RejoinConfirmationRequired`], still held.
+  /// [`AcceptFailureFfi::RejoinConfirmationRequired`], still held, and one
+  /// behind a change this device made to that circle as
+  /// [`AcceptFailureFfi::OwnChangeUnresolved`], still held too.
   Future<AcceptInvitationOutcomeFfi> acceptInvitation({
     required List<int> giftWrapId,
   }) => RustLib.instance.api.crateApiCircleManagerFfiAcceptInvitation(
@@ -15994,9 +15789,15 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   /// notice shows it all again. A second call with the same notice drops
   /// nothing more. The notes that say what is (unread input, a relay change
   /// awaiting the foreground) are not dropped; they end when it does.
-  /// Returns `false` when a write since the read superseded the notice:
+  /// Returns `false` only when a write since the read superseded the notice:
   /// read and show the next one.
-  bool acknowledgeShownNotice({required ChangeNoticeFfi notice}) =>
+  ///
+  /// # Errors
+  ///
+  /// A fixed message when the session or its store could not be had: nothing
+  /// was dropped, and asking again at once is no help. The next notice shows
+  /// it again.
+  Future<bool> acknowledgeShownNotice({required ChangeNoticeFfi notice}) =>
       RustLib.instance.api.crateApiCircleManagerFfiAcknowledgeShownNotice(
         that: this,
         notice: notice,
@@ -16095,19 +15896,22 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
 
   /// What `mls_group_id`'s circle has not been told about its changes, to be
   /// shown. Reading takes nothing: a process that dies before the notice is
-  /// acknowledged reads it again.
-  ChangeNoticeFfi changeNotice({required List<int> mlsGroupId}) => RustLib
-      .instance
-      .api
-      .crateApiCircleManagerFfiChangeNotice(that: this, mlsGroupId: mlsGroupId);
+  /// acknowledged reads it again. It waits for no hold of the session, only
+  /// for a write to its store.
+  Future<ChangeNoticeFfi> changeNotice({required List<int> mlsGroupId}) =>
+      RustLib.instance.api.crateApiCircleManagerFfiChangeNotice(
+        that: this,
+        mlsGroupId: mlsGroupId,
+      );
 
   /// Whether a fetched KeyPackage event (JSON) can be invited: into the
   /// existing circle `mls_group_id`, or — `None` — into a new circle.
   ///
   /// MDK's own admission check decides
-  /// ([`haven_core::nostr::mls::SessionManager::key_package_admission`]), so
-  /// the pickers can say "needs to update Haven" or "can't be invited right
-  /// now" before an invite that the engine would refuse.
+  /// (`CircleManager::key_package_admission`), so the pickers can say
+  /// "needs to update Haven" or "can't be invited right now" before an
+  /// invite that the engine would refuse. An event that is not its
+  /// author's (Security Rule 16) cannot be invited.
   ///
   /// # Errors
   ///
@@ -16137,24 +15941,14 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   Future<CircleSelectionFfi> circleSelection() =>
       RustLib.instance.api.crateApiCircleManagerFfiCircleSelection(that: this);
 
-  /// Removes the local circle row after a successful leave sequence, or
-  /// for the `OrphanLocalOnly` plan.
-  ///
-  /// Also refreshes the member directory, so the departed circle's co-members
-  /// stop reading as current members and start their retention window —
-  /// deleting the circle row does not cascade to the directory.
-  Future<void> completeLeave({required List<int> mlsGroupId}) =>
-      RustLib.instance.api.crateApiCircleManagerFfiCompleteLeave(
-        that: this,
-        mlsGroupId: mlsGroupId,
-      );
-
   /// The user's consent to the offer of the held invitation `gift_wrap_id`
   /// whose token is `local_state_token`, as
   /// [`Self::rejoin_offers_for_invitation`] showed it. A branch that moved
   /// since comes back as [`AcceptFailureFfi::RejoinConfirmationRequired`]
-  /// (read the offers again); an offer no longer held, or one now declined,
-  /// as [`AcceptFailureFfi::NeedsNewInvite`].
+  /// (read the offers again); a copy of the circle this device's own change
+  /// still holds, as [`AcceptFailureFfi::OwnChangeUnresolved`] (press
+  /// again later); an offer no longer held, or one now declined, as
+  /// [`AcceptFailureFfi::NeedsNewInvite`].
   Future<AcceptInvitationOutcomeFfi> confirmGroupRejoin({
     required List<int> giftWrapId,
     required List<int> localStateToken,
@@ -16448,9 +16242,8 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
 
   /// Gets a circle by its MLS group ID.
   ///
-  /// Async: resolving the roster reads the Dark Matter session (which is
-  /// `&mut`-serialized behind a `tokio` mutex), so this awaits directly on
-  /// the current worker rather than dispatching to the blocking pool.
+  /// The roster is the session's last snapshot, read without waiting for
+  /// a hold.
   Future<CircleWithMembersFfi?> getCircle({required List<int> mlsGroupId}) =>
       RustLib.instance.api.crateApiCircleManagerFfiGetCircle(
         that: this,
@@ -16469,7 +16262,8 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
 
   /// Gets members of a circle with resolved contact info.
   ///
-  /// Async: reads the roster from the Dark Matter session (awaits directly).
+  /// The roster is the session's last snapshot, read without waiting for
+  /// a hold.
   Future<List<CircleMemberFfi>> getMembers({required List<int> mlsGroupId}) =>
       RustLib.instance.api.crateApiCircleManagerFfiGetMembers(
         that: this,
@@ -16624,17 +16418,6 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   OwnRelayBoardFfi ownRelayBoard() =>
       RustLib.instance.api.crateApiCircleManagerFfiOwnRelayBoard(that: this);
 
-  /// Classifies the leave operation — see [`LeavePlanFfi`] for the
-  /// Flutter-side state machine.
-  Future<LeavePlanFfi> planLeave({
-    required List<int> mlsGroupId,
-    required String selfPubkeyHex,
-  }) => RustLib.instance.api.crateApiCircleManagerFfiPlanLeave(
-    that: this,
-    mlsGroupId: mlsGroupId,
-    selfPubkeyHex: selfPubkeyHex,
-  );
-
   /// Processes a gift-wrapped Welcome event (kind 1059).
   ///
   /// This is the high-level API for processing incoming invitations.
@@ -16695,20 +16478,6 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   /// Returns a redacted error string on database failure.
   Future<ProfilePoolStatusFfi> profilePoolStatus() => RustLib.instance.api
       .crateApiCircleManagerFfiProfilePoolStatus(that: this);
-
-  /// Returns a `SelfRemove` proposal event JSON. Publish it, then call
-  /// [`complete_leave`](Self::complete_leave).
-  ///
-  /// A bare `SelfRemove` proposal has NO `PendingStateRef` — a remaining
-  /// member commits it later (RFC 9420 §12.1.2), so there is nothing to
-  /// confirm or roll back. The returned string is the signed kind:445 event
-  /// JSON to publish to the circle's relays. `None` when this epoch's
-  /// proposal already exists: the leave stands, there is nothing new to
-  /// publish, and the caller proceeds as after a publish.
-  Future<String?> proposeLeave({required List<int> mlsGroupId}) => RustLib
-      .instance
-      .api
-      .crateApiCircleManagerFfiProposeLeave(that: this, mlsGroupId: mlsGroupId);
 
   /// Deletes every row whose `purge_after < now_unix_secs`.
   ///
@@ -16915,10 +16684,10 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   /// sweep.
   ///
   /// The other thing this adds over `fetch_member_profiles`: `pubkey` accepts
-  /// EITHER hex or bech32 (`npub1…`), via `PublicKey::parse` (the pattern
+  /// EITHER hex or bech32 (`npub1…`), via [`parse_public_key`] (the pattern
   /// already used to resolve another user's pubkey in
   /// `relay/manager.rs`). `fetch_member_profiles` itself stays hex-only
-  /// (`PublicKey::from_hex`) — Dart has no npub-to-hex decoder, so that
+  /// (`public_key_from_hex`) — Dart has no npub-to-hex decoder, so that
   /// translation has to happen on this side of the boundary.
   ///
   /// A `pubkey` that parses (bech32 checksum included) but resolves to no
@@ -17134,14 +16903,7 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   /// Returns whether `pubkey_hex` is still in the circle's current MLS
   /// roster — the REV-1 leaver-backstop liveness predicate.
   ///
-  /// The Dart leave flow polls this with the leaver's OWN pubkey after
-  /// publishing a `SelfRemove` (see [`propose_leave`](Self::propose_leave)):
-  /// while it returns `true` the leaver re-issues a fresh `propose_leave` on
-  /// each epoch advance; once it returns `false` the eviction has landed and
-  /// [`complete_leave`](Self::complete_leave) can wipe local state. Fails
-  /// SAFE to `false` when the group is gone or the caller has been evicted,
-  /// so a removed leaver stops re-issuing. Error strings are hex-redacted by
-  /// the core method (Security Rule 4/8).
+  /// `false` when the group is gone or `pubkey_hex` was evicted.
   Future<bool> stillAMember({
     required List<int> mlsGroupId,
     required String pubkeyHex,
@@ -17149,27 +16911,6 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
     that: this,
     mlsGroupId: mlsGroupId,
     pubkeyHex: pubkeyHex,
-  );
-
-  /// Gives a terminal disposition to stored convergence inputs the relay can
-  /// no longer redeliver, across every circle, and reports what still gates
-  /// outbound sends.
-  ///
-  /// The "repair sharing" entry point: a future-epoch application row is kept
-  /// `Retryable` by the engine so a late commit can still resolve it, and
-  /// when that commit never arrives the row gates every send for its circle
-  /// — through restarts, because hydration keeps it for the same reason. This
-  /// is the only thing that clears one. `now_secs` is the wall clock in Unix
-  /// seconds.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error if the MLS message store cannot be read or written.
-  Future<ConvergenceSweepFfi> sweepUnresolvableInputs({
-    required BigInt nowSecs,
-  }) => RustLib.instance.api.crateApiCircleManagerFfiSweepUnresolvableInputs(
-    that: this,
-    nowSecs: nowSecs,
   );
 
   /// Publishes whatever the own-profile outbox is holding, and re-sends the
@@ -17206,7 +16947,7 @@ class CircleManagerFfiImpl extends RustOpaque implements CircleManagerFfi {
   ///
   /// A fixed message when the circle store cannot be read: an empty list
   /// would hide a member the user tried to remove.
-  List<String> unmadeRemovalMembers({required List<int> mlsGroupId}) =>
+  Future<List<String>> unmadeRemovalMembers({required List<int> mlsGroupId}) =>
       RustLib.instance.api.crateApiCircleManagerFfiUnmadeRemovalMembers(
         that: this,
         mlsGroupId: mlsGroupId,
@@ -17368,6 +17109,34 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   bool isRunning() =>
       RustLib.instance.api.crateApiLiveSyncFfiIsRunning(that: this);
 
+  /// Tells the session that the app has left its user, at once: for the first
+  /// synchronous run of every pause, whatever the pause does next. From here
+  /// no hold of the session begins as the foreground's, and none that begins
+  /// sends anything, not even again what a relay was already sent, until a
+  /// call gives a word of its own: a settle or a pause, outside a burst, whose
+  /// `background` permits it, a burst's open or its maintenance, or a
+  /// foreground entry asked since. A foreground entry the session heard before this call
+  /// enters nothing. A hold already under way ends as it began: a full one
+  /// may still make a first send in its current runtime call, and begins no
+  /// other circle.
+  ///
+  /// An asynchronous entry is heard when its task first runs, not when Dart
+  /// calls it: one asked just before this call may be heard after it, and is
+  /// then taken as the app's return. Until the pause's next call the session
+  /// may then make a foreground's first sends: a queued change, an eviction
+  /// or a self-update, a Welcome, a `KeyPackage`. Never a location: a session
+  /// sends none. A location's seal is a call of its own, which this one does
+  /// not reach: what stops one asked in front is an end of background sends
+  /// ([`RelayManagerFfi::end_background_sends`]).
+  ///
+  /// It cannot hold up the thread that calls it: it takes the lock of the
+  /// session slot and the one of this state, each held anywhere only to read
+  /// or write fields, never across a wait, the store or a relay. It sends
+  /// nothing. With no session it does nothing: a start under way is held to
+  /// the word it was given.
+  void leaveFront() =>
+      RustLib.instance.api.crateApiLiveSyncFfiLeaveFront(that: this);
+
   /// Where the live session stands, typed: the read a caller decides a
   /// stop, a claim or a burst on, rather than inferring it from calls it
   /// made.
@@ -17400,33 +17169,34 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// the fold permanently un-applied — every burst would re-request the
   /// bounded inbox window, which is the metadata cost the fold exists to cut.
   ///
-  /// A burst makes no commit. What it receives is applied without staging
-  /// anything, and what is stored is driven only as far as finishing it: a
-  /// commit sent before goes again to a relay that is due, and one a relay
-  /// has acknowledged is confirmed.
+  /// The caller measured the OS budget the burst has, `budget_ms` from now:
+  /// no drive of the burst begins a relay call it would not have the room to
+  /// finish, so the OS ending the process never leaves one stored as
+  /// possibly exposed.
+  ///
+  /// `sends_permitted` is whether Haven is allowed to restart sharing on its
+  /// own, read after `sends_epoch`
+  /// ([`RelayManagerFfi::background_sends_epoch`]). When it is, the burst's
+  /// first drive makes what the circles owe in the room the budget leaves;
+  /// when it is not, the burst begins no change and sends again only one a
+  /// relay was already sent. Once an end has landed since the token was
+  /// read, no hold of the burst sends anything.
   ///
   /// # Errors
   ///
-  /// Returns an error if there is no active session, the lock is poisoned, or
-  /// a re-subscription fails.
-  Future<void> openBackgroundBurst() =>
-      RustLib.instance.api.crateApiLiveSyncFfiOpenBackgroundBurst(that: this);
-
-  /// [`Self::open_background_burst`] for a caller that measured the OS
-  /// budget the burst has, `budget_ms` from now: no drive of the burst
-  /// begins a relay call it would not have the room to finish, so the OS
-  /// ending the process never leaves one stored as possibly exposed.
-  ///
-  /// # Errors
-  ///
-  /// As [`Self::open_background_burst`], except that no session — none
-  /// installed, or one that has stopped — is the typed
+  /// Returns an error if the lock is poisoned or a re-subscription fails. No
+  /// session — none installed, or one that has stopped — is the typed
   /// [`BurstOpenFfi::NoSession`].
-  Future<BurstOpenFfi> openBackgroundBurstWithin({required BigInt budgetMs}) =>
-      RustLib.instance.api.crateApiLiveSyncFfiOpenBackgroundBurstWithin(
-        that: this,
-        budgetMs: budgetMs,
-      );
+  Future<BurstOpenFfi> openBackgroundBurstWithin({
+    required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
+  }) => RustLib.instance.api.crateApiLiveSyncFfiOpenBackgroundBurstWithin(
+    that: this,
+    budgetMs: budgetMs,
+    sendsPermitted: sendsPermitted,
+    sendsEpoch: sendsEpoch,
+  );
 
   /// Closes whatever is open: drops every standing REQ and disconnects the
   /// engine's sockets, leaving the session alive and re-openable.
@@ -17439,7 +17209,7 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// Call it from a `finally`, and only after [`Self::settle_before_pause`] —
   /// the pause itself waits for the in-flight publish gauge, but settling
   /// first is what gives a commit the socket time its convergence traffic
-  /// needs (Security Rule 13).
+  /// needs (Security Rule 13). `foreground` and `background` are as there.
   ///
   /// # Errors
   ///
@@ -17451,8 +17221,14 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// [`Self::is_running`] is `!shutdown && !wedged`, and it answers `false`
   /// for an absent slot, an unreadable one and a shutting-down core alike.
   /// Past that pre-flight check the pause is best-effort and reports `Ok`.
-  Future<void> pauseSubscriptions() =>
-      RustLib.instance.api.crateApiLiveSyncFfiPauseSubscriptions(that: this);
+  Future<void> pauseSubscriptions({
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) => RustLib.instance.api.crateApiLiveSyncFfiPauseSubscriptions(
+    that: this,
+    foreground: foreground,
+    background: background,
+  );
 
   /// How many long-lived subscriptions the engine pool holds right now,
   /// across every relay.
@@ -17501,7 +17277,7 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// tick's whole-session repair. It always carries the inbox REQ, so an
   /// app that is simply open can always receive an invitation.
   ///
-  /// A background burst must use [`Self::open_background_burst`] instead —
+  /// A background burst must use [`Self::open_background_burst_within`] instead —
   /// the two are separate in the core precisely because only the burst may
   /// consume a position in the inbox fold, and Rust cannot tell the callers
   /// apart through one entry point.
@@ -17521,6 +17297,26 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
         foreground: foreground,
       );
 
+  /// The burst's maintenance, to ask for after its location pass: the
+  /// `KeyPackage` and the stored sends, in what is left of the burst.
+  /// `sends_permitted` and `sends_epoch` as at
+  /// [`Self::open_background_burst_within`], read again for this call. It
+  /// does nothing when not permitted, outside a burst, and with no session;
+  /// what it took in reaches the app as anything the session receives does
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-BACKGROUND-DRIVE).
+  ///
+  /// # Errors
+  ///
+  /// Returns an error if the lock is poisoned.
+  Future<void> runBurstMaintenance({
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
+  }) => RustLib.instance.api.crateApiLiveSyncFfiRunBurstMaintenance(
+    that: this,
+    sendsPermitted: sendsPermitted,
+    sendsEpoch: sendsEpoch,
+  );
+
   /// Holds the sockets open until the engine's commit traffic has quiesced,
   /// so the pause that follows cannot cut a commit between SEND and OK
   /// (Security Rule 13).
@@ -17531,11 +17327,29 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// committed inside it — the common case costs nothing. The core call is
   /// infallible; the `Result` is the session gate.
   ///
+  /// `foreground` and `background` are
+  /// [`RelayManagerFfi::resume_driven`]'s. Away from the foreground the
+  /// session stops working as the foreground's at the call, before it waits
+  /// for anything: a hold that begins after it sends only what a relay was
+  /// already sent, and only while `background` permits it and its token
+  /// stands. A full hold already under way may still make a first send in
+  /// its current runtime call.
+  ///
+  /// A burst keeps the token it was opened with through its settle and its
+  /// pause: told of another, read since, it sends nothing more, so an ended
+  /// burst is never revived by its own end.
+  ///
   /// # Errors
   ///
   /// Returns an error if there is no active session or the lock is poisoned.
-  Future<void> settleBeforePause() =>
-      RustLib.instance.api.crateApiLiveSyncFfiSettleBeforePause(that: this);
+  Future<void> settleBeforePause({
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) => RustLib.instance.api.crateApiLiveSyncFfiSettleBeforePause(
+    that: this,
+    foreground: foreground,
+    background: background,
+  );
 
   /// Starts the live session over `groups` + `inbox_relays`, replacing any
   /// session already installed.
@@ -17548,6 +17362,13 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// may have left. The caller claims once this has returned
   /// ([`Self::claim_foreground`]), from a fresh read of the lifecycle.
   ///
+  /// `foreground` and `background` are
+  /// [`RelayManagerFfi::resume_driven`]'s, and say only what the finishing
+  /// may send again until that claim or a burst's open: in front of the
+  /// user, whatever is due, until background sends end
+  /// ([`RelayManagerFfi::end_background_sends`]); elsewhere, only while
+  /// `background` permits it and its token stands.
+  ///
   /// # Errors
   ///
   /// Returns an error if a group spec is malformed, the lock is poisoned, or a
@@ -17555,10 +17376,14 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   Future<void> startSession({
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   }) => RustLib.instance.api.crateApiLiveSyncFfiStartSession(
     that: this,
     groups: groups,
     inboxRelays: inboxRelays,
+    foreground: foreground,
+    background: background,
   );
 
   /// [`Self::start_session`] for a background wake that finds no session
@@ -17566,8 +17391,9 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
   /// subscribed, making no commit — and the caller waits out its backlog
   /// and pauses it as it does any burst
   /// (`LiveSyncCore::start_into_burst`). `budget_ms` is the OS budget the
-  /// caller measured for the burst, from now
-  /// ([`Self::open_background_burst_within`]).
+  /// caller measured for the burst, from now, and `sends_permitted` and
+  /// `sends_epoch` are as at [`Self::open_background_burst_within`]; the
+  /// start itself begins no change, and not permitted it sends nothing.
   ///
   /// # Errors
   ///
@@ -17576,11 +17402,15 @@ class LiveSyncFfiImpl extends RustOpaque implements LiveSyncFfi {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   }) => RustLib.instance.api.crateApiLiveSyncFfiStartSessionIntoBurst(
     that: this,
     groups: groups,
     inboxRelays: inboxRelays,
     budgetMs: budgetMs,
+    sendsPermitted: sendsPermitted,
+    sendsEpoch: sendsEpoch,
   );
 
   /// Stops + drops the live session (logout/teardown). Idempotent.
@@ -17887,15 +17717,16 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
         RustLib.instance.api.rust_arc_decrement_strong_count_RelayManagerFfiPtr,
   );
 
-  /// Invites `members` to the circle through the fanout driver: the circle's
-  /// older records are driven first, the invite is staged under a record of
-  /// its own and driven, and each Welcome goes from a record of its own to
+  /// Invites `members` to the circle: the invite is staged under a durable
+  /// record and sent, and each Welcome goes from a record of its own to
   /// its invitee's inbox relays once a relay takes the commit.
   ///
   /// `foreground` is the caller's word that the app is in front of its user;
   /// a change is made only then ([`RefusalFfi::ForegroundOnly`]). An invite
-  /// whose Welcome would be larger than a relay takes is undone before
-  /// anything leaves the device, whole ([`RefusalFfi::CircleFull`]).
+  /// too large for the circle's relays is undone whole, and nobody is added
+  /// ([`RefusalFfi::CircleFull`]); one whose Welcome alone every inbox relay
+  /// of its invitee refuses as too large stands
+  /// ([`EvolutionOutcomeFfi::welcome_too_large`]).
   Future<EvolutionOutcomeFfi> addMembersDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
@@ -17924,6 +17755,12 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     foreground: foreground,
   );
 
+  /// The token of the process's latch on background sends: read it BEFORE
+  /// the permission it goes with, and hand both to the call
+  /// ([`BackgroundSendsFfi::epoch`]). It waits for nothing. Never logged.
+  BigInt backgroundSendsEpoch() => RustLib.instance.api
+      .crateApiRelayManagerFfiBackgroundSendsEpoch(that: this);
+
   /// What the user needs to know first about the circle of
   /// `mls_group_id`, worst first; `None` when nothing holds it. One standing
   /// read: what holds its sends is read in the caller's claimed mode, so
@@ -17944,22 +17781,24 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     foreground: foreground,
   );
 
-  /// Creates a circle through the fanout driver: the create writes a
-  /// delivery record for each founding Welcome before it returns, and each
-  /// is then sent from it — the exact stored gift wrap, to its invitee's
-  /// inbox relays alone, until one acknowledges it. A Welcome no relay took
-  /// is sent again by later foreground drives, for a day.
+  /// Creates a circle: each founding Welcome is sent from its durable
+  /// record, to its invitee's inbox relays alone, until one acknowledges
+  /// it.
   ///
   /// `foreground` is the caller's word that the app is in front of its
   /// user; a circle is created only then ([`RefusalFfi::ForegroundOnly`]).
   /// An invitee with no inbox relay a Welcome could reach refuses the
   /// create before anything exists ([`RefusalFfi::MissingWelcomeRelays`]),
   /// as does an empty `relays` the location pool cannot serve once the
-  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]), and
-  /// a founding Welcome larger than a relay takes ([`RefusalFfi::CircleFull`]).
+  /// user's own relays are left out ([`RefusalFfi::NoLocationRelay`]). A
+  /// founding Welcome every inbox relay of its invitee refuses as too large
+  /// leaves the circle created, and is told
+  /// ([`CircleCreationOutcomeFfi::welcome_too_large`]).
+  ///
+  /// No secret is taken: the session signs as the identity it was opened
+  /// with.
   Future<CircleCreationOutcomeFfi> createCircleDriven({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     String? description,
@@ -17969,7 +17808,6 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   }) => RustLib.instance.api.crateApiRelayManagerFfiCreateCircleDriven(
     that: this,
     circle: circle,
-    identitySecretBytes: identitySecretBytes,
     members: members,
     name: name,
     description: description,
@@ -17978,20 +17816,35 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     foreground: foreground,
   );
 
-  /// Removes a single relay from the persistent connection pool by URL
-  /// and tears down its WebSocket.
+  /// Removes a single relay by URL from this manager's pool and from the
+  /// pool each open session sends on, and tears down its WebSocket there;
+  /// a session's pool with a send under way is closed whole behind it.
   ///
   /// Used by the relay-preferences UI when the user explicitly removes
   /// a relay so we do not keep leaking metadata via an idle WebSocket
-  /// to a relay the user no longer trusts. Routed through the same
-  /// `nostr_sdk::Client` that powers `publish_event`, `fetch_events`,
-  /// and `subscribe` so removal is symmetric with addition.
+  /// to a relay the user no longer trusts.
   ///
   /// Returns `Ok(())` even when the relay was never connected — the
   /// caller's intent ("stop talking to this relay") is satisfied either
   /// way.
   Future<void> disconnectRelay({required String url}) => RustLib.instance.api
       .crateApiRelayManagerFfiDisconnectRelay(that: this, url: url);
+
+  /// Ends the background sends of the process, in every session. No call
+  /// given a token read before this begins a send after it, not even to send
+  /// again a change a relay was already sent. A hold that is running may
+  /// finish the one attempt under way, and still writes a commit it had
+  /// already let go: the engine counts on that commit's answer (Security
+  /// Rule 13). For the user's choice (background sharing turned off, "Not
+  /// now", coming back to the app) and for the end of an operating system's
+  /// window. It waits for nothing, and counts though no session is open.
+  ///
+  /// No call made away from the foreground sends a change, a `KeyPackage` or
+  /// a location without a token that stands, except a press of Leave. A call
+  /// made in front ends as it began, and a live session in front is held to
+  /// no end until it is told the app has left ([`LiveSyncFfi::leave_front`]).
+  void endBackgroundSends() => RustLib.instance.api
+      .crateApiRelayManagerFfiEndBackgroundSends(that: this);
 
   /// Fetches the gift wraps (kind 1059) addressed to `circle`'s own
   /// identity, merged across `relays`.
@@ -18146,103 +17999,79 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
       .api
       .crateApiRelayManagerFfiFetchNip65Relays(that: this, pubkey: pubkey);
 
-  /// Gets the connection status of all relays.
+  /// The connection status of every relay this process sends to: this
+  /// manager's pool and the pool each open session sends on, a relay in
+  /// both once and connected when either is.
   Future<List<RelayConnectionStatusFfi>> getRelayStatus() =>
       RustLib.instance.api.crateApiRelayManagerFfiGetRelayStatus(that: this);
 
-  /// Ingests one received `kind:445` (a poll's) through the fanout driver:
-  /// its circle's records are driven first, and whatever the engine stages
-  /// on the way is recorded and driven.
+  /// Ingests one received `kind:445` (a poll's), once it is shown to be its
+  /// author's (Security Rule 16); whatever the engine stages on the way is
+  /// recorded and sent.
+  ///
+  /// `foreground` and `background` are [`Self::resume_driven`]'s. Away from
+  /// the foreground it begins no change, and sends again one a relay was
+  /// already sent only while `background` permits it and its token stands.
   Future<IngestOutcomeFfi> ingestDriven({
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => RustLib.instance.api.crateApiRelayManagerFfiIngestDriven(
     that: this,
     circle: circle,
     eventJson: eventJson,
     foreground: foreground,
+    background: background,
   );
 
-  /// Leaves the circle: the intent is written first, and from then nothing
-  /// is shared with the circle; the proposal is recorded and driven.
+  /// The user's press of Leave, taken wherever the app is by now, since it
+  /// landed in front of the user (`docs/MDK_UPSTREAM_TRACKER.md`
+  /// T-FOREGROUND-CHANGES): it is recorded before it waits for the session,
+  /// and the leave's first steps are made in one hold. Once recorded nothing
+  /// is shared with the circle, and [`Self::resume_leave_driven`] or a drive
+  /// carries the leave on. A circle there is nobody to tell of the leave —
+  /// one that has ended, one this device is alone in, a row whose group is
+  /// gone — is left at once, on this device alone.
+  ///
+  /// # Errors
+  ///
+  /// A fixed message when the press failed and no leave of the circle
+  /// stands: the user asks again.
   Future<LeaveOutcomeFfi> leaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   }) => RustLib.instance.api.crateApiRelayManagerFfiLeaveDriven(
     that: this,
     circle: circle,
     mlsGroupId: mlsGroupId,
-    foreground: foreground,
   );
 
-  /// `KeyPackage` maintenance — republish-if-missing into a stable NIP-33 `d`
-  /// slot on the user's own NIP-65 relays. Also the FIRST-publish path
-  /// (onboarding / login): a responding relay serving nothing + no tracked
-  /// slot mints a fresh package.
+  /// One tick of the account's `KeyPackage` upkeep, the first publish
+  /// included: the core reads what the user's own relays serve and MDK
+  /// decides whether to provision, republish or replace
+  /// (`CircleManager::maintain_key_package`). Fail-soft and idempotent. No
+  /// secret is taken: the session signs as the identity it was opened with.
   ///
-  /// Dart-timer-driven (the identity secret lives only in Dart, Security Rule
-  /// 9): the secret bytes are consumed per-call and zeroized. Fail-soft and
-  /// idempotent — one tick of the periodic maintenance loop.
+  /// `foreground` is the caller's claim: `true` ONLY when the app's lifecycle
+  /// reads `resumed` at the call. Without it the tick does nothing
+  /// ([`KpMaintenanceActionFfi::AwaitingForeground`]); a background burst's
+  /// own is [`LiveSyncFfi::run_burst_maintenance`]
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-FOREGROUND-CHANGES).
   ///
-  /// The tracked package lives in MDK's durable lifecycle record
-  /// (`SessionManager::tracked_key_package`); this is the scheduler over it
-  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-KP-DRIVER). Steps:
-  /// 1. Derive `Keys`/pubkey from the secret bytes (zeroized after).
-  /// 2. Honour the spec's `not_after` init-key deletion bound (4a below) —
-  ///    unconditionally, before any relay decision, because that bound does
-  ///    not depend on the transport.
-  /// 3. Probe the user's OWN NIP-65 relays (dedup'd, own-relays-only — never a
-  ///    default union, never a lookup relay; an install never seeded is seeded
-  ///    first) for kind-30443 events authored by self, and build the presence
-  ///    snapshot.
-  /// 4. A replacement staged by an earlier tick that no relay acknowledged is
-  ///    republished, byte for byte, and promoted on the first acknowledgement.
-  /// 5. Otherwise decide via [`decide_kp_maintenance`]: on `SeedD` record the
-  ///    slot and decide once more, so the same tick mints into it; on a heal
-  ///    republish the tracked event's own bytes; on a
-  ///    replacement stage a fresh package (minted and frozen in one MDK
-  ///    transaction), publish it to OWN relays only, and promote it on the
-  ///    first acknowledgement — which deletes the private material of every
-  ///    package it supersedes.
-  ///
-  /// # Lifetime-aware rotation
-  ///
-  /// A `KeyPackage` carries an MLS `Lifetime` and stops validating at
-  /// `not_after` (84 days for the OpenMLS default Haven inherits, which is
-  /// also the Marmot maximum). Past that instant the 30443 is still on the
-  /// relay and still fetchable, but every `Add` referencing it fails
-  /// validation — the account is **silently uninvitable**. So the tick asks
-  /// the package itself, never a Nostr timestamp, whether it is past
-  /// `KP_ROTATE_AT_LIFETIME_FRACTION` of its own window.
-  ///
-  /// # 4a. The `not_after` deletion bound
-  ///
-  /// `foundation/key-packages.md`: a last-resort `KeyPackage` MUST delete its
-  /// private `init_key` at the earlier of (a) confirmed publication of a
-  /// replacement — the promotion in [`Self::mint_key_package`] — or (b)
-  /// `Lifetime.not_after`. Bound (b) is transport-independent, so it runs
-  /// here even when no relay responded and nothing can be published.
-  /// Retaining it would mean a compromise of that one key decrypts *every
-  /// recorded Welcome* ever sent to it. The slot survives, so the
-  /// replacement reuses it.
-  ///
-  /// Writes the own-relay board as it goes ([`CircleManagerFfi::own_relay_board`]),
-  /// and sends each relay at most one offer of each event, settled by that
-  /// relay's own `OK`. It runs under the account's one maintenance lock, and
-  /// a request made while a pass of its kind waits for that lock joins it.
+  /// Writes the own-relay board as it goes ([`CircleManagerFfi::own_relay_board`]).
+  /// It takes turns with the relay-list pass, and a request made while a
+  /// pass of its kind waits for its turn joins it
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-OWN-PASS-TURNS).
   ///
   /// Returns a presence-only [`KpMaintenanceOutcomeFfi`] (counters + enum).
-  ///
-  /// [`decide_kp_maintenance`]: haven_core::relay::maintenance::decide_kp_maintenance
   Future<KpMaintenanceOutcomeFfi> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) => RustLib.instance.api.crateApiRelayManagerFfiMaintainKeyPackage(
     that: this,
     circle: circle,
-    identitySecretBytes: identitySecretBytes,
+    foreground: foreground,
   );
 
   /// M8-1 relay-list maintenance — republish-if-missing/drifted for the
@@ -18269,8 +18098,9 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   ///
   /// Writes the own-relay board as it goes ([`CircleManagerFfi::own_relay_board`]),
   /// and sends each relay at most one offer of each event, settled by that
-  /// relay's own `OK`. It runs under the account's one maintenance lock, and
-  /// a request made while a pass of its kind waits for that lock joins it.
+  /// relay's own `OK`. It takes turns with the `KeyPackage` tick, and a
+  /// request made while a pass of its kind waits for its turn joins it
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-OWN-PASS-TURNS).
   /// Beside the inbox list's pass, a pass asked for in the `foreground` asks
   /// each own inbox relay for this account's gift wraps and writes how each
   /// answered onto the board, which the relay settings page warns from when
@@ -18280,6 +18110,13 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   /// last answers. A foreground request joining a pass that has not begun
   /// still gets its read.
   ///
+  /// Away from the foreground a list is published only while `background`
+  /// allows it, asked before the first relay is and again before each
+  /// publish: permitted, not ended since its token was read, and with a
+  /// send's room left of its window. Otherwise the list answers
+  /// [`RelayListActionFfi::AwaitingForeground`] and the board keeps what it
+  /// has.
+  ///
   /// Returns a presence-only [`RelayListMaintenanceOutcomeFfi`].
   ///
   /// [`build_relay_list_event`]: haven_core::relay::build_relay_list_event
@@ -18288,11 +18125,13 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => RustLib.instance.api.crateApiRelayManagerFfiMaintainRelayList(
     that: this,
     circle: circle,
     identitySecretBytes: identitySecretBytes,
     foreground: foreground,
+    background: background,
   );
 
   /// Publishes a signed event that is neither a group message nor a gift
@@ -18323,30 +18162,14 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     relays: relays,
   );
 
-  /// Sends a location [`Self::seal_location_driven`] sealed, once, to the
-  /// relays its record names, and ends its record whatever was answered.
+  /// What the relays answered to the location
+  /// [`Self::seal_location_driven`] sealed and sent, told once: asked
+  /// again, [`LocationPublishFfi::Ended`]. No relay is called.
   Future<LocationPublishFfi> publishLocationDriven({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
   }) => RustLib.instance.api.crateApiRelayManagerFfiPublishLocationDriven(
     that: this,
-    circle: circle,
     sealed: sealed,
-  );
-
-  /// Drives the re-invites MDK owes — fresh key packages looked up through
-  /// this manager's invite lookup, on MDK's own pacing (5 s, 30 s, 2 min,
-  /// 10 min, 1 h, 6 h, then daily, eight lookups in all) — and then the
-  /// stored records, so a re-invite staged here is sent in the same call;
-  /// that drive's outcome, its wait included, comes back with the
-  /// re-invites. Only in the foreground.
-  Future<ReinviteDrivenFfi> reinviteDriven({
-    required CircleManagerFfi circle,
-    required bool foreground,
-  }) => RustLib.instance.api.crateApiRelayManagerFfiReinviteDriven(
-    that: this,
-    circle: circle,
-    foreground: foreground,
   );
 
   /// Removes members (hex or npub) through the fanout driver.
@@ -18363,8 +18186,8 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     foreground: foreground,
   );
 
-  /// The epoch-repair rotation through the fanout driver: a self-update of
-  /// this device's leaf, which any member may make.
+  /// The epoch repair: a self-update of this device's leaf, which any
+  /// member may ask for and a later maintenance pass makes.
   Future<RepairOutcomeFfi> repairRotationDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
@@ -18379,71 +18202,106 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
   /// Drives every stored record that has something due, in every circle: for
   /// a process the live-sync engine does not drive (no live plane — the
   /// flag-off configuration, and Android's background service).
+  ///
+  /// `foreground` is the caller's word that the app is in front of its user:
+  /// everything is then sent, the leaves asked for are carried on, and the
+  /// re-invites MDK owes are made with fresh key packages, looked up on
+  /// MDK's own pacing (5 s, 30 s, 2 min, 10 min, 1 h, 6 h, then daily, eight
+  /// lookups in all). Away from it `background` says what may be sent, and
+  /// none given means nothing is.
   Future<ResumeOutcomeFfi> resumeDriven({
     required CircleManagerFfi circle,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => RustLib.instance.api.crateApiRelayManagerFfiResumeDriven(
     that: this,
     circle: circle,
     foreground: foreground,
+    background: background,
   );
 
   /// Carries a leave on: what a start and every drive call for each circle a
-  /// leave was asked for in.
+  /// leave was asked for in. `foreground` and `background` as
+  /// [`Self::resume_driven`]'s: a background hold that may send makes the
+  /// steps still due and may end the leave; one that may not answers
+  /// [`LeaveStatusFfi::ForegroundOnly`] while one is due.
   Future<LeaveOutcomeFfi> resumeLeaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => RustLib.instance.api.crateApiRelayManagerFfiResumeLeaveDriven(
     that: this,
     circle: circle,
     mlsGroupId: mlsGroupId,
     foreground: foreground,
+    background: background,
   );
 
-  /// Runs an M7 receive-only catch-up sweep over every visible circle.
+  /// Runs an M7 catch-up sweep over every visible circle: it receives, and
+  /// then one hold sends what `sends` allows.
   ///
-  /// Best-effort + deadline-bounded; NEVER authors/merges/converges a commit.
-  /// The Dark Matter engine owns convergence + publish-before-apply, so
-  /// catch-up ingests through the single process-global session (Rule 14) and
-  /// the old `MlsWriteGate` hand-off is gone. Returns a presence-only
-  /// [`CatchupResultFfi`] (counters).
+  /// Best-effort + deadline-bounded, through the single process-global
+  /// session (Rule 14). Without `sends.permitted` it begins no change of a
+  /// circle: what was begun is finished. Once an end has landed since
+  /// `sends.epoch` was read, it sends nothing. `sends.window_ms` runs from the
+  /// call and bounds that hold; a caller in front of its user names
+  /// `max_duration_secs`' own length, so the session is free for the user's
+  /// next action, and only a caller the operating system leaves unbounded
+  /// names none. Returns a presence-only [`CatchupResultFfi`] (counters).
   Future<CatchupResultFfi> runCatchupAllCircles({
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required BackgroundSendsFfi sends,
   }) => RustLib.instance.api.crateApiRelayManagerFfiRunCatchupAllCircles(
     that: this,
     circle: circle,
     maxDurationSecs: maxDurationSecs,
+    sends: sends,
   );
 
   /// Runs only the refused-object redelivery, for only the circles that owe
   /// one ([`haven_core::relay::catchup::run_refused_refetch`]): what the live
   /// plane's `RefetchOwed` asks for. Sweeps no window and moves no cursor.
   /// Returns presence-only counters.
+  ///
+  /// `foreground` and `background` as at [`Self::ingest_driven`]; in front
+  /// too it begins no change.
   Future<CatchupResultFfi> runRefusedRefetch({
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   }) => RustLib.instance.api.crateApiRelayManagerFfiRunRefusedRefetch(
     that: this,
     circle: circle,
     maxDurationSecs: maxDurationSecs,
+    foreground: foreground,
+    background: background,
   );
 
-  /// Seals a fix for the circle and records it, in one engine hold, after
-  /// its records are driven. The sealed event goes to
-  /// [`Self::publish_location_driven`] and nowhere else.
+  /// Seals a fix for the circle and sends it once to each of its relays, in
+  /// one engine hold; [`Self::publish_location_driven`] then tells what
+  /// they answered.
+  ///
+  /// `sends_epoch` is [`Self::background_sends_epoch`], read before the
+  /// caller read whether it may share; in the foreground, immediately
+  /// before the call. An end that lands after that read stops the send, and
+  /// with it every change the circle owes a relay
+  /// ([`SendHeldFfi::Stopped`]).
   Future<SealOutcomeFfi> sealLocationDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
+    required BigInt sendsEpoch,
   }) => RustLib.instance.api.crateApiRelayManagerFfiSealLocationDriven(
     that: this,
     circle: circle,
     mlsGroupId: mlsGroupId,
     location: location,
     foreground: foreground,
+    sendsEpoch: sendsEpoch,
   );
 
   /// Steps this device down from admin: a leaving admin's second step.
@@ -18458,7 +18316,9 @@ class RelayManagerFfiImpl extends RustOpaque implements RelayManagerFfi {
     foreground: foreground,
   );
 
-  /// Disconnects from all relays.
+  /// Disconnects from all relays: this manager's, and those each open
+  /// session sends to, once no send is under way there
+  /// (`docs/MDK_UPSTREAM_TRACKER.md` T-SEND-POOL-CLOSE).
   Future<void> shutdown() =>
       RustLib.instance.api.crateApiRelayManagerFfiShutdown(that: this);
 

@@ -1,10 +1,8 @@
 //! The durable half of [`CommitNotes`], on `circles-v2.db` (the `commit_notes`
-//! and `restage_waits` tables in [`CircleStorage::initialize_schema`]).
+//! table in [`CircleStorage::initialize_schema`]).
 //!
-//! One row per circle in each, keyed as the circle rows are: a flag and a
-//! small set of fieldless notes in the first; in the second, while a circle
-//! waits before the engine's own commit is staged again, a count and the
-//! instant the wait ends — no commit, no member, no relay. And
+//! One row per circle, keyed as the circle rows are: a flag and a small set of
+//! fieldless notes — no commit, no member, no relay. And
 //! `removal_targets`: the member ids a removal set aside unmade named, one
 //! row each, for as long as its note stands. A failure is logged by its
 //! storage code alone; what it costs is said at each method of the trait.
@@ -17,8 +15,8 @@ use super::error::{CircleError, Result};
 use super::storage::CircleStorage;
 use crate::nostr::mls::types::{GroupId, MemberId, MessageId};
 use crate::nostr::mls::{
-    ChangeNote, ChangeNotice, CommitNotes, EpochStallEvidence, KeptTarget, RestageWait,
-    StallEvidence,
+    AskedChange, BroughtBack, ChangeNote, ChangeNotice, CommitNotes, EpochStallEvidence,
+    KeptTarget, StallEvidence,
 };
 
 /// Counts a write of a held member for `group_id`'s notice
@@ -31,6 +29,11 @@ fn count_a_write(tx: &rusqlite::Transaction<'_>, group_id: &GroupId) -> rusqlite
     )?;
     Ok(())
 }
+
+/// A circle, a routing id one of its rows names, and — for an id a prior
+/// routing of it used — the epoch that routing stood until; `None` for the
+/// circle's own id.
+pub type RoutingIdRow = (GroupId, [u8; 32], Option<u64>);
 
 impl CircleStorage {
     fn write_removes_nobody(&self, group_id: &GroupId, known: bool) -> Result<()> {
@@ -86,6 +89,21 @@ impl CircleStorage {
             "DELETE FROM dropped_removals WHERE mls_group_id = ?1 AND commit_id = ?2",
             params![group_id.as_slice(), commit.as_slice()],
         )? > 0)
+    }
+
+    fn read_dropped_removal(&self, group_id: &GroupId, commit: &MessageId) -> Result<bool> {
+        let conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM dropped_removals WHERE mls_group_id = ?1 AND commit_id = ?2",
+                params![group_id.as_slice(), commit.as_slice()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     fn read_repair_mark(&self, group_id: &GroupId) -> Result<bool> {
@@ -460,84 +478,6 @@ impl CircleStorage {
         Ok(())
     }
 
-    fn write_welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-        relays: &[String],
-        not_after: Option<u64>,
-    ) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        conn.execute(
-            "INSERT OR REPLACE INTO welcome_routes (mls_group_id, recipient, relays, not_after)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                group_id.as_slice(),
-                recipient,
-                relays.join("\n"),
-                not_after.map(|secs| i64::try_from(secs).unwrap_or(i64::MAX)),
-            ],
-        )?;
-        Ok(())
-    }
-
-    fn read_welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-    ) -> Result<Option<crate::nostr::mls::KeptWelcomeRoute>> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        Ok(conn
-            .query_row(
-                "SELECT relays, not_after FROM welcome_routes
-                 WHERE mls_group_id = ?1 AND recipient = ?2",
-                params![group_id.as_slice(), recipient],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
-            )
-            .optional()?
-            .map(|(relays, not_after)| {
-                (
-                    relays.lines().map(str::to_owned).collect(),
-                    not_after.map(|secs| u64::try_from(secs).unwrap_or(0)),
-                )
-            }))
-    }
-
-    /// Forgets every Welcome route kept for `group_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a database error on failure.
-    pub(crate) fn forget_welcome_routes(&self, group_id: &GroupId) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        conn.execute(
-            "DELETE FROM welcome_routes WHERE mls_group_id = ?1",
-            params![group_id.as_slice()],
-        )?;
-        Ok(())
-    }
-
-    fn delete_welcome_route(&self, group_id: &GroupId, recipient: &str) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        conn.execute(
-            "DELETE FROM welcome_routes WHERE mls_group_id = ?1 AND recipient = ?2",
-            params![group_id.as_slice(), recipient],
-        )?;
-        Ok(())
-    }
-
     fn read_change_notes(&self, group_id: &GroupId) -> Result<Vec<ChangeNote>> {
         let conn = self
             .conn()
@@ -554,47 +494,205 @@ impl CircleStorage {
         ))
     }
 
-    fn read_restage_wait(&self, group_id: &GroupId) -> Result<Option<RestageWait>> {
+    fn write_asked_change(
+        &self,
+        group_id: &GroupId,
+        asked: &MessageId,
+        removes: &[MemberId],
+    ) -> Result<()> {
+        let removes = encode_members(removes)?;
         let conn = self
             .conn()
             .lock()
             .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        Ok(conn
-            .query_row(
-                "SELECT rollbacks, not_before_ms FROM restage_waits WHERE mls_group_id = ?1",
-                params![group_id.as_slice()],
-                |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?
-            .map(|(rollbacks, not_before)| RestageWait {
-                rollbacks,
-                not_before_ms: u64::try_from(not_before).unwrap_or(0),
-            }))
-    }
-
-    fn write_restage_wait(&self, group_id: &GroupId, wait: Option<RestageWait>) -> Result<()> {
-        let conn = self
-            .conn()
-            .lock()
-            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
-        match wait {
-            Some(wait) => conn.execute(
-                "INSERT INTO restage_waits (mls_group_id, rollbacks, not_before_ms)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT (mls_group_id) DO UPDATE SET rollbacks = ?2, not_before_ms = ?3",
-                params![
-                    group_id.as_slice(),
-                    wait.rollbacks,
-                    i64::try_from(wait.not_before_ms).unwrap_or(i64::MAX)
-                ],
-            )?,
-            None => conn.execute(
-                "DELETE FROM restage_waits WHERE mls_group_id = ?1",
-                params![group_id.as_slice()],
-            )?,
-        };
+        conn.execute(
+            "INSERT OR REPLACE INTO asked_changes (mls_group_id, asked, removes)
+             VALUES (?1, ?2, ?3)",
+            params![group_id.as_slice(), asked.as_slice(), removes],
+        )?;
         Ok(())
     }
+
+    fn read_asked_changes(&self, group_id: &GroupId) -> Result<Vec<AskedChange>> {
+        let conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        let mut statement =
+            conn.prepare("SELECT asked, removes FROM asked_changes WHERE mls_group_id = ?1")?;
+        let rows = statement
+            .query_map(params![group_id.as_slice()], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(asked, removes)| {
+                Ok(AskedChange {
+                    asked: MessageId::new(asked),
+                    removes: decode_members(&removes)?,
+                })
+            })
+            .collect()
+    }
+
+    fn delete_asked_change(&self, group_id: &GroupId, asked: &MessageId) -> Result<()> {
+        let conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        conn.execute(
+            "DELETE FROM asked_changes WHERE mls_group_id = ?1 AND asked = ?2",
+            params![group_id.as_slice(), asked.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the row was new.
+    fn write_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Result<bool> {
+        let conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        let written = conn.execute(
+            "INSERT OR IGNORE INTO welcomes_told (mls_group_id, message_id) VALUES (?1, ?2)",
+            params![group_id.as_slice(), welcome.as_slice()],
+        )?;
+        Ok(written > 0)
+    }
+
+    fn read_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Result<bool> {
+        let conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM welcomes_told
+             WHERE mls_group_id = ?1 AND message_id = ?2)",
+            params![group_id.as_slice(), welcome.as_slice()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Every routing id a circle row names ([`RoutingIdRow`]). One
+    /// statement, so no row moves between two reads; a stored id that is not
+    /// a routing id's length names none and is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error.
+    pub(crate) fn routing_id_rows(&self) -> Result<Vec<RoutingIdRow>> {
+        let conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        let mut statement = conn.prepare(
+            "SELECT mls_group_id, nostr_group_id, NULL FROM circles
+             UNION ALL
+             SELECT mls_group_id, nostr_group_id, until_epoch FROM routing_history",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(group, id, until)| {
+                Some((
+                    GroupId::new(group),
+                    <[u8; 32]>::try_from(id).ok()?,
+                    until.map(|until| u64::try_from(until).unwrap_or(0)),
+                ))
+            })
+            .collect())
+    }
+
+    /// Deletes every Welcome route an earlier version kept, once: Welcome
+    /// routing is the session's own record now, and nothing reads these rows.
+    /// The flag and the delete commit together, so a run cut short runs again.
+    /// Upgrade-only (`T-UPGRADE-ONLY`): the rows name invitees.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error; nothing was deleted.
+    pub(crate) fn purge_welcome_routes_once(&self) -> Result<()> {
+        let mut conn = self
+            .conn()
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        let tx = conn.transaction()?;
+        let fresh = tx.execute(
+            "INSERT OR IGNORE INTO user_settings (key, value) VALUES (?1, '1')",
+            params![WELCOME_ROUTES_PURGED_KEY],
+        )?;
+        if fresh > 0 {
+            tx.execute("DELETE FROM welcome_routes", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// The `user_settings` key recording that the kept Welcome routes were purged.
+const WELCOME_ROUTES_PURGED_KEY: &str = "welcome_routes_purged_v1";
+
+#[cfg(test)]
+impl CircleStorage {
+    /// Plants the Welcome route an earlier version kept for `group_id`.
+    pub(super) fn plant_old_welcome_route(&self, group_id: &GroupId) {
+        self.conn()
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO welcome_routes (mls_group_id, recipient, relays, not_after)
+                 VALUES (?1, 'invitee', 'wss://inbox.example', NULL)",
+                params![group_id.as_slice()],
+            )
+            .unwrap();
+    }
+
+    /// How many Welcome routes the store holds for `group_id`.
+    pub(super) fn old_welcome_routes(&self, group_id: &GroupId) -> i64 {
+        self.conn()
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM welcome_routes WHERE mls_group_id = ?1",
+                params![group_id.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+}
+
+/// Member ids end to end, each behind its length as two big-endian bytes.
+fn encode_members(members: &[MemberId]) -> Result<Vec<u8>> {
+    let mut encoded = Vec::new();
+    for member in members {
+        let length = u16::try_from(member.as_slice().len())
+            .map_err(|_| CircleError::Storage("a member id is too long to keep".into()))?;
+        encoded.extend_from_slice(&length.to_be_bytes());
+        encoded.extend_from_slice(member.as_slice());
+    }
+    Ok(encoded)
+}
+
+fn decode_members(mut encoded: &[u8]) -> Result<Vec<MemberId>> {
+    let unread = || CircleError::Storage("a kept change could not be read".into());
+    let mut members = Vec::new();
+    while !encoded.is_empty() {
+        let (length, rest) = encoded.split_first_chunk::<2>().ok_or_else(unread)?;
+        let (member, rest) = rest
+            .split_at_checked(usize::from(u16::from_be_bytes(*length)))
+            .ok_or_else(unread)?;
+        members.push(MemberId::new(member.to_vec()));
+        encoded = rest;
+    }
+    Ok(members)
 }
 
 impl CircleStorage {
@@ -680,6 +778,13 @@ impl StallEvidence for CircleStorage {
 }
 
 impl CommitNotes for CircleStorage {
+    fn keeps_input(&self, group_id: &GroupId) -> bool {
+        self.stands_kept_input(group_id).unwrap_or_else(|e| {
+            log::warn!("a circle's kept input was not read: {}", e.code());
+            true
+        })
+    }
+
     fn set_removes_nobody(&self, group_id: &GroupId, known: bool) -> bool {
         self.write_removes_nobody(group_id, known)
             .inspect_err(|e| log::warn!("a commit's removal mark was not written: {}", e.code()))
@@ -713,6 +818,12 @@ impl CommitNotes for CircleStorage {
 
     fn take_dropped_removal(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool> {
         self.delete_dropped_removal(group_id, commit)
+            .inspect_err(|e| log::warn!("a dropped removal was not read: {}", e.code()))
+            .ok()
+    }
+
+    fn removal_dropped(&self, group_id: &GroupId, commit: &MessageId) -> Option<bool> {
+        self.read_dropped_removal(group_id, commit)
             .inspect_err(|e| log::warn!("a dropped removal was not read: {}", e.code()))
             .ok()
     }
@@ -795,12 +906,15 @@ impl CommitNotes for CircleStorage {
         group_id: &GroupId,
         by: &MessageId,
         unkeyed_asks: u32,
-    ) -> bool {
-        self.write_removal_targets_back(group_id, by, unkeyed_asks)
-            .unwrap_or_else(|e| {
+    ) -> BroughtBack {
+        match self.write_removal_targets_back(group_id, by, unkeyed_asks) {
+            Ok(true) => BroughtBack::Somebody,
+            Ok(false) => BroughtBack::Nobody,
+            Err(e) => {
                 log::warn!("a removal's targets were not brought back: {}", e.code());
-                false
-            })
+                BroughtBack::Unwritten
+            }
+        }
     }
 
     fn spend_removal_asks(&self, group_id: &GroupId, asks: u32) -> bool {
@@ -863,36 +977,55 @@ impl CommitNotes for CircleStorage {
             .map(|circle| circle.is_some())
     }
 
-    fn keep_welcome_route(
+    fn left_groups(&self) -> Option<Vec<GroupId>> {
+        // One joined anew stays listed until the next forget lets go of it.
+        Self::left_groups(self)
+            .and_then(|listed| {
+                let mut left = Vec::with_capacity(listed.len());
+                for group in listed {
+                    if self.get_circle(&group)?.is_none() {
+                        left.push(group);
+                    }
+                }
+                Ok(left)
+            })
+            .inspect_err(|e| log::warn!("the left circles were not read: {}", e.code()))
+            .ok()
+    }
+
+    fn keep_asked_change(
         &self,
         group_id: &GroupId,
-        recipient: &str,
-        relays: &[String],
-        not_after: Option<u64>,
+        asked: &MessageId,
+        removes: &[MemberId],
     ) -> bool {
-        self.write_welcome_route(group_id, recipient, relays, not_after)
-            .inspect_err(|e| log::warn!("a Welcome's route was not kept: {}", e.code()))
+        self.write_asked_change(group_id, asked, removes)
+            .inspect_err(|e| log::warn!("an asked change was not kept: {}", e.code()))
             .is_ok()
     }
 
-    fn welcome_route(
-        &self,
-        group_id: &GroupId,
-        recipient: &str,
-    ) -> std::result::Result<
-        Option<crate::nostr::mls::KeptWelcomeRoute>,
-        crate::nostr::mls::RouteUnread,
-    > {
-        self.read_welcome_route(group_id, recipient).map_err(|e| {
-            log::warn!("a Welcome's route was not read: {}", e.code());
-            crate::nostr::mls::RouteUnread
-        })
+    fn asked_changes(&self, group_id: &GroupId) -> Option<Vec<AskedChange>> {
+        self.read_asked_changes(group_id)
+            .inspect_err(|e| log::warn!("a circle's asked changes were not read: {}", e.code()))
+            .ok()
     }
 
-    fn forget_welcome_route(&self, group_id: &GroupId, recipient: &str) {
-        if let Err(e) = self.delete_welcome_route(group_id, recipient) {
-            log::warn!("a Welcome's route was not forgotten: {}", e.code());
+    fn forget_asked_change(&self, group_id: &GroupId, asked: &MessageId) {
+        if let Err(e) = self.delete_asked_change(group_id, asked) {
+            log::warn!("an asked change was not forgotten: {}", e.code());
         }
+    }
+
+    fn mark_welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+        self.write_welcome_told(group_id, welcome)
+            .inspect_err(|e| log::warn!("a Welcome's end was not recorded as told: {}", e.code()))
+            .ok()
+    }
+
+    fn welcome_told(&self, group_id: &GroupId, welcome: &MessageId) -> Option<bool> {
+        self.read_welcome_told(group_id, welcome)
+            .inspect_err(|e| log::warn!("a Welcome's told end was not read: {}", e.code()))
+            .ok()
     }
 
     fn removal_targets(&self, group_id: &GroupId) -> Option<Vec<MemberId>> {
@@ -904,19 +1037,6 @@ impl CommitNotes for CircleStorage {
         self.read_kept_removals(group_id)
             .inspect_err(|e| log::warn!("a removal's targets were not read: {}", e.code()))
             .ok()
-    }
-
-    fn restage_wait(&self, group_id: &GroupId) -> Option<RestageWait> {
-        self.read_restage_wait(group_id).unwrap_or_else(|e| {
-            log::warn!("a circle's re-staging wait was not read: {}", e.code());
-            None
-        })
-    }
-
-    fn set_restage_wait(&self, group_id: &GroupId, wait: Option<RestageWait>) {
-        if let Err(e) = self.write_restage_wait(group_id, wait) {
-            log::warn!("a circle's re-staging wait was not written: {}", e.code());
-        }
     }
 }
 
@@ -1050,6 +1170,7 @@ mod tests {
                 && storage.take_out_removal_targets(&circle, &[member(5)], 12, None)
                 && held(&storage, &circle) == [member(3)]
                 && storage.bring_back_removal_targets(&circle, &other_commit, 2)
+                    == BroughtBack::Somebody
                 && held(&storage, &circle).len() == 3
                 && asks(&storage, 4) == Some(2)
                 && asks(&storage, 5) == Some(2),
@@ -1060,7 +1181,7 @@ mod tests {
             storage.take_out_removal_targets(&circle, &[member(5)], 12, Some(&commit))
                 && storage.spend_removal_asks(&circle, 2)
                 && asks(&storage, 3) == Some(2)
-                && storage.bring_back_removal_targets(&circle, &commit, 2)
+                && storage.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Somebody
                 && held(&storage, &circle).len() == 3,
             "a pass of several commits did not spend every held target's asks, or the \
              withdrawal of the commit a target is keyed to did not bring it back",
@@ -1068,13 +1189,13 @@ mod tests {
         assert!(storage.take_out_removal_targets(&circle, &[member(4)], 12, Some(&commit)));
         storage.forget_gone_removal_targets(&circle, 12);
         assert!(
-            storage.bring_back_removal_targets(&circle, &commit, 2)
+            storage.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Somebody
                 && storage.take_out_removal_targets(&circle, &[member(4)], 12, Some(&commit)),
             "a member taken out at the horizon's edge was forgotten",
         );
         storage.forget_gone_removal_targets(&circle, 13);
         assert!(
-            !storage.bring_back_removal_targets(&circle, &commit, 2)
+            storage.bring_back_removal_targets(&circle, &commit, 2) == BroughtBack::Nobody
                 && held(&storage, &circle) == [member(3), member(5)],
             "a member taken out past the horizon was not forgotten",
         );
@@ -1119,7 +1240,10 @@ mod tests {
             assert!(storage.removal_targets(&circle).is_none());
             assert!(storage.kept_removals(&circle).is_none());
             assert!(!storage.take_out_removal_targets(&circle, named, 0x5e17, Some(&commit)));
-            assert!(!storage.bring_back_removal_targets(&circle, &commit, 2));
+            assert_eq!(
+                storage.bring_back_removal_targets(&circle, &commit, 2),
+                BroughtBack::Unwritten
+            );
             assert!(!storage.spend_removal_asks(&circle, 2));
             assert!(storage.taken_out_by(&circle, &named[0]).is_none());
             assert!(!storage.spend_target_asks(&circle, named, 2));
@@ -1205,86 +1329,6 @@ mod tests {
         );
     }
 
-    /// A Welcome's route is kept per circle and per invitee, read back as it
-    /// was kept, survives a reopen of the store, and is forgotten alone.
-    #[test]
-    fn a_welcomes_route_is_kept_per_circle_and_invitee_until_forgotten() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("circles.db");
-        let circle = GroupId::from_slice(&[0xa7; 32]);
-        let other = GroupId::from_slice(&[0xa8; 32]);
-        let relays = vec![
-            "wss://one.route.example.com".to_string(),
-            "wss://two.route.example.com".to_string(),
-        ];
-        {
-            let storage = CircleStorage::new(&path, None).unwrap();
-            assert!(storage.keep_welcome_route(&circle, "aa", &relays, Some(1_900_000_000)));
-            assert!(storage.keep_welcome_route(&other, "aa", &relays[..1], None));
-        }
-        let storage = CircleStorage::new(&path, None).unwrap();
-        assert_eq!(
-            storage.welcome_route(&circle, "aa"),
-            Ok(Some((relays.clone(), Some(1_900_000_000))))
-        );
-        assert_eq!(
-            storage.welcome_route(&other, "aa"),
-            Ok(Some((relays[..1].to_vec(), None)))
-        );
-        assert_eq!(storage.welcome_route(&circle, "bb"), Ok(None));
-        storage.forget_welcome_route(&circle, "aa");
-        assert_eq!(storage.welcome_route(&circle, "aa"), Ok(None));
-        assert_eq!(
-            storage.welcome_route(&other, "aa"),
-            Ok(Some((relays[..1].to_vec(), None))),
-            "forgetting one circle's route took another's",
-        );
-    }
-
-    /// A store that fails to keep, read or forget a Welcome's route says so
-    /// by its storage code alone: no circle, no invitee, no relay.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_failure_to_keep_or_read_a_welcomes_route_names_nobody() {
-        let storage = CircleStorage::in_memory().unwrap();
-        storage
-            .conn()
-            .lock()
-            .unwrap()
-            .execute_batch("DROP TABLE welcome_routes;")
-            .unwrap();
-        let circle = GroupId::from_slice(&[0xa7; 32]);
-        let invitee = hex::encode([0xc4; 32]);
-        let relay = "wss://route-canary9e2b.example.com";
-        let lines = crate::test_log::capture_log_lines(async {
-            assert!(!storage.keep_welcome_route(&circle, &invitee, &[relay.to_string()], None));
-            assert!(storage.welcome_route(&circle, &invitee).is_err());
-            storage.forget_welcome_route(&circle, &invitee);
-        })
-        .await;
-        for expected in [
-            "a Welcome's route was not kept",
-            "a Welcome's route was not read",
-            "a Welcome's route was not forgotten",
-        ] {
-            assert!(
-                lines.iter().any(|line| line.contains(expected)),
-                "a failed write or read of a Welcome's route must be reported: {expected}"
-            );
-        }
-        for needle in [hex::encode(circle.as_slice()), invitee] {
-            for prefix in [&needle[..8], &needle[needle.len() - 8..]] {
-                assert!(
-                    lines.iter().all(|line| !line.contains(prefix)),
-                    "a line about a Welcome's route carries an identifier"
-                );
-            }
-        }
-        assert!(
-            lines.iter().all(|line| !line.contains("route-canary9e2b")),
-            "a line about a Welcome's route carries a relay",
-        );
-    }
-
     #[test]
     fn a_circles_removal_mark_is_unknown_until_set_and_after_it_is_cleared() {
         let storage = CircleStorage::in_memory().unwrap();
@@ -1352,10 +1396,7 @@ mod tests {
             .conn()
             .lock()
             .unwrap()
-            .execute_batch(
-                "ALTER TABLE commit_notes RENAME TO elsewhere;
-                 ALTER TABLE restage_waits RENAME TO elsewhere_too;",
-            )
+            .execute_batch("ALTER TABLE commit_notes RENAME TO elsewhere;")
             .unwrap();
 
         let lines = crate::test_log::capture_log_lines(async {
@@ -1375,18 +1416,6 @@ mod tests {
                 None,
                 "a note that cannot be read was read as not standing",
             );
-            storage.set_restage_wait(
-                &circle,
-                Some(RestageWait {
-                    rollbacks: 1,
-                    not_before_ms: 1_700_000_123_456,
-                }),
-            );
-            assert_eq!(
-                storage.restage_wait(&circle),
-                None,
-                "a wait that cannot be read was made up",
-            );
         })
         .await;
 
@@ -1396,8 +1425,6 @@ mod tests {
             "a change's outcome was not recorded",
             "a change's outcome was not cleared",
             "a circle's change outcomes were not read",
-            "a circle's re-staging wait was not written",
-            "a circle's re-staging wait was not read",
         ] {
             assert!(
                 lines.iter().any(|line| line.starts_with(said)),
@@ -1406,41 +1433,9 @@ mod tests {
         }
         let all = lines.concat().to_lowercase();
         assert!(
-            !all.contains("c7c7")
-                && !all.contains("199, 199")
-                && !all.contains("elsewhere")
-                && !all.contains("1700000123456"),
-            "a storage failure's line names the circle, quotes the statement or tells an instant",
+            !all.contains("c7c7") && !all.contains("199, 199") && !all.contains("elsewhere"),
+            "a storage failure's line names the circle or quotes the statement",
         );
-    }
-
-    #[test]
-    fn a_circles_restage_wait_is_kept_until_it_is_ended_and_touches_nothing_else() {
-        let storage = CircleStorage::in_memory().unwrap();
-        let circle = GroupId::from_slice(&[1; 32]);
-        let other = GroupId::from_slice(&[2; 32]);
-        let wait = RestageWait {
-            rollbacks: 2,
-            not_before_ms: 1_700_000_120_000,
-        };
-
-        assert_eq!(storage.restage_wait(&circle), None);
-        assert!(storage.set_removes_nobody(&circle, true));
-        assert!(storage.note(&circle, ChangeNote::RemovalUndone));
-        storage.set_restage_wait(&circle, Some(wait));
-        assert_eq!(storage.restage_wait(&circle), Some(wait));
-        assert_eq!(
-            storage.restage_wait(&other),
-            None,
-            "the wait is the circle's own"
-        );
-        assert!(
-            storage.removes_nobody(&circle) && storage.peek(&circle) == [ChangeNote::RemovalUndone],
-            "recording a wait changed the circle's mark or its notes",
-        );
-        storage.set_restage_wait(&circle, None);
-        assert_eq!(storage.restage_wait(&circle), None);
-        assert_eq!(storage.peek(&circle), [ChangeNote::RemovalUndone]);
     }
 
     #[test]
@@ -1453,5 +1448,313 @@ mod tests {
         assert!(storage.removes_nobody(&circle));
         assert!(storage.set_removes_nobody(&circle, false));
         assert_eq!(storage.peek(&circle), [ChangeNote::ChangeUndone]);
+    }
+}
+
+// ── The asked changes, the oversized Welcomes, the purge and the upgrade
+// mark: kept apart from `tests` above, whose owner is another change. ──────
+#[cfg(test)]
+mod spine_tests {
+    use super::*;
+    use crate::nostr::mls::types::GroupIdExt;
+    use crate::nostr::mls::UpgradeMarker;
+
+    fn stored(dir: &tempfile::TempDir) -> CircleStorage {
+        CircleStorage::new(&dir.path().join("circles.db"), None).expect("the store opens")
+    }
+
+    fn drop_table(storage: &CircleStorage, table: &str) {
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch(&format!("DROP TABLE {table}"))
+            .unwrap();
+    }
+
+    #[test]
+    fn asked_changes_and_oversized_welcomes_are_kept_per_circle() {
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::nostr::mls::asked_changes_and_oversized_welcomes_are_kept_per_circle(&stored(&dir));
+
+        // What the helper left standing is on disk, not in the handle.
+        let reopened = stored(&dir);
+        let (circle, change) = (GroupId::from_slice(&[5; 32]), MessageId::new(vec![2; 32]));
+        let kept = reopened.asked_changes(&circle).expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].asked, change);
+        assert!(kept[0].removes.is_empty());
+        assert_eq!(
+            reopened.welcome_told(&circle, &MessageId::new(vec![9; 32])),
+            Some(true)
+        );
+    }
+
+    /// A removal recorded as not made reads so after a reopen, for its own
+    /// circle and id alone, until it is taken away; a store that cannot say
+    /// says nothing.
+    #[test]
+    fn a_removal_recorded_as_not_made_reads_so_until_it_is_taken_away() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (circle, other) = (GroupId::from_slice(&[7; 32]), GroupId::from_slice(&[8; 32]));
+        let (removal, another) = (MessageId::new(vec![1; 32]), MessageId::new(vec![2; 32]));
+        assert!(stored(&dir).keep_dropped_removal(&circle, &removal));
+
+        let storage = stored(&dir);
+        for _ in 0..2 {
+            assert_eq!(storage.removal_dropped(&circle, &removal), Some(true));
+        }
+        assert_eq!(storage.removal_dropped(&circle, &another), Some(false));
+        assert_eq!(storage.removal_dropped(&other, &removal), Some(false));
+        assert_eq!(storage.take_dropped_removal(&circle, &removal), Some(true));
+        assert_eq!(storage.removal_dropped(&circle, &removal), Some(false));
+        drop_table(&storage, "dropped_removals");
+        assert_eq!(storage.removal_dropped(&circle, &removal), None);
+    }
+
+    #[test]
+    fn a_circles_asked_changes_go_with_the_circle() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let (leaving, staying) = (GroupId::from_slice(&[7; 32]), GroupId::from_slice(&[8; 32]));
+        let (asked, welcome) = (MessageId::new(vec![1; 32]), MessageId::new(vec![2; 32]));
+        let member = MemberId::new(vec![3; 32]);
+        for circle in [&leaving, &staying] {
+            assert!(storage.keep_asked_change(circle, &asked, std::slice::from_ref(&member)));
+            assert_eq!(storage.mark_welcome_told(circle, &welcome), Some(true));
+        }
+
+        storage.delete_circle(&leaving).unwrap();
+
+        assert_eq!(
+            storage.asked_changes(&leaving).map(|kept| kept.len()),
+            Some(0)
+        );
+        assert_eq!(storage.welcome_told(&leaving, &welcome), Some(false));
+        assert_eq!(
+            storage.asked_changes(&staying).map(|kept| kept.len()),
+            Some(1)
+        );
+        assert_eq!(storage.welcome_told(&staying, &welcome), Some(true));
+    }
+
+    /// A store that cannot say answers "unknown" to every read and "not
+    /// written" to every write, and its lines name neither circle nor change.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unreadable_store_answers_unknown_for_asked_changes_and_oversized_welcomes() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let (circle, asked) = (
+            GroupId::from_slice(&[0x41; 32]),
+            MessageId::new(vec![0x42; 32]),
+        );
+        let member = MemberId::new(vec![0x43; 32]);
+        // A kept change whose members cannot be decoded is unread, never
+        // "removes nobody".
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO asked_changes (mls_group_id, asked, removes) VALUES (?1, ?2, X'0005AA')",
+                params![circle.as_slice(), asked.as_slice()],
+            )
+            .unwrap();
+        assert!(storage.asked_changes(&circle).is_none());
+
+        drop_table(&storage, "asked_changes");
+        drop_table(&storage, "welcomes_told");
+        let lines = crate::test_log::capture_log_lines(async {
+            assert!(!storage.keep_asked_change(&circle, &asked, std::slice::from_ref(&member)));
+            assert!(storage.asked_changes(&circle).is_none());
+            storage.forget_asked_change(&circle, &asked);
+            assert_eq!(storage.mark_welcome_told(&circle, &asked), None);
+            assert_eq!(storage.welcome_told(&circle, &asked), None);
+        })
+        .await;
+        assert_eq!(lines.len(), 5, "premise: every failure is logged");
+        for planted in [&[0x41_u8; 32], &[0x42; 32], &[0x43; 32]] {
+            let hex = hex::encode(planted);
+            assert!(
+                lines.iter().all(|line| !line.contains(&hex[..8])),
+                "a failed write's line named what it was for",
+            );
+        }
+    }
+
+    /// Two targets, the second refused: neither is kept, and the answer says
+    /// so. A write that lands answers `true`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn keep_removal_targets_is_false_only_when_nothing_was_written() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = GroupId::from_slice(&[0x51; 32]);
+        let (first, second) = (MemberId::new(vec![0x52; 32]), MemberId::new(vec![0x53; 32]));
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_second BEFORE INSERT ON removal_targets
+                 WHEN NEW.member = X'{0}'
+                 BEGIN SELECT RAISE(ABORT, 'refused {0}'); END;",
+                hex::encode(second.as_slice()),
+            ))
+            .unwrap();
+        let before = storage.notice(&circle);
+
+        let mut kept = true;
+        let lines = crate::test_log::capture_log_lines(async {
+            kept = storage.keep_removal_targets(&circle, &[first.clone(), second.clone()], 4, 0);
+        })
+        .await;
+
+        assert!(!kept);
+        assert_eq!(storage.removal_targets(&circle), Some(Vec::new()));
+        assert_eq!(
+            storage.kept_removals(&circle).map(|kept| kept.len()),
+            Some(0)
+        );
+        // The write the refused batch counted was rolled back with it: a
+        // notice read before it still acknowledges.
+        assert!(storage.acknowledge(&circle, &before));
+        let planted = hex::encode(second.as_slice());
+        assert!(
+            lines.iter().all(|line| !line.contains(&planted[..8])),
+            "a refused write's line named a member",
+        );
+
+        assert!(storage.keep_removal_targets(&circle, std::slice::from_ref(&first), 4, 0));
+        assert_eq!(storage.removal_targets(&circle), Some(vec![first]));
+    }
+
+    #[test]
+    fn old_welcome_route_rows_are_purged_once() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = GroupId::from_slice(&[0x61; 32]);
+        storage.plant_old_welcome_route(&circle);
+        assert_eq!(storage.old_welcome_routes(&circle), 1, "premise");
+
+        storage.purge_welcome_routes_once().unwrap();
+        assert_eq!(storage.old_welcome_routes(&circle), 0);
+
+        // Once: a row written after the purge is not this purge's to delete.
+        storage.plant_old_welcome_route(&circle);
+        storage.purge_welcome_routes_once().unwrap();
+        assert_eq!(storage.old_welcome_routes(&circle), 1);
+    }
+
+    /// A purge whose delete fails leaves its flag unset, so the next runs it.
+    #[test]
+    fn a_purge_that_fails_is_run_again() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = GroupId::from_slice(&[0x62; 32]);
+        storage.plant_old_welcome_route(&circle);
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_purge BEFORE DELETE ON welcome_routes
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+        assert!(storage.purge_welcome_routes_once().is_err());
+
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER refuse_purge")
+            .unwrap();
+        storage.purge_welcome_routes_once().unwrap();
+        assert_eq!(storage.old_welcome_routes(&circle), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_upgrade_marker_survives_a_reopen_and_reads_none_when_the_store_cannot_say() {
+        let dir = tempfile::TempDir::new().unwrap();
+        {
+            let storage = stored(&dir);
+            assert_eq!(storage.upgraded(), Some(false));
+            assert!(storage.mark_upgraded());
+            assert_eq!(storage.upgraded(), Some(true));
+        }
+        let storage = stored(&dir);
+        assert_eq!(storage.upgraded(), Some(true));
+
+        drop_table(&storage, "user_settings");
+        let lines = crate::test_log::capture_log_lines(async {
+            assert_eq!(
+                storage.upgraded(),
+                None,
+                "an unreadable mark read as an answer"
+            );
+            assert!(
+                !storage.mark_upgraded(),
+                "an unwritten mark was reported written"
+            );
+        })
+        .await;
+        assert_eq!(lines.len(), 2, "premise: both failures are logged");
+    }
+
+    #[test]
+    fn the_routing_id_rows_are_each_circles_own_id_and_its_prior_ids() {
+        use crate::circle::storage::PriorRouting;
+        use crate::circle::types::{Circle, CircleType};
+        let storage = CircleStorage::in_memory().unwrap();
+        let (moved, short) = (GroupId::from_slice(&[1; 32]), GroupId::from_slice(&[2; 32]));
+        for (group, id) in [(&moved, [0xa1; 32]), (&short, [0xb1; 32])] {
+            storage
+                .save_circle(&Circle {
+                    mls_group_id: group.clone(),
+                    nostr_group_id: id,
+                    display_name: "Test".to_string(),
+                    circle_type: CircleType::LocationSharing,
+                    relays: Vec::new(),
+                    created_at: 1,
+                    updated_at: 1,
+                })
+                .unwrap();
+        }
+        storage
+            .keep_prior_routing(
+                &moved,
+                &PriorRouting {
+                    nostr_group_id: [0xa0; 32],
+                    relays: &[],
+                    until_epoch: 7,
+                    oldest_kept: 0,
+                    written_at: 1,
+                },
+            )
+            .unwrap();
+        // An id that is not a routing id's length names none.
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE circles SET nostr_group_id = x'0102' WHERE mls_group_id = ?1",
+                params![short.as_slice()],
+            )
+            .unwrap();
+
+        let mut rows: Vec<_> = storage
+            .routing_id_rows()
+            .unwrap()
+            .into_iter()
+            .map(|(group, id, until)| (group.as_slice().to_vec(), id, until))
+            .collect();
+        rows.sort();
+
+        let of_moved = moved.as_slice().to_vec();
+        assert_eq!(
+            rows,
+            [
+                (of_moved.clone(), [0xa0; 32], Some(7)),
+                (of_moved, [0xa1; 32], None),
+            ]
+        );
+        drop_table(&storage, "routing_history");
+        assert!(storage.routing_id_rows().is_err());
     }
 }

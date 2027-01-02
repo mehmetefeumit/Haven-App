@@ -1,55 +1,50 @@
 #!/usr/bin/env bash
-# CI guard: a self-update is authored only while a post-join obligation MDK
-# wrote at a join is open, or from the user's repair entry — never by a wake,
-# a timer or a drain (V2-22, A-3; `INV-E-NO-PERIODIC-REKEY`).
+# CI guard: a self-update is made only to discharge what MDK recorded at a join
+# or because the user asked for the repair, and never periodically
+# (`INV-E-NO-PERIODIC-REKEY`).
 #
 # ## Why this exists
 #
-# `SendIntent::SelfUpdate` rotates this device's leaf and moves the circle's
-# epoch. Haven makes exactly two: the repair the user asks for
-# (`Publishing::repair_rotation`, reached only from the bridge's
-# `repair_rotation_driven`), and the one post-join self-update MDK records at
-# every Welcome join (`cgka-engine/src/group_lifecycle.rs` 52-105), made by a
-# full drive after catch-up (`Publishing::post_join`, run in a
-# `DriveMode::Full` block of `Publishing::resume`). A timer may SERVE that
-# one-shot obligation through the drive it already wakes; it may never
-# ORIGINATE one. MDK also QUEUES a self-update it cannot make now and drains
-# it later with none of Haven's gates (`message_processor/mod.rs` 1177-1231),
-# so a queued one is retired inside the hold that queued it, and again in the
-# hold of every full advance.
+# A self-update rotates this device's leaf and moves the circle's epoch. MDK's
+# runtime authors it, in a maintenance pass, from an obligation: one it writes
+# itself at every join, one `schedule_manual_self_update` writes, and a
+# periodic one it would write for every circle under
+# `PeriodicMaintenancePolicy::EnabledForNewGroups`. Haven decides who writes
+# the second, that the third is never written, and who runs a pass. It also
+# builds one self-update that no relay is ever sent: the one it stages and
+# rolls back to abandon a removal the user dismissed.
 #
-# ## What it enforces (production Rust of `haven-core/src`,
-# `haven/rust_builder/src` and `tooling/soak/src`; `#[cfg(test)]` items and
-# `#[cfg(any(test, feature = "test-utils"))]` items brace-walked out, string
-# contents and line comments dropped, `frb_generated` excluded)
+# ## What it enforces, in the shipped Rust of the three source trees
+# (scripts/ci/lib/rust_view.sh: test items, comments and literals left out)
 #
-#   1. Exactly one construction of `SendIntent::SelfUpdate`, inside
-#      `send_self_update_now` (a pattern — `{ .. }`, a `|` arm, a `=>` arm,
-#      a `matches!` — is not a construction).
-#   2. `send_self_update_now` is called only from `repair_self_update_staging`
-#      and `post_join_self_update_staging`, and from both.
-#   3. The post-join self-update is made only by a full drive:
-#      `.post_join_self_update_staging(` is called only from the circle
-#      manager's wrapper of the same name and from `Publishing::post_join`,
-#      which tests `DriveMode::Full` before it; `self.post_join(` is called
-#      only from `resume`, inside a block opened by
-#      `if self.mode.mode() == DriveMode::Full {`. `settle_post_join` names
-#      `MaintenanceTrigger::PostJoin`, and `post_join_due` calls it.
-#   4. `repair_epoch_rotation_staging` is called only from
-#      `Publishing::repair_rotation`, which is called only from the bridge's
-#      `repair_rotation_driven`; neither name appears in `processor.rs`,
-#      `session.rs`, `catchup.rs` or `retick.rs`.
-#   5. Every `put_maintenance_obligation(` sits in `settle_post_join`, whose
-#      only phases are `Complete`, `Failed` and the one re-open to
-#      `CatchUp`. `MaintenanceTrigger::Periodic`, `MaintenanceTrigger::Manual`,
-#      `EnabledForNewGroups`, `schedule_manual_self_update` and
-#      `run_due_maintenance` appear nowhere; every
-#      `put_periodic_maintenance_policy(` passes `Disabled`.
-#   6. No `tokio::time`, `spawn`, `interval` or `sleep` in the bodies of the
-#      functions above.
-#   7. No queued self-update survives a hold: `send_self_update_now` calls
-#      `retire_queued_self_updates(`, and `advance_once_for_drive` calls it
-#      before its `advance_convergence(`.
+#   1. `SendIntent::SelfUpdate` is built once, in `abandon_staged_removal`
+#      (nostr/mls/host.rs), which rolls the staged one back and deletes one MDK
+#      queued instead. A pattern (`{ .. }`, a `|` or `=>` arm, a `matches!`) is
+#      not a construction.
+#   2. `schedule_manual_self_update` is named once, in `repair_epoch_rotation`
+#      (circle/manager.rs), after `rotation_decision(` was asked and its `Skip`
+#      returned.
+#   3. MDK's pass is asked for only as `run_due_maintenance_holding`, by the
+#      drive guard's method of that name (host.rs), which only `run_spaced`
+#      (nostr/mls/maintenance.rs) calls; and `run_spaced` only from the two
+#      entries of (8), so every pass holds the circles not caught up.
+#   4. The periodic policy is set once, to `Disabled`, in `build_runtime`
+#      (nostr/mls/open.rs); `EnabledForNewGroups` and the store's own
+#      `put_periodic_maintenance_policy` appear nowhere.
+#   5. `pause_maintenance`, `resume_maintenance`, every write of an obligation
+#      by hand (`put_maintenance_obligation`, `put_group_maintenance`,
+#      `post_join_eose_updates`) and `mark_post_join_subscription_installed`,
+#      which lets a joiner's self-update go ahead on a timeout with catch-up
+#      unfinished, appear nowhere.
+#   6. `mark_post_join_eose`, which starts the clock of a joiner's self-update,
+#      is named once, in `start_post_join_grace`, which only `run_maintenance`
+#      calls and which reads `caught_up` first.
+#   7. `repair_epoch_rotation` is called once, in the bridge's
+#      `repair_rotation_driven`: no wake, plane or tick asks for a rotation.
+#   8. `run_maintenance` and `run_due_maintenance` are called only from the
+#      functions listed in PASS_CALLERS, and each of them still calls one.
+#      The soak rig's post-join settle is one of them; it never ships.
+#   9. None of the functions above arms a timer, a task or a sleep.
 #
 # Pure-grep gate (no Rust toolchain), part of the shared repo-guards job.
 #
@@ -57,243 +52,134 @@
 #   check_self_update_sites.sh            # check the repo
 #   check_self_update_sites.sh --self-test
 #
-# Exit codes: 0 pass; 1 violation (including a missing file); 2 misuse.
+# Exit codes: 0 pass; 1 violation; 2 misuse, or a tree this guard cannot read.
 
 set -Eeuo pipefail
-LITERAL_FREE="$(cat "$(dirname "${BASH_SOURCE[0]}")/lib/literal_free.awk")"
-readonly LITERAL_FREE
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly HERE
+# shellcheck source=scripts/ci/lib/rust_view.sh
+. "${HERE}/lib/rust_view.sh"
 
 SCRIPT_NAME="check_self_update_sites"
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-readonly PROD_DIRS=("haven-core/src" "haven/rust_builder/src" "tooling/soak/src")
-readonly SESSION="haven-core/src/nostr/mls/manager.rs"
+REPO_ROOT="$(cd "${HERE}/../.." && pwd)"
+readonly SOURCE_DIRS=("haven-core/src" "haven/rust_builder/src" "tooling/soak/src")
+readonly HOST="haven-core/src/nostr/mls/host.rs"
+readonly MAINTENANCE="haven-core/src/nostr/mls/maintenance.rs"
+readonly OPEN="haven-core/src/nostr/mls/open.rs"
 readonly CIRCLE="haven-core/src/circle/manager.rs"
-readonly FANOUT="haven-core/src/relay/fanout.rs"
 readonly BRIDGE="haven/rust_builder/src/api.rs"
-readonly REQUIRED=("${SESSION}" "${CIRCLE}" "${FANOUT}" "${BRIDGE}")
-readonly NO_REPAIR=(
-  "haven-core/src/relay/live_sync/processor.rs"
-  "haven-core/src/relay/live_sync/session.rs"
-  "haven-core/src/relay/catchup.rs"
-  "haven-core/src/relay/retick.rs"
+readonly REQUIRED=("${HOST}" "${MAINTENANCE}" "${OPEN}" "${CIRCLE}" "${BRIDGE}")
+readonly PASS_CALLERS=(
+  "haven-core/src/circle/manager.rs:maintain_key_package"
+  "haven-core/src/relay/catchup.rs:drive_circles"
+  "haven-core/src/relay/fanout.rs:resume"
+  "haven-core/src/relay/live_sync/processor.rs:burst_maintenance"
+  "haven-core/src/relay/live_sync/processor.rs:drive_due"
+  "tooling/soak/src/rig/circle.rs:maintain"
 )
 readonly UNTIMED=(
-  "send_self_update_now" "repair_self_update_staging" "post_join_self_update_staging"
-  "settle_post_join" "post_join_due" "post_join_may_stage" "post_join"
+  "${HOST}:abandon_staged_removal" "${HOST}:run_due_maintenance_holding"
+  "${MAINTENANCE}:run_maintenance" "${MAINTENANCE}:run_due_maintenance"
+  "${MAINTENANCE}:run_spaced" "${MAINTENANCE}:start_post_join_grace"
+  "${CIRCLE}:repair_epoch_rotation" "${BRIDGE}:repair_rotation_driven"
 )
-readonly SELF_TEST_FIXTURES=17
+readonly SELF_TEST_FIXTURES=43
 
 log() { printf '\033[1;34m[%s]\033[0m %s\n' "${SCRIPT_NAME}" "$*"; }
 fail_msg() { printf '\033[1;31m[%s] FAIL:\033[0m %s\n' "${SCRIPT_NAME}" "$*" >&2; }
 
-# The production view of one file: `<line><TAB><enclosing fn><TAB><code>`,
-# test and test-utils items walked out, literals and comments dropped.
-prod_view() { # prod_view <file>
-  awk "${LITERAL_FREE}"'
-    { L[NR] = $0 }
-    END {
-      depth = 0; pending = 0; skipping = 0; itemdepth = 0; opened = 0; fn_name = ""
-      for (j = 1; j <= NR; j++) {
-        t = L[j]
-        lfree = literal_free(t); tmp = lfree; o = gsub(/[{]/, "", tmp)
-        tmp = lfree; c = gsub(/[}]/, "", tmp)
-        attr = (t ~ /^[[:space:]]*#\[cfg\(test\)\]/ \
-          || t ~ /^[[:space:]]*#\[cfg\(any\(test, feature = "test-utils"\)\)\]/)
-        if (!skipping && attr) { pending = 1; depth += o - c; continue }
-        if (pending && !skipping) {
-          if (t ~ /^[[:space:]]*#\[/ || t ~ /^[[:space:]]*$/) { depth += o - c; continue }
-          skipping = 1; itemdepth = depth; opened = 0; pending = 0; parens = 0
-        }
-        if (skipping) {
-          depth += o - c
-          tmp = lfree; parens += gsub(/[(]/, "", tmp); tmp = lfree; parens -= gsub(/[)]/, "", tmp)
-          if (depth > itemdepth) opened = 1
-          # An item with no body (a field, a `use`, a statement) ends at its
-          # own `;` or `,` — not at one inside a signature still open.
-          if ((opened && depth <= itemdepth) || (!opened && parens <= 0 && lfree ~ /[;,][[:space:]]*$/)) skipping = 0
-          continue
-        }
-        depth += o - c
-        if (t ~ /^[[:space:]]*(\/\/|\*|\/\*)/) continue
-        if (match(lfree, /(^|[^A-Za-z0-9_])fn [a-z_0-9]+/)) {
-          f = substr(lfree, RSTART, RLENGTH); sub(/^.*fn /, "", f); fn_name = f
-        }
-        printf "%d\t%s\t%s\n", j, fn_name, lfree
-      }
-    }
-  ' "$1"
-}
-
-# Every production file, as `<rel>` lines.
-prod_files() { # prod_files <root>
-  local root="$1" dir
-  for dir in "${PROD_DIRS[@]}"; do
-    [[ -d "${root}/${dir}" ]] || continue
-    find "${root}/${dir}" -name '*.rs' ! -name 'frb_generated*.rs' -printf '%P\n' |
-      sed "s#^#${dir}/#"
-  done | sort
-}
-
-# `<rel><TAB><line><TAB><fn><TAB><code>` for every production line of the tree.
-tree_view() { # tree_view <root>
-  local root="$1" rel
-  while IFS= read -r rel; do
-    prod_view "${root}/${rel}" | sed "s#^#${rel}\t#"
-  done < <(prod_files "${root}")
-}
+# A name as a word, in any spelling: called, path-qualified or taken as a value.
+word() { printf '(^|[^A-Za-z0-9_])%s([^A-Za-z0-9_]|$)' "$1"; }
 
 run_checks() { # run_checks <root>
   local root="$1" fail=0 view rel
   for rel in "${REQUIRED[@]}"; do
     if [[ ! -f "${root}/${rel}" ]]; then
-      fail_msg "${rel} is missing: a path this gate reads does not exist."
-      fail=1
+      fail_msg "${rel} is missing: a path this guard reads does not exist."
+      return 2
     fi
   done
-  (( fail == 0 )) || return 1
-  view="$(tree_view "${root}")"
+  view="$(rust_tree_view "${root}" "${SOURCE_DIRS[@]}")" || return 2
 
-  # 1. One construction, in send_self_update_now.
+  # _only <rule> <name> <expected sites, one a line> : the name is written at
+  # exactly those sites, each as often as it is listed.
+  _only() {
+    local got
+    got="$(view_sites "${view}" "$(word "$2")" | sort)"
+    [[ "${got}" == "$(sort <<<"$3")" ]] && return 0
+    fail_msg "[$1] \`$2\` is written at [${got//$'\n'/; }], expected [${3//$'\n'/; }]."
+    fail=1
+  }
+  # _in_order <rule> <file:fn> <what it means> <regex>... : each on a later or
+  # the same line of that function than the one before.
+  _in_order() {
+    local rule="$1" site="$2" means="$3" body re at=0 next
+    shift 3
+    body="$(awk -F'\t' -v s="${site}" '$1 ":" $3 == s { print $4 }' <<<"${view}")"
+    for re in "$@"; do
+      next="$(awk -v at="${at}" -v re="${re}" 'NR >= at && $0 ~ re { print NR; exit }' <<<"${body}")"
+      if [[ -z "${next}" ]]; then
+        fail_msg "[${rule}] ${site} does not ${means}."
+        fail=1
+        return 0
+      fi
+      at="${next}"
+    done
+  }
+
   local built
   built="$(awk -F'\t' '
     $4 ~ /SendIntent::SelfUpdate/ && $4 !~ /[.][.]/ && $4 !~ /^[[:space:]]*[|]/ \
-      && $4 !~ /=>/ && $4 !~ /matches!/ { print $1 ":" $2 " (fn " $3 ")" }
-  ' <<<"${view}")"
-  if [[ "$(grep -c . <<<"${built}" || true)" != 1 ]] \
-    || [[ "${built}" != "${SESSION}:"*" (fn send_self_update_now)" ]]; then
-    fail_msg "[1] \`SendIntent::SelfUpdate\` is constructed at [${built//$'\n'/; }], expected \
-exactly once, in \`send_self_update_now\`."
+      && $4 !~ /=>/ && $4 !~ /matches!/ { print $1 ":" $3 }' <<<"${view}")"
+  if [[ "${built}" != "${HOST}:abandon_staged_removal" ]]; then
+    fail_msg "[1] \`SendIntent::SelfUpdate\` is built at [${built//$'\n'/; }], expected exactly \
+once, in \`abandon_staged_removal\`."
     fail=1
   fi
+  _in_order 1 "${HOST}:abandon_staged_removal" "roll back the self-update it stages" \
+    'SendIntent::SelfUpdate' 'rollback_prepared_session_commit[(]'
+  _in_order 1 "${HOST}:abandon_staged_removal" "delete the self-update MDK queued instead" \
+    'SendIntent::SelfUpdate' 'PreparedSessionSend::Queued' 'delete_queued_outbound_intent[(]'
 
-  # 2. Who asks the engine.
-  local askers
-  askers="$(awk -F'\t' '$4 ~ /([.]|::)send_self_update_now[(]/ { print $3 }' <<<"${view}" |
-    sort -u | tr '\n' ' ')"
-  if [[ "${askers}" != "post_join_self_update_staging repair_self_update_staging " ]]; then
-    fail_msg "[2] \`send_self_update_now\` is called from [${askers}], expected exactly the \
-repair's and the post-join's staging."
-    fail=1
-  fi
+  _only 2 schedule_manual_self_update "${CIRCLE}:repair_epoch_rotation"
+  _in_order 2 "${CIRCLE}:repair_epoch_rotation" "return on a rotation decided against before it schedules one" \
+    '= rotation_decision[(]' 'if let RotationDecision::Skip' 'return Ok[(]' 'schedule_manual_self_update[(]'
 
-  # 3. The post-join is a full drive's.
-  local stagers
-  stagers="$(awk -F'\t' '$4 ~ /[.]post_join_self_update_staging[(]/ { print $1 ":" $3 }' \
-    <<<"${view}" | sort -u | tr '\n' ' ')"
-  if [[ "${stagers}" != "${CIRCLE}:post_join_self_update_staging ${FANOUT}:post_join " ]]; then
-    fail_msg "[3] the post-join self-update is staged from [${stagers}], expected only the \
-circle manager's wrapper and \`Publishing::post_join\`."
-    fail=1
-  fi
-  if ! awk -F'\t' -v f="${FANOUT}" '
-      $1 == f && $3 == "post_join" && $4 ~ /DriveMode::Full/ { full = 1 }
-      $1 == f && $3 == "post_join" && $4 ~ /post_join_self_update_staging[(]/ { ok = full; seen = 1 }
-      END { exit !(seen && ok) }' <<<"${view}"; then
-    fail_msg "[3] \`Publishing::post_join\` does not test \`DriveMode::Full\` before it stages."
-    fail=1
-  fi
-  local callers
-  callers="$(awk -F'\t' '$4 ~ /self[.]post_join[(]/ { print $1 ":" $3 }' <<<"${view}" |
-    sort -u | tr '\n' ' ')"
-  if [[ "${callers}" != "${FANOUT}:resume " ]]; then
-    fail_msg "[3] \`self.post_join(\` is called from [${callers}], expected only \`resume\`."
-    fail=1
-  elif ! awk -F'\t' -v f="${FANOUT}" '
-      $1 == f && $3 == "resume" && $4 ~ /self[.]post_join[(]/ { ok = (prev ~ /^[[:space:]]*if self[.]mode[.]mode[(][)] == DriveMode::Full [{][[:space:]]*$/); seen = 1 }
-      $1 == f && $3 == "resume" && $4 !~ /^[[:space:]]*$/ { prev = $4 }
-      END { exit !(seen && ok) }' <<<"${view}"; then
-    fail_msg "[3] \`resume\` calls \`self.post_join(\` outside a block opened by \
-\`if self.mode.mode() == DriveMode::Full {\`."
-    fail=1
-  fi
-  if ! awk -F'\t' -v f="${SESSION}" '$1 == f && $3 == "settle_post_join" && $4 ~ /MaintenanceTrigger::PostJoin/ { s = 1 }
-      $1 == f && $3 == "post_join_due" && $4 ~ /settle_post_join[(]/ { d = 1 }
-      END { exit !(s && d) }' <<<"${view}"; then
-    fail_msg "[3] \`settle_post_join\` no longer names \`MaintenanceTrigger::PostJoin\`, or \
-\`post_join_due\` no longer settles first."
-    fail=1
-  fi
+  _only 3 run_due_maintenance_holding "${HOST}:run_due_maintenance_holding
+${MAINTENANCE}:run_spaced"
+  _only 3 run_spaced "${MAINTENANCE}:run_due_maintenance
+${MAINTENANCE}:run_maintenance"
 
-  # 4. The repair is the bridge's alone.
-  local repairs
-  repairs="$(awk -F'\t' '$4 ~ /([.]|::)repair_epoch_rotation_staging[(]/ && $4 !~ /fn repair_epoch_rotation_staging/ { print $1 ":" $3 }' \
-    <<<"${view}" | sort -u | tr '\n' ' ')"
-  if [[ "${repairs}" != "${FANOUT}:repair_rotation " ]]; then
-    fail_msg "[4] \`repair_epoch_rotation_staging\` is called from [${repairs}], expected only \
-\`Publishing::repair_rotation\`."
-    fail=1
-  fi
-  repairs="$(awk -F'\t' '$4 ~ /[.]repair_rotation[(]/ { print $1 ":" $3 }' <<<"${view}" |
-    sort -u | tr '\n' ' ')"
-  if [[ "${repairs}" != "${BRIDGE}:repair_rotation_driven " ]]; then
-    fail_msg "[4] \`.repair_rotation(\` is called from [${repairs}], expected only the bridge's \
-\`repair_rotation_driven\`."
-    fail=1
-  fi
-  for rel in "${NO_REPAIR[@]}"; do
-    if awk -F'\t' -v f="${rel}" '$1 == f && $4 ~ /repair_rotation|repair_epoch_rotation_staging/ { found = 1 } END { exit !found }' <<<"${view}"; then
-      fail_msg "[4] ${rel} names the repair: no wake, plane or sweep may reach it."
+  _only 4 set_periodic_maintenance_policy "${OPEN}:build_runtime"
+  _in_order 4 "${OPEN}:build_runtime" "turn periodic maintenance off" \
+    'set_periodic_maintenance_policy[(]PeriodicMaintenancePolicy::Disabled[)]'
+  local name
+  for name in EnabledForNewGroups put_periodic_maintenance_policy; do _only 4 "${name}" ""; done
+  for name in pause_maintenance resume_maintenance put_maintenance_obligation \
+    put_group_maintenance post_join_eose_updates mark_post_join_subscription_installed; do
+    _only 5 "${name}" ""
+  done
+
+  _only 6 mark_post_join_eose "${MAINTENANCE}:start_post_join_grace"
+  _only 6 start_post_join_grace "${MAINTENANCE}:run_maintenance"
+  _in_order 6 "${MAINTENANCE}:start_post_join_grace" "keep to the circles caught up with" \
+    'caught_up[.]contains[(]' 'mark_post_join_eose[(]'
+
+  _only 7 repair_epoch_rotation "${BRIDGE}:repair_rotation_driven"
+
+  _only 8 'run(_due)?_maintenance' "$(printf '%s\n' "${PASS_CALLERS[@]}")"
+
+  local site
+  for site in "${UNTIMED[@]}"; do
+    if awk -F'\t' -v s="${site}" '$1 ":" $3 == s && $4 ~ /tokio::time|spawn|interval|sleep/ { found = 1 }
+        END { exit !found }' <<<"${view}"; then
+      fail_msg "[9] ${site} arms a timer, a task or a sleep."
       fail=1
     fi
   done
-
-  # 5. The obligation writes and the policy.
-  local writers phases
-  writers="$(awk -F'\t' '$4 ~ /put_maintenance_obligation[(]/ { print $1 ":" $3 }' <<<"${view}" |
-    sort -u | tr '\n' ' ')"
-  if [[ "${writers}" != "${SESSION}:settle_post_join " ]]; then
-    fail_msg "[5] an obligation is written from [${writers}], expected only \`settle_post_join\`."
-    fail=1
-  fi
-  phases="$(awk -F'\t' -v f="${SESSION}" '$1 == f && $3 == "settle_post_join" {
-      rest = $4
-      while (match(rest, /MaintenancePhase::[A-Za-z]+/)) {
-        print substr(rest, RSTART + 18, RLENGTH - 18); rest = substr(rest, RSTART + RLENGTH)
-      }
-    }' <<<"${view}")"
-  if grep -qvxE 'Complete|Failed|CatchUp' <<<"${phases}" \
-    || [[ "$(grep -cx CatchUp <<<"${phases}" || true)" != 1 ]]; then
-    fail_msg "[5] \`settle_post_join\` names phases [${phases//$'\n'/ }], expected only Complete \
-and Failed, and CatchUp once (the re-open)."
-    fail=1
-  fi
-  local banned
-  banned="$(awk -F'\t' '$4 ~ /MaintenanceTrigger::(Periodic|Manual)|EnabledForNewGroups|schedule_manual_self_update|run_due_maintenance/ { print $1 ":" $2 }' <<<"${view}")"
-  if [[ -n "${banned}" ]]; then
-    fail_msg "[5] periodic or manual maintenance is named at [${banned//$'\n'/; }]."
-    fail=1
-  fi
-  if awk -F'\t' '$4 ~ /put_periodic_maintenance_policy[(]/ && $4 !~ /PeriodicMaintenancePolicy::Disabled/ { found = 1 } END { exit !found }' <<<"${view}"; then
-    fail_msg "[5] a \`put_periodic_maintenance_policy(\` does not pass \`Disabled\`."
-    fail=1
-  fi
-
-  # 6. Nothing here arms a timer.
-  local fn
-  for fn in "${UNTIMED[@]}"; do
-    if awk -F'\t' -v fn="${fn}" '$3 == fn && $4 ~ /tokio::time|spawn|interval|sleep/ { found = 1 } END { exit !found }' <<<"${view}"; then
-      fail_msg "[6] \`${fn}\` arms a timer, a task or a sleep."
-      fail=1
-    fi
-  done
-
-  # 7. No queued self-update survives a hold.
-  if ! awk -F'\t' -v f="${SESSION}" '$1 == f && $3 == "send_self_update_now" && $4 ~ /retire_queued_self_updates[(]/ { found = 1 } END { exit !found }' <<<"${view}"; then
-    fail_msg "[7] \`send_self_update_now\` no longer retires a self-update the engine queued."
-    fail=1
-  fi
-  if ! awk -F'\t' -v f="${SESSION}" '$1 == f && $3 == "advance_once_for_drive" {
-        if ($4 ~ /retire_queued_self_updates[(]/) r = NR
-        if ($4 ~ /advance_convergence[(]/ && !a) a = NR
-      }
-      END { exit !(r && a && r < a) }' <<<"${view}"; then
-    fail_msg "[7] \`advance_once_for_drive\` does not retire queued self-updates before its \
-full advance."
-    fail=1
-  fi
 
   (( fail == 0 )) || return 1
-  log "OK: a self-update is made only by the repair and the post-join, under a full drive."
+  log "OK: a self-update is asked for by the repair alone, periodic maintenance is off, and a pass runs from ${#PASS_CALLERS[@]} reviewed functions."
 }
 
 self_test() {
@@ -301,153 +187,182 @@ self_test() {
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
   trap "rm -rf '${tmp}'" RETURN
-  local session circle fanout bridge
-  session='impl SessionManager {
-    pub(crate) async fn repair_self_update_staging(&self, g: &G) {
-        let r = self.send_self_update_now(&mut s, g).await;
-    }
-    pub(crate) async fn post_join_self_update_staging(&self, g: &G) {
-        let r = self.send_self_update_now(&mut s, g).await;
-    }
-    async fn send_self_update_now(&self, s: &mut S, g: &G) {
-        let r = s
-            .send(SendIntent::SelfUpdate {
-                group_id: g.clone(),
-            })
-            .await;
-        self.retire_queued_self_updates(s, g);
-    }
-    fn retire_queued_self_updates(&self, s: &mut S, g: &G) -> bool {
-        matches!(q.intent, SendIntent::SelfUpdate { .. })
-    }
-    fn settle_post_join(&self, s: &S) {
-        if o.trigger != MaintenanceTrigger::PostJoin || o.phase == MaintenancePhase::Failed {}
-        let p = if a { MaintenancePhase::Failed } else if b { MaintenancePhase::Complete } else { MaintenancePhase::CatchUp };
-        s.put_maintenance_obligation(&o);
-    }
-    pub(crate) async fn post_join_due(&self) {
-        let open = self.settle_post_join(&s);
-    }
-    async fn advance_once_for_drive(&self, s: &mut S, g: &G) {
-        let r = if self.retire_queued_self_updates(s, g) {
-            s.advance_convergence(g).await
-        };
-    }
-    fn open(&self) {
-        s.put_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled);
-    }
-}
-#[cfg(any(test, feature = "test-utils"))]
-pub async fn queue_self_update_intent_for_test(&self, g: &G) {
-    self.queue(SendIntent::SelfUpdate {
-        group_id: g.clone(),
-    });
-}'
-  circle='impl CircleManager {
-    pub(crate) async fn post_join_self_update_staging(&self, g: &G) {
-        self.session.post_join_self_update_staging(g).await
-    }
-}'
-  fanout='impl Publishing {
-    pub async fn repair_rotation(&self, c: &C, g: &G) {
-        c.repair_epoch_rotation_staging(g).await
-    }
-    pub async fn resume(&self, c: &C) {
-        if self.mode.mode() == DriveMode::Full {
-            self.post_join(c, &mut pass).await;
+  local host maintenance open circle bridge
+  host='impl Receive<'"'"'_> {
+    async fn abandon_staged_removal(&mut self, group: &GroupId) {
+        let staged = self.rt.confirm_commit_without_publish_with_audit_context(
+            SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            },
+        );
+        match staged {
+            Ok(PreparedSessionSend::Commit(commit)) => {
+                self.rt.rollback_prepared_session_commit(commit)
+            }
+            Ok(PreparedSessionSend::Queued(mut effects)) => {
+                store.delete_queued_outbound_intent(&queued.intent_id)
+            }
         }
     }
-    async fn post_join(&self, c: &C) {
-        if self.mode.mode() != DriveMode::Full { return; }
-        c.post_join_self_update_staging(g).await;
+    fn group_of(intent: &SendIntent) -> &GroupId {
+        match intent {
+            SendIntent::Leave { group_id }
+            | SendIntent::SelfUpdate { group_id }
+            | SendIntent::EnableDisbanding { group_id } => group_id,
+        }
+    }
+    pub(super) async fn run_due_maintenance_holding(&mut self, held: &[GroupId]) {
+        self.0.rt.run_due_maintenance_holding(held).await
+    }
+}'
+  maintenance='impl Drive<'"'"'_> {
+    pub async fn run_maintenance(&mut self) {
+        self.start_post_join_grace(&groups);
+        self.run_spaced(spaced).await
+    }
+    pub async fn run_due_maintenance(&mut self) {
+        self.run_spaced(spaced).await
+    }
+    async fn run_spaced(&mut self, spaced: Spaced) {
+        self.run_due_maintenance_holding(&held).await
+    }
+    fn start_post_join_grace(&mut self, groups: &[GroupId]) {
+        let due = groups.iter().filter(|group| caught_up.contains(*group));
+        for group in due {
+            rt.mark_post_join_eose(&group);
+        }
+    }
+}'
+  open='fn build_runtime() {
+    runtime
+        .set_periodic_maintenance_policy(PeriodicMaintenancePolicy::Disabled)
+}'
+  circle='impl CircleManager {
+    pub async fn repair_epoch_rotation(&self, group: &GroupId) {
+        let decision = rotation_decision(&inputs);
+        if let RotationDecision::Skip(reason) = decision {
+            return Ok(RepairOutcome::Skipped(reason));
+        }
+        d.local(Some(group), |rt| rt.schedule_manual_self_update(group));
     }
 }'
   bridge='impl RelayManagerFfi {
     pub async fn repair_rotation_driven(&self) {
-        p.repair_rotation(c, g).await
+        circle.inner.repair_epoch_rotation(&group, now);
     }
 }'
-  _case() { # _case <name> <expected rc> <session> <circle> <fanout> <bridge> [extra file] [extra text]
-    local name="$1" expect="$2" root rc=0
+  local -A at=([host]="${HOST}" [maintenance]="${MAINTENANCE}" [open]="${OPEN}" [circle]="${CIRCLE}" [bridge]="${BRIDGE}")
+  # _case <label> <rc[:marker]> [<part or file> <old> <new>] : the reviewed
+  # shape, with <old> replaced in one part, or <new> appended to it when <old>
+  # is empty. WITHOUT names a file, UNCALLED a pass caller, to leave out.
+  _case() {
+    local label="$1" want="${2%%:*}" marker="" got=0 root f part text file out
+    [[ "$2" == *:* ]] && marker="${2#*:}"
     root="${tmp}/${checked}"
     mkdir -p "${root}/haven-core/src/nostr/mls" "${root}/haven-core/src/circle" \
-      "${root}/haven-core/src/relay/live_sync" "${root}/haven/rust_builder/src"
-    [[ -n "$3" ]] && printf '%s\n' "$3" >"${root}/${SESSION}"
-    printf '%s\n' "$4" >"${root}/${CIRCLE}"
-    printf '%s\n' "$5" >"${root}/${FANOUT}"
-    printf '%s\n' "$6" >"${root}/${BRIDGE}"
-    [[ -n "${7:-}" ]] && printf '%s\n' "$8" >"${root}/$7"
-    run_checks "${root}" >/dev/null 2>&1 || rc=$?
+      "${root}/haven-core/src/relay/live_sync" "${root}/haven/rust_builder/src" \
+      "${root}/tooling/soak/src/rig"
+    for part in host maintenance open circle bridge; do
+      [[ "${at[${part}]}" == "${WITHOUT:-}" ]] && continue
+      printf '%s\n' "${!part}" >"${root}/${at[${part}]}"
+    done
+    for f in "${PASS_CALLERS[@]}"; do
+      [[ "${f}" == "${UNCALLED:-}" ]] && continue
+      printf 'async fn %s() {\n    drive.run_maintenance(state).await;\n}\n' "${f##*:}" >>"${root}/${f%%:*}"
+    done
+    if (( $# > 2 )); then
+      file="${root}/${at[$3]:-$3}"
+      if [[ -z "$4" ]]; then
+        printf '%s\n' "$5" >>"${file}"
+      else
+        text="$(cat "${file}")"
+        [[ "${text}" == *"$4"* ]] || { echo "self-test: '${label}' replaces nothing" >&2; fails=1; }
+        printf '%s\n' "${text/"$4"/"$5"}" >"${file}"
+      fi
+    fi
+    out="$(run_checks "${root}" 2>&1)" || got=$?
     checked=$((checked + 1))
-    if [[ "${rc}" != "${expect}" ]]; then
-      echo "self-test: '${name}' exited ${rc}, expected ${expect}" >&2
-      fails=$((fails + 1))
+    if [[ "${got}" == "${want}" && ( -z "${marker}" || "${out}" == *"${marker}"* ) ]]; then
+      printf '  \033[1;32mPASS\033[0m %s (rc=%d)\n' "${label}" "${got}"
+    else
+      printf '  \033[1;31mFAIL\033[0m %s (want %s, got rc=%d)\n' "${label}" "$2" "${got}" >&2
+      fails=1
     fi
   }
-  _case "the reviewed shape passes" 0 "${session}" "${circle}" "${fanout}" "${bridge}"
-  _case "a missing session file FAILS" 1 "" "${circle}" "${fanout}" "${bridge}"
-  _case "a test-utils seam with a signature over lines is walked out" 0 "${session}
-#[cfg(any(test, feature = \"test-utils\"))]
-pub async fn seam_for_test(
-    &self,
-    g: &G,
-) -> R {
-    self.queue(SendIntent::SelfUpdate {
-        group_id: g.clone(),
-    });
-}" "${circle}" "${fanout}" "${bridge}"
-  _case "[1] a second construction FAILS" 1 "${session}
-fn sneak(&self) { s.send(SendIntent::SelfUpdate { group_id: g }); }" \
-    "${circle}" "${fanout}" "${bridge}"
-  _case "[1] a construction elsewhere FAILS" 1 "${session}" "${circle}" "${fanout}" "${bridge}" \
-    "haven-core/src/relay/live_sync/processor.rs" 'fn drive_due(&self) {
-    s.send(SendIntent::SelfUpdate {
-        group_id: g,
-    });
+  echo "${SCRIPT_NAME}.sh --self-test"
+  local processor="haven-core/src/relay/live_sync/processor.rs"
+  _case "the reviewed shape passes" 0
+  WITHOUT="${HOST}" _case "a missing host.rs cannot be judged" 2
+  _case "a test that builds and repairs passes" 0 circle "" '#[cfg(test)]
+mod tests {
+    async fn t() {
+        drive.send(SendIntent::SelfUpdate { group_id }).await;
+        manager.repair_epoch_rotation(&g, 0).await;
+    }
 }'
-  _case "[2] a third asker FAILS" 1 "${session}
-fn tick(&self) { self.send_self_update_now(&mut s, g).await; }" \
-    "${circle}" "${fanout}" "${bridge}"
-  _case "[3] a post-join staged from a plane FAILS" 1 "${session}" "${circle}" "${fanout}" \
-    "${bridge}" "haven-core/src/relay/catchup.rs" 'fn sweep(&self) { c.post_join_self_update_staging(g).await; }'
-  _case "[3] a post-join outside the full block FAILS" 1 "${session}" "${circle}" \
-    "${fanout/        if self.mode.mode() == DriveMode::Full \{/        \{}" "${bridge}"
-  _case "[3] a post-join with no full test FAILS" 1 "${session}" "${circle}" \
-    "${fanout/        if self.mode.mode() != DriveMode::Full \{ return; \}/}" "${bridge}"
-  _case "[4] the repair from a plane FAILS" 1 "${session}" "${circle}" "${fanout}" "${bridge}" \
-    "haven-core/src/relay/live_sync/session.rs" 'fn serve(&self) { p.repair_rotation(c, g).await; }'
-  _case "[4] the repair staged from elsewhere FAILS" 1 "${session}" "${circle}
-fn tick(&self) { self.repair_epoch_rotation_staging(g).await; }" "${fanout}" "${bridge}"
-  _case "[5] an obligation written elsewhere FAILS" 1 "${session}
-fn arm(&self) { s.put_maintenance_obligation(&o); }" "${circle}" "${fanout}" "${bridge}"
-  _case "[5] another phase FAILS" 1 \
-    "${session/MaintenancePhase::CatchUp/MaintenancePhase::Jitter}" \
-    "${circle}" "${fanout}" "${bridge}"
-  _case "[5] periodic enrolment FAILS" 1 \
-    "${session/PeriodicMaintenancePolicy::Disabled/PeriodicMaintenancePolicy::EnabledForNewGroups}" \
-    "${circle}" "${fanout}" "${bridge}"
-  _case "[6] a timer in the due read FAILS" 1 \
-    "${session/let open = self.settle_post_join(&s);/let open = self.settle_post_join(\&s); tokio::time::sleep(d).await;}" \
-    "${circle}" "${fanout}" "${bridge}"
-  _case "[7] no retirement in the send FAILS" 1 \
-    "${session/        self.retire_queued_self_updates(s, g);/}" \
-    "${circle}" "${fanout}" "${bridge}"
-  _case "[7] no retirement before the full advance FAILS" 1 \
-    "${session/let r = if self.retire_queued_self_updates(s, g) \{/let r = if true \{}" \
-    "${circle}" "${fanout}" "${bridge}"
+  _case "a match on a queued one passes" 0 maintenance "" \
+    'fn queued() -> bool { matches!(q.intent, SendIntent::SelfUpdate { .. }) }'
+  _case "a second construction FAILS" "1:[1]" "${processor}" "" \
+    'fn tick() { d.send(SendIntent::SelfUpdate { group_id: g }); }'
+  _case "an abandon that does not roll back FAILS" "1:[1]" host \
+    'self.rt.rollback_prepared_session_commit(commit)' 'Ok(commit)'
+  _case "an abandon that keeps a queued one FAILS" "1:[1]" host \
+    'store.delete_queued_outbound_intent(&queued.intent_id)' 'Ok(queued)'
+  _case "a rotation scheduled elsewhere FAILS" "1:[2]" "${processor}" "" \
+    'fn tick() { rt.schedule_manual_self_update(g); }'
+  _case "a rotation scheduled undecided FAILS" "1:[2]" circle \
+    'let decision = rotation_decision(&inputs);' 'let decision = RotationDecision::Rotate;'
+  _case "a rotation scheduled though skipped FAILS" "1:[2]" circle \
+    'return Ok(RepairOutcome::Skipped(reason));' 'note(reason);'
+  _case "a pass asked of the runtime elsewhere FAILS" "1:[3]" "${processor}" "" \
+    'fn tick() { rt.run_due_maintenance_holding(&[]); }'
+  _case "a pass past the spacing FAILS" "1:[3]" "${processor}" "" \
+    'fn tick() { drive.run_spaced(all); }'
+  _case "periodic maintenance on FAILS" "1:[4]" open \
+    'PeriodicMaintenancePolicy::Disabled' 'PeriodicMaintenancePolicy::EnabledForNewGroups'
+  _case "a policy set again FAILS" "1:[4]" circle "" \
+    'fn arm() { rt.set_periodic_maintenance_policy(p); }'
+  _case "a policy written to the store FAILS" "1:[4]" circle "" \
+    'fn arm() { store.put_periodic_maintenance_policy(p); }'
+  _case "maintenance paused FAILS" "1:[5]" "${processor}" "" 'fn pause() { rt.pause_maintenance(); }'
+  _case "maintenance resumed FAILS" "1:[5]" "${processor}" "" 'fn wake() { rt.resume_maintenance(); }'
+  _case "an obligation written by hand FAILS" "1:[5]" circle "" \
+    'fn arm() { store.put_maintenance_obligation(&o); }'
+  _case "a group's maintenance written by hand FAILS" "1:[5]" circle "" \
+    'fn arm() { s.put_group_maintenance(&o); }'
+  _case "a grace prepared by hand FAILS" "1:[5]" circle "" \
+    'fn arm() { rt.post_join_eose_updates(g); }'
+  _case "a catch-up given up on a timer FAILS" "1:[5]" circle "" \
+    'fn arm() { rt.mark_post_join_subscription_installed(g); }'
+  _case "a grace started elsewhere FAILS" "1:[6]" "${processor}" "" \
+    'fn eose() { rt.mark_post_join_eose(g); }'
+  _case "a grace started for a circle not caught up FAILS" "1:[6]" maintenance \
+    '.filter(|group| caught_up.contains(*group))' ''
+  _case "a tick asking for the repair FAILS" "1:[7]" "${processor}" "" \
+    'fn tick() { for g in groups { circle.repair_epoch_rotation(g, now); } }'
+  _case "a second repair in the bridge FAILS" "1:[7]" bridge "" \
+    'fn rotate_all() { CircleManager::repair_epoch_rotation(&c, g, now); }'
+  _case "a pass from a function not reviewed FAILS" "1:[8]" "${processor}" "" \
+    'fn tick() { drive.run_due_maintenance(state); }'
+  UNCALLED="${PASS_CALLERS[2]}" _case "a listed caller that runs no pass FAILS" "1:[8]"
+  _case "a timer in the repair FAILS" "1:[9]" circle \
+    'let decision =' 'tokio::time::sleep(day).await; let decision ='
+  local shape text
+  for shape in "${SHIPPED_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a repair ${shape%%|*} FAILS" "1:[7]" circle "" "${text//@/"c.repair_epoch_rotation(g, 0)"}"
+  done
+  for shape in "${NO_CODE_SHAPES[@]}"; do
+    text="${shape#*|}"
+    _case "a repair ${shape%%|*} passes" 0 circle "" "${text//@/"c.repair_epoch_rotation(g, 0)"}"
+  done
+  _case "a string left open cannot be judged" 2 circle "" 'const A: &str = "{;'
   if (( fails )); then echo "self-test: FAILED" >&2; return 1; fi
   if (( checked != SELF_TEST_FIXTURES )); then
     echo "self-test: ran ${checked} fixture(s), expected exactly ${SELF_TEST_FIXTURES}." >&2
     return 1
   fi
-  local rel
-  for rel in "${REQUIRED[@]}" "${NO_REPAIR[@]}"; do
-    if [[ ! -f "${REPO_ROOT}/${rel}" ]]; then
-      echo "self-test: ${rel}, a path this gate names, does not exist." >&2
-      return 1
-    fi
-  done
-  log "OK: self-test passed (${checked} fixtures; every named path exists)."
+  log "OK: self-test passed (${checked} fixtures)."
 }
 
 case "${1:-}" in

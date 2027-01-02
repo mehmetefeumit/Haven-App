@@ -83,32 +83,24 @@ void main() {
           gate,
         );
 
-        final secret = await alice.getSecretBytes();
-        final CircleCreationOutcomeFfi created;
-        try {
-          created = await createCircleOwingWelcomes(
-            manager: alice.circleManager,
-            relayManager: relayManager,
-            identitySecretBytes: secret,
-            members: [bobKp],
-            name: 'Redelivery Circle',
-            circleType: 'location_sharing',
-            relays: <String>[ctx.relay.url],
-            scenario: 'redelivery',
-          );
-        } finally {
-          secret.fillRange(0, secret.length, 0);
-        }
+        final created = await createCircleOwingWelcomes(
+          manager: alice.circleManager,
+          relayManager: relayManager,
+          members: [bobKp],
+          name: 'Redelivery Circle',
+          circleType: 'location_sharing',
+          relays: <String>[ctx.relay.url],
+          scenario: 'redelivery',
+        );
         expect(created.welcomesTotal, 1);
         expect(
           created.welcomesSent,
           0,
           reason: 'premise: the inbox was down, so no relay took the Welcome',
         );
-        expect(
-          created.unsentRecipients.map((hex) => hex.toLowerCase()),
-          [bob.pubkeyHex.toLowerCase()],
-        );
+        expect(created.unsentRecipients.map((hex) => hex.toLowerCase()), [
+          bob.pubkeyHex.toLowerCase(),
+        ]);
         expect(gate.sentWrapIds, isEmpty, reason: 'premise: nothing got in');
 
         gate.up(swallowFirstOk: true);
@@ -167,22 +159,15 @@ void main() {
         if (bobKp == null) {
           throw StateError('[redelivery] no KeyPackage for Bob');
         }
-        final secret = await alice.getSecretBytes();
-        final CircleCreationOutcomeFfi created;
-        try {
-          created = await createCircleOwingWelcomes(
-            manager: alice.circleManager,
-            relayManager: relayManager,
-            identitySecretBytes: secret,
-            members: [bobKp],
-            name: 'Redelivery Invite Circle',
-            circleType: 'location_sharing',
-            relays: <String>[ctx.relay.url],
-            scenario: 'redelivery',
-          );
-        } finally {
-          secret.fillRange(0, secret.length, 0);
-        }
+        final created = await createCircleOwingWelcomes(
+          manager: alice.circleManager,
+          relayManager: relayManager,
+          members: [bobKp],
+          name: 'Redelivery Invite Circle',
+          circleType: 'location_sharing',
+          relays: <String>[ctx.relay.url],
+          scenario: 'redelivery',
+        );
         final groupId = created.circle!.mlsGroupId;
 
         final carolKp = await _inboxBehind(

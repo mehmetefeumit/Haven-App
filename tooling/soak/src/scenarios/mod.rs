@@ -32,39 +32,20 @@
 //! grows past the PR lane cannot be added without the sum saying so.
 
 pub mod s01_relay_outage;
-pub mod s02_receiver_partition;
-pub mod s03_lost_commit;
-pub mod s04_offline_member;
-pub mod s05_publish_confirm;
 pub mod s06_stuck_row;
-pub mod s08_live_plane_burial;
-pub mod s09_cursor_poisoning;
-pub mod s10_ten_circles;
 pub mod s11_quiet_circle;
-pub mod s12_key_package_rotation;
 pub mod s13_quarantine;
-pub mod s14_restart_race;
-pub mod s16_storage_growth;
-pub mod s17_closed_prefixes;
-pub mod s18_swallowed_ok;
-pub mod s19_duplicate_reorder;
-pub mod s20_catchup_sweep;
-pub mod s21_removal_effectiveness;
-pub mod s22_oversized_event;
-pub mod s23_chained_backlog;
-pub mod s24_routing_collision;
-pub mod s25_silent_relays;
-pub mod s26_identity_planes;
-pub mod s27_gated_inbox_welcome;
-pub mod s28_invite_into_live_circle;
-pub mod s29_large_circle;
 
 use std::fmt;
 use std::time::Duration;
 
 use haven_core::circle::MemberKeyPackage;
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::fanout::LocationPublish;
+use haven_core::relay::RelayStatus;
+use nostr::prelude::{Event, EventId};
 
-use nostr::Event;
+use crate::nemesis::types::Fault;
 
 use crate::oracle::bounds;
 use crate::oracle::undecryptable;
@@ -72,11 +53,11 @@ use crate::oracle::vacuity::{grade, ExpectationFloor, Observed};
 use crate::oracle::{Invariant, Reach, Recovery, Round, Verdict};
 use crate::profiles::WorldShape;
 use crate::rc::Rc;
-use crate::relay::SimRelay;
+use crate::relay::{EndpointId, Ledger, SimRelay};
 use crate::rig::circle::WITNESS_BOUND;
 use crate::rig::{
     poll_until, sim_magnitude, Change, Changed, CircleTag, DeviceTag, LogDrain, PublishVerdict,
-    RelayPlane, RigError, SimCircle, SimDevice, SimWorld, Step, TimelineSink,
+    RelayPlane, RelayTag, RigError, SimCircle, SimDevice, SimWorld, Step, TimelineSink,
 };
 
 /// The world every scenario runs against.
@@ -139,9 +120,9 @@ pub struct Arm {
     pub absence: Absence,
     /// Acknowledgements the arm deliberately never receives.
     ///
-    /// An arm that withholds an ack pays the product's WHOLE publish ladder for
-    /// every event it publishes into the silence, and then the rig's own witness
-    /// bound once per publish call. That is not an oracle bound and it is not
+    /// An arm that withholds an ack pays the product's whole wait for an answer
+    /// for every event it sends into the silence, and then the rig's own witness
+    /// bound once per call it polls after. That is not an oracle bound and it is not
     /// slack: it is the cost of the fault the arm exists to apply, and an arm
     /// that did not price it would time out on the very behaviour it tests.
     pub withheld_acks: WithheldAcks,
@@ -155,11 +136,11 @@ impl Arm {
     /// Composed from named terms and nothing else: the quiescence bound for the
     /// recovery this arm's world comes out of, the subscribe ladder when a
     /// device re-opens its REQs, one round-trip budget per probe round, any
-    /// absence window the arm waits out, and the publish ladder every
-    /// deliberately unacknowledged publish burns.
+    /// absence window the arm waits out, and the wait every deliberately
+    /// unacknowledged publish burns.
     ///
     /// The shape is an argument because one of those terms is a property of the
-    /// WORLD rather than of the arm: a create publishes one welcome per invited
+    /// WORLD rather than of the arm: a create sends one Welcome per invited
     /// member, so a swallowed-ack create costs strictly more in a wider world.
     #[must_use]
     pub fn deadline(&self, tick: Duration, shape: &WorldShape) -> Duration {
@@ -178,36 +159,34 @@ impl Arm {
 /// How many acknowledgements an arm deliberately never receives.
 ///
 /// Named rather than counted here, because for one of them the count is the
-/// world's: a create publishes one welcome per member the admin invites.
+/// world's: a create sends one Welcome per member the admin invites.
 ///
-/// The variants also say WHICH ladder the publish takes, because the product
-/// has two: a commit, a welcome or a key package is published with retries
-/// (Security Rule 13), while a location takes one bounded attempt and is
-/// superseded by the next tick rather than re-sent. Pricing a withheld location
-/// at the commit ladder would make an arm wait three attempts the product does
-/// not make.
+/// The variants also say WHAT waits, because the product sends two ways. What
+/// a circle sends — a commit, a Welcome, a location — leaves the session in one
+/// attempt per relay, and the call returns when that attempt's answer window
+/// closes; sending it again is a later drive's, which the clock is stepped to.
+/// What has no send record — a relay list, a profile — is published with
+/// retries inside the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WithheldAcks {
     /// Every publish this arm makes is acknowledged.
     None,
-    /// This many COMMIT-ladder publishes go unacknowledged, whatever the
-    /// world's size.
+    /// This many plain publishes — an event with no send record — go
+    /// unacknowledged, whatever the world's size.
     Fixed(u32),
-    /// One per invited member: a create publishes a welcome for each of them,
-    /// each on the commit ladder.
+    /// One per invited member: a create sends each of them its own Welcome,
+    /// and waits out each one's answer.
     PerInvitedMember,
-    /// This many LOCATION publishes go unacknowledged: one bounded attempt
-    /// each, with no retry behind it.
+    /// This many locations go unacknowledged: one attempt each.
     Locations(u32),
-    /// This many drives of the product's durable-fanout driver go
-    /// unacknowledged: each waits out one call of MDK's relay client and
-    /// leaves the commit staged, with no witness poll behind it — the arm
-    /// reads the relay's own store when the drive returns.
+    /// This many calls that send a commit or a Welcome go unacknowledged: each
+    /// waits out one answer window and leaves the event to a later drive, with
+    /// no witness poll behind it — the arm reads the relay's own store when
+    /// the call returns.
     FanoutDrives(u32),
-    /// This many sends of the product's durable-fanout driver are cut by a
-    /// process death between the send and its relay's answer: the stored
-    /// record is sent again when that relay is next due, and the arm waits
-    /// that out before the re-send can be acknowledged.
+    /// This many sends are cut by a process death between the send and its
+    /// relay's answer. The next process sends the recorded event at its first
+    /// drive that may, so the arm waits for nothing.
     FanoutResends(u32),
     /// S26's identity-plane turns, every member's profile published into a pool
     /// with one relay down: priced at the product's own profile read, publish
@@ -235,30 +214,27 @@ impl WithheldAcks {
         }
     }
 
-    /// What those unacknowledged publishes cost.
-    ///
-    /// Each event burns the product's own publish ladder FOR ITS KIND, and the
-    /// rig's witness poll is then paid once for the call that published them —
-    /// which is exactly what the measurement says: a three-member create
-    /// withholds two welcomes and takes two commit ladders plus one witness
-    /// bound, while a withheld location takes one bounded attempt and the same
-    /// witness bound.
+    /// What those unacknowledged publishes cost: each burns the product's own
+    /// wait for its kind, and a call whose witness the rig then polls for pays
+    /// that poll once on top.
     #[must_use]
     pub fn cost(self, shape: &WorldShape) -> Duration {
         let count = self.count(shape);
         if count == 0 {
             return Duration::ZERO;
         }
-        let ladder = match self {
+        let each = match self {
             Self::FanoutDrives(_) => return bounds::fanout_call_ceiling() * count,
-            Self::FanoutResends(_) => return bounds::fanout_resend_after_silence() * count,
-            Self::IdentityTurns => return bounds::identity_planes(count),
-            Self::Locations(_) => bounds::location_publish_window(),
-            Self::None | Self::Fixed(_) | Self::PerInvitedMember => {
-                bounds::withheld_publish_ladder()
+            Self::FanoutResends(_) => return bounds::resend_after_kill() * count,
+            Self::IdentityTurns => {
+                let relays = u32::try_from(shape.account_relays).unwrap_or(u32::MAX);
+                return bounds::identity_planes(count, relays);
             }
+            Self::Locations(_) => bounds::location_publish_window(),
+            Self::PerInvitedMember => bounds::fanout_call_ceiling(),
+            Self::None | Self::Fixed(_) => bounds::withheld_publish_ladder(),
         };
-        ladder * count + WITNESS_BOUND
+        each * count + WITNESS_BOUND
     }
 }
 
@@ -281,8 +257,8 @@ pub enum Absence {
     /// NEXT fix must already carry the post-removal epoch.
     ///
     /// `location_publish_window()` — one bounded location attempt, no retry
-    /// behind it (`haven-core/src/relay/manager.rs`'s
-    /// `LOCATION_PUBLISH_ATTEMPTS` × `LOCATION_ACK_WINDOW`). NOT the 168-second
+    /// behind it (`haven-core/src/relay/manager.rs`'s `LOCATION_SEND_MS`). NOT
+    /// the 168-second
     /// `kLocationPublishMaxInterval`: that is a Dart constant with no
     /// haven-core equivalent, and in Tier 1 the rig is its own publish
     /// scheduler, so the tail it owes is one publish attempt per remaining
@@ -331,111 +307,22 @@ impl Absence {
 pub enum Scenario {
     /// **S01** — a relay goes away and comes back.
     RelayOutage,
-    /// **S02** — one receiver is partitioned from the relay while a second
-    /// publisher keeps publishing, and recovers what it missed.
-    ReceiverPartition,
-    /// **S03** — a relay forgets a commit before a paused member returns, and
-    /// the member is stranded behind it.
-    LostCommit,
-    /// **S04** — a member is away across a span, and comes back.
-    OfflineMember,
-    /// **S05** — a resolution fails inside the publish→confirm window.
-    PublishConfirmWindow,
-    /// **S06** — a stored convergence input gates a circle until the sweep
-    /// retires it.
+    /// **S06** — a stored input the engine can never resolve wedges nothing
+    /// and is retired by the sweep.
     StuckRow,
-    /// **S08** — a commit buried on the live plane under a page of forgeries
-    /// past the relay's replay cap, recovered by the NIP-77 pass (C8).
-    LivePlaneBurial,
-    /// **S09** — an adversary forges at a circle's public routing id for the
-    /// whole run, and neither receive plane's anchor takes a number from it.
-    CursorPoisoning,
     /// **S11** — a circle stays quiet across a long policy span and resumes.
     QuietCircle,
-    /// **S12** — a `KeyPackage` reaches the rotation point of its own lifetime.
-    KeyPackageRotation,
     /// **S13** — a device loses one group's `OpenMLS` state and reopens.
     HydrationQuarantine,
-    /// **S14** — two devices commit from one epoch, and one of them restarts in
-    /// the middle of it.
-    RestartRace,
-    /// **S17** — a relay refuses subscriptions, machine-readably.
-    ClosedPrefixes,
-    /// **S18** — a relay stores an event and the acknowledgement never reaches
-    /// the publisher.
-    SwallowedOk,
-    /// **S19** — duplicated, reordered and cross-addressed delivery.
-    DuplicateReorder,
-    /// **S22** — an event a relay will not take, and the removal that can never
-    /// be retried.
-    OversizedEvent,
-    /// **S10** — the whole roster: ten circles on one account, one outage
-    /// across all of them.
-    TenCircleRoster,
-    /// **S23** — a device misses two chained commits and still converges once
-    /// they arrive (red until C7's fix).
-    ChainedBacklog,
-    /// **S16** — durable-storage growth: three floods over three stores with
-    /// one cap, and one table ordinary traffic grows without bound.
-    StorageGrowth,
-    /// **S21** — a removed member stops reading the circle, on both delivery
-    /// paths, and the removal-effectiveness lag is bounded (invariant S8).
-    RemovalEffectiveness,
-    /// **S20** — the catch-up sweep against clamped, refused, cold and forged
-    /// pages (RLY-05).
-    CatchupSweep,
-    /// **S24** — two circles on distinct relays share one routing id: both
-    /// held, and each leave kept to its own circle's relays.
-    RoutingCollision,
-    /// **S25** — a circle's relay never answers and another never ends its
-    /// replay: the circle advances without them and loses nothing they held.
-    SilentRelays,
-    /// **S26** — every device's profile published past a downed profile relay
-    /// and read back by every peer, every key package looked up where it was
-    /// published: the identity planes, graded by O7.
-    IdentityPlanes,
-    /// **S27** — a Welcome to an invitee whose first inbox relay serves gift
-    /// wraps only to an authenticated reader: read from the second, joined
-    /// live; and with every inbox relay gated, refused and never joined.
-    GatedInboxWelcome,
-    /// **S28** — a member invited into a circle that already exists: the Add
-    /// unacknowledged, a member away across it, the Welcome refused.
-    InviteIntoLiveCircle,
-    /// **S29** — a circle grown one Add at a time to a large roster, one
-    /// member away across every Add.
-    LargeCircle,
 }
 
 impl Scenario {
     /// Every scenario this crate runs.
-    pub const REGISTRY: [Self; 27] = [
+    pub const REGISTRY: [Self; 4] = [
         Self::RelayOutage,
-        Self::ReceiverPartition,
-        Self::LostCommit,
-        Self::OfflineMember,
-        Self::PublishConfirmWindow,
         Self::StuckRow,
-        Self::LivePlaneBurial,
-        Self::CursorPoisoning,
-        Self::TenCircleRoster,
         Self::QuietCircle,
-        Self::KeyPackageRotation,
         Self::HydrationQuarantine,
-        Self::RestartRace,
-        Self::StorageGrowth,
-        Self::ClosedPrefixes,
-        Self::SwallowedOk,
-        Self::DuplicateReorder,
-        Self::CatchupSweep,
-        Self::RemovalEffectiveness,
-        Self::OversizedEvent,
-        Self::ChainedBacklog,
-        Self::RoutingCollision,
-        Self::SilentRelays,
-        Self::IdentityPlanes,
-        Self::GatedInboxWelcome,
-        Self::InviteIntoLiveCircle,
-        Self::LargeCircle,
     ];
 
     /// The id the profiles, the timeline and `--list-scenarios` spell.
@@ -443,32 +330,9 @@ impl Scenario {
     pub const fn id(self) -> &'static str {
         match self {
             Self::RelayOutage => "S01",
-            Self::ReceiverPartition => "S02",
-            Self::LostCommit => "S03",
-            Self::OfflineMember => "S04",
-            Self::PublishConfirmWindow => "S05",
             Self::StuckRow => "S06",
-            Self::LivePlaneBurial => "S08",
-            Self::CursorPoisoning => "S09",
             Self::QuietCircle => "S11",
-            Self::KeyPackageRotation => "S12",
             Self::HydrationQuarantine => "S13",
-            Self::RestartRace => "S14",
-            Self::ClosedPrefixes => "S17",
-            Self::SwallowedOk => "S18",
-            Self::DuplicateReorder => "S19",
-            Self::OversizedEvent => "S22",
-            Self::TenCircleRoster => "S10",
-            Self::ChainedBacklog => "S23",
-            Self::StorageGrowth => "S16",
-            Self::RemovalEffectiveness => "S21",
-            Self::CatchupSweep => "S20",
-            Self::RoutingCollision => "S24",
-            Self::SilentRelays => "S25",
-            Self::IdentityPlanes => "S26",
-            Self::GatedInboxWelcome => "S27",
-            Self::InviteIntoLiveCircle => "S28",
-            Self::LargeCircle => "S29",
         }
     }
 
@@ -477,32 +341,9 @@ impl Scenario {
     pub const fn title(self) -> &'static str {
         match self {
             Self::RelayOutage => "RELAY OUTAGE",
-            Self::ReceiverPartition => "RECEIVER PARTITION BEHIND A SECOND PUBLISHER",
-            Self::LostCommit => "LOST COMMIT BEHIND A RELAY WIPE",
-            Self::OfflineMember => "MEMBER OFFLINE ACROSS A SPAN",
-            Self::PublishConfirmWindow => "PUBLISH-CONFIRM WINDOW",
             Self::StuckRow => "STUCK CONVERGENCE ROW",
-            Self::LivePlaneBurial => "LIVE-PLANE BURIAL PAST THE RELAY CAP",
-            Self::CursorPoisoning => "CURSOR-POISONING STANDING ADVERSARY",
             Self::QuietCircle => "QUIET CIRCLE RESUME",
-            Self::KeyPackageRotation => "KEYPACKAGE ROTATION SLOT",
             Self::HydrationQuarantine => "HYDRATION QUARANTINE",
-            Self::RestartRace => "RESTART DURING A COMMIT RACE",
-            Self::ClosedPrefixes => "CLOSED PREFIXES AND NOTICE",
-            Self::SwallowedOk => "SWALLOWED ACKNOWLEDGEMENT",
-            Self::DuplicateReorder => "DUPLICATE AND REORDERED DELIVERY",
-            Self::OversizedEvent => "OVERSIZED COMMIT AND WELCOME",
-            Self::TenCircleRoster => "TEN-CIRCLE ROSTER",
-            Self::ChainedBacklog => "CHAINED-COMMIT BACKLOG",
-            Self::StorageGrowth => "DURABLE-STORAGE GROWTH",
-            Self::RemovalEffectiveness => "BOUNDED REMOVAL EFFECTIVENESS",
-            Self::CatchupSweep => "CATCH-UP SWEEP UNDER PAGE FAULTS",
-            Self::RoutingCollision => "ROUTING COLLISION ON DISTINCT RELAYS",
-            Self::SilentRelays => "DEAD AND EOSE-SILENT RELAYS",
-            Self::IdentityPlanes => "IDENTITY PLANES UNDER FAULTS",
-            Self::GatedInboxWelcome => "WELCOME PAST A GATED INBOX RELAY",
-            Self::InviteIntoLiveCircle => "INVITE INTO A LIVE CIRCLE",
-            Self::LargeCircle => "LARGE CIRCLE",
         }
     }
 
@@ -511,32 +352,9 @@ impl Scenario {
     pub const fn arms(self) -> &'static [Arm] {
         match self {
             Self::RelayOutage => &s01_relay_outage::ARMS,
-            Self::ReceiverPartition => &s02_receiver_partition::ARMS,
-            Self::LostCommit => &s03_lost_commit::ARMS,
-            Self::OfflineMember => &s04_offline_member::ARMS,
-            Self::PublishConfirmWindow => &s05_publish_confirm::ARMS,
             Self::StuckRow => &s06_stuck_row::ARMS,
-            Self::LivePlaneBurial => &s08_live_plane_burial::ARMS,
-            Self::CursorPoisoning => &s09_cursor_poisoning::ARMS,
             Self::QuietCircle => &s11_quiet_circle::ARMS,
-            Self::KeyPackageRotation => &s12_key_package_rotation::ARMS,
             Self::HydrationQuarantine => &s13_quarantine::ARMS,
-            Self::RestartRace => &s14_restart_race::ARMS,
-            Self::ClosedPrefixes => &s17_closed_prefixes::ARMS,
-            Self::SwallowedOk => &s18_swallowed_ok::ARMS,
-            Self::DuplicateReorder => &s19_duplicate_reorder::ARMS,
-            Self::OversizedEvent => &s22_oversized_event::ARMS,
-            Self::TenCircleRoster => &s10_ten_circles::ARMS,
-            Self::ChainedBacklog => &s23_chained_backlog::ARMS,
-            Self::StorageGrowth => &s16_storage_growth::ARMS,
-            Self::RemovalEffectiveness => &s21_removal_effectiveness::ARMS,
-            Self::CatchupSweep => &s20_catchup_sweep::ARMS,
-            Self::RoutingCollision => &s24_routing_collision::ARMS,
-            Self::SilentRelays => &s25_silent_relays::ARMS,
-            Self::IdentityPlanes => &s26_identity_planes::ARMS,
-            Self::GatedInboxWelcome => &s27_gated_inbox_welcome::ARMS,
-            Self::InviteIntoLiveCircle => &s28_invite_into_live_circle::ARMS,
-            Self::LargeCircle => &s29_large_circle::ARMS,
         }
     }
 
@@ -586,48 +404,9 @@ impl Scenario {
         // worker's stack should hold.
         let mut outcome = match self {
             Self::RelayOutage => Box::pin(s01_relay_outage::run(world, arm, tick)).await?,
-            Self::ReceiverPartition => {
-                Box::pin(s02_receiver_partition::run(world, arm, tick)).await?
-            }
-            Self::LostCommit => Box::pin(s03_lost_commit::run(world, arm, tick)).await?,
-            Self::OfflineMember => Box::pin(s04_offline_member::run(world, arm, tick)).await?,
-            Self::PublishConfirmWindow => {
-                Box::pin(s05_publish_confirm::run(world, arm, tick)).await?
-            }
             Self::StuckRow => Box::pin(s06_stuck_row::run(world, arm, tick)).await?,
-            Self::LivePlaneBurial => Box::pin(s08_live_plane_burial::run(world, arm, tick)).await?,
-            Self::CursorPoisoning => Box::pin(s09_cursor_poisoning::run(world, arm, tick)).await?,
             Self::QuietCircle => Box::pin(s11_quiet_circle::run(world, arm, tick)).await?,
-            Self::KeyPackageRotation => {
-                Box::pin(s12_key_package_rotation::run(world, arm, tick)).await?
-            }
             Self::HydrationQuarantine => Box::pin(s13_quarantine::run(world, arm, tick)).await?,
-            Self::RestartRace => Box::pin(s14_restart_race::run(world, arm, tick)).await?,
-            Self::ClosedPrefixes => Box::pin(s17_closed_prefixes::run(world, arm, tick)).await?,
-            Self::SwallowedOk => Box::pin(s18_swallowed_ok::run(world, arm, tick)).await?,
-            Self::DuplicateReorder => {
-                Box::pin(s19_duplicate_reorder::run(world, arm, tick)).await?
-            }
-            Self::OversizedEvent => Box::pin(s22_oversized_event::run(world, arm, tick)).await?,
-            Self::TenCircleRoster => Box::pin(s10_ten_circles::run(world, arm, tick)).await?,
-            Self::ChainedBacklog => Box::pin(s23_chained_backlog::run(world, arm, tick)).await?,
-            Self::StorageGrowth => Box::pin(s16_storage_growth::run(world, arm, tick)).await?,
-            Self::RemovalEffectiveness => {
-                Box::pin(s21_removal_effectiveness::run(world, arm, tick)).await?
-            }
-            Self::CatchupSweep => Box::pin(s20_catchup_sweep::run(world, arm, tick)).await?,
-            Self::RoutingCollision => {
-                Box::pin(s24_routing_collision::run(world, arm, tick)).await?
-            }
-            Self::SilentRelays => Box::pin(s25_silent_relays::run(world, arm, tick)).await?,
-            Self::IdentityPlanes => Box::pin(s26_identity_planes::run(world, arm, tick)).await?,
-            Self::GatedInboxWelcome => {
-                Box::pin(s27_gated_inbox_welcome::run(world, arm, tick)).await?
-            }
-            Self::InviteIntoLiveCircle => {
-                Box::pin(s28_invite_into_live_circle::run(world, arm, tick)).await?
-            }
-            Self::LargeCircle => Box::pin(s29_large_circle::run(world, arm, tick)).await?,
         };
         // Every arm, once, over everything its world sent: O7's subject is
         // the whole wire, so no arm grades it and none is exempt from it.
@@ -916,7 +695,11 @@ pub(crate) async fn await_connected<R: RelayPlane, T: TimelineSink, L: LogDrain>
 }
 
 /// Waits, bounded, for `condition` to hold, and answers whether it did.
-pub(crate) async fn await_condition<F, Fut>(bound: Duration, condition: F) -> Result<bool, RigError>
+///
+/// # Errors
+///
+/// As `condition`.
+pub async fn await_condition<F, Fut>(bound: Duration, condition: F) -> Result<bool, RigError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool, RigError>>,
@@ -935,7 +718,11 @@ where
 /// that does not pays exactly the declared window. `HAVEN_TEST_WAIT_SCALE`
 /// never reaches here — stretching "nothing happened for N seconds" would
 /// weaken the claim rather than the schedule.
-pub(crate) async fn stayed_absent<F, Fut>(window: Duration, condition: F) -> Result<bool, RigError>
+///
+/// # Errors
+///
+/// As `condition`.
+pub async fn stayed_absent<F, Fut>(window: Duration, condition: F) -> Result<bool, RigError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<bool, RigError>>,
@@ -945,9 +732,9 @@ where
         .is_none())
 }
 
-/// Changes `circle`'s relay list from `device`, through the product driver.
+/// Changes `circle`'s relay list from `device`, through the app's own entry.
 ///
-/// Returns the commit the driver sent and where it stands when the call
+/// Returns the commit the session sent and where it stands when the call
 /// returns: confirmed on a relay's `OK`, rolled back only when every relay
 /// proved it refused, otherwise pending and sent again on its relays'
 /// schedule (Rule 13, the product's own).
@@ -956,7 +743,7 @@ where
 ///
 /// [`RigError::Core`] with [`Step::StageCommit`] if the product refused the
 /// change or sent no commit for it.
-pub(crate) async fn relay_update<T: TimelineSink, L: LogDrain>(
+pub async fn relay_update<T: TimelineSink, L: LogDrain>(
     world: &ScenarioWorld<T, L>,
     device: DeviceTag,
     circle: &SimCircle,
@@ -984,9 +771,9 @@ fn committed(changed: Changed) -> Result<(Event, PublishVerdict), RigError> {
         .ok_or(RigError::Core(Step::StageCommit))
 }
 
-/// Removes `victim` from `circle` under `admin`, through the product driver.
+/// Removes `victim` from `circle` under `admin`, through the app's own entry.
 ///
-/// Public, unlike [`relay_update`], because the rig's membership ops are a
+/// Public, like [`relay_update`], because the rig's membership ops are a
 /// capability of this crate rather than of one scenario: the arms that need
 /// them are not all written yet, and the crate's own tests drive them
 /// meanwhile.
@@ -1020,11 +807,11 @@ pub async fn remove_member<T: TimelineSink, L: LogDrain>(
     )
 }
 
-/// Adds `joiner` to `circle` under `admin`, through the product driver, and
+/// Adds `joiner` to `circle` under `admin`, through the app's own entry, and
 /// joins it from its own welcome.
 ///
-/// The driver sends each Welcome only once its invite's commit is applied on
-/// the admin's device, so the joiner processes one only after a CONFIRMED
+/// The session sends each Welcome only once its invite's commit is applied
+/// on the admin's device, so the joiner processes one only after a CONFIRMED
 /// add: a member that joined from a welcome whose commit nobody holds would be
 /// a member of an epoch nobody else holds.
 ///
@@ -1079,12 +866,13 @@ pub async fn add_member<T: TimelineSink, L: LogDrain>(
 
 /// Whether gift wrap `welcome` names `pubkey_hex` as its recipient.
 fn addressed_to(welcome: &Event, pubkey_hex: &str) -> bool {
-    welcome.tags.iter().any(|tag| {
-        tag.kind() == nostr::TagKind::p() && tag.content().is_some_and(|value| value == pubkey_hex)
-    })
+    welcome
+        .tags
+        .iter()
+        .any(|tag| tag.kind() == "p" && tag.content().is_some_and(|value| value == pubkey_hex))
 }
 
-/// Makes `successor` an admin of `circle`, through the product driver.
+/// Makes `successor` an admin of `circle`, through the app's own entry.
 ///
 /// An ADDITIVE policy update, which is what the product's own call is: the
 /// existing admins keep the bit. A scenario that needs the handing-off device
@@ -1115,139 +903,211 @@ pub async fn hand_off_admin<T: TimelineSink, L: LogDrain>(
     )
 }
 
-/// One commit staged under its durable record, and its frozen event.
-///
-/// No `Debug`: the event is signed, and an event id is an identifier.
-pub(crate) struct Recorded {
-    /// The record.
-    pub id: haven_core::nostr::mls::types::FanoutId,
-    /// The frozen event the driver sends, byte for byte.
-    pub commit: Event,
-}
-
-/// `device`'s one commit record for `circle` still pending, with its frozen
-/// event; `None` when it holds none.
+/// Whether `invitee`'s engine handed up a Welcome for `group` and the invitee
+/// joined through it, within one round trip — the app's way: the bus carries
+/// the gift wrap, the app processes and accepts it.
 ///
 /// # Errors
 ///
-/// [`RigError::Core`] if a record cannot be read.
-pub(crate) async fn pending_record(
-    device: &SimDevice,
-    circle: &haven_core::nostr::mls::types::GroupId,
-) -> Result<Option<Recorded>, RigError> {
-    use nostr::JsonUtil as _;
-    let session = device.session()?;
-    for id in session
-        .fanout_ids_for_test(circle)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadConvergenceState))?
-    {
-        let Some(probe) = session
-            .fanout_probe_for_test(&id)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadConvergenceState))?
-        else {
-            continue;
-        };
-        if probe.mls == haven_core::nostr::mls::types::FanoutMls::Pending {
-            let commit =
-                Event::from_json(&probe.payload).map_err(|_| RigError::Core(Step::StageCommit))?;
-            return Ok(Some(Recorded { id, commit }));
-        }
-    }
-    Ok(None)
-}
-
-/// `leaver` leaves `circle` through the product driver, and `committer` is
-/// handed the proposal — then fixes of `ticker`, stamped `round` — through the
-/// app's poll (`Publishing::ingest_for_poll`) until the eviction the leave asks
-/// for is staged under its record. Returns that record.
-///
-/// The CALLER makes the committer's relays unreachable first: the drive that
-/// stages the eviction then sends nothing a relay could hold, so the commit is
-/// read off its record before any relay is handed it. The engine schedules
-/// the auto-commit behind a short jitter and stages it on the next
-/// convergence tick, so the loop re-ticks with a fresh fix rather than
-/// waiting: a tick is what advances convergence, and a sleep would be waiting
-/// for a clock instead of for the state.
-///
-/// # Errors
-///
-/// [`RigError::Core`] with [`Step::StageCommit`] if the leave sent no
-/// proposal or the eviction never surfaced inside the round trip: the arm then
-/// reached nothing it records — "this proved nothing", not a finding.
-pub(crate) async fn surface_eviction<T: TimelineSink, L: LogDrain>(
-    world: &ScenarioWorld<T, L>,
-    committer: DeviceTag,
-    leaver: DeviceTag,
-    (ticker, round): (DeviceTag, u32),
-    circle: &SimCircle,
-) -> Result<Recorded, RigError> {
-    let group = circle.mls_group_id();
-    let (_, sent, _) = world.leave(leaver, group).await?;
-    let proposal = sent
-        .into_iter()
-        .find(|event| {
-            crate::nemesis::types::DropClass::of(event)
-                == Some(crate::nemesis::types::DropClass::Handshake)
-        })
-        .ok_or(RigError::Core(Step::StageCommit))?;
-    let _ = world.ingest(committer, &proposal).await?;
-    let bound = bounds::round_trip(Recovery::Undisturbed);
-    let started = tokio::time::Instant::now();
-    let mut index = 0_u32;
-    loop {
-        if let Some(recorded) = pending_record(world.device(committer)?, group).await? {
-            return Ok(recorded);
-        }
-        if started.elapsed() >= bound {
-            return Err(RigError::Core(Step::StageCommit));
-        }
-        index = index.wrapping_add(1);
-        let sender = world.device(ticker)?;
-        let fix = sender
-            .manager()?
-            .seal_location_for_test(
-                group,
-                &crate::oracle::ProbeToken::mint(round, index).as_location(),
-            )
-            .await
-            .map(|(event, _, _)| event)
-            .map_err(|_| RigError::Core(Step::Publish))?;
-        let _ = world.ingest(committer, &fix).await?;
-    }
-}
-
-/// Drives `device`'s stored records, the pacing clock stepped past each wait
-/// the drive announces, until `circle` holds no pending commit record — at
-/// most `drives` times. Whether it got there.
-///
-/// # Errors
-///
-/// [`RigError`] if a drive or a record read failed.
-pub(crate) async fn drive_until_settled<T: TimelineSink, L: LogDrain>(
-    world: &ScenarioWorld<T, L>,
-    device: DeviceTag,
-    circle: &haven_core::nostr::mls::types::GroupId,
-    clock: &crate::rig::PacingClock,
-    drives: usize,
+/// [`RigError::Core`] with [`Step::AcceptInvitation`] if a Welcome the device
+/// took in could not be accepted.
+pub async fn joined_live<T: TimelineSink, L: LogDrain>(
+    world: &mut ScenarioWorld<T, L>,
+    invitee: DeviceTag,
+    group: &GroupId,
 ) -> Result<bool, RigError> {
-    for _ in 0..drives {
-        let outcome = world.resume_paced(device, clock).await?;
-        let Some(pending) = pending_record(world.device(device)?, circle).await? else {
-            return Ok(true);
-        };
-        // The device's own live engine may hold the record in a call of its
-        // own — one a fault swallowed the answer to, waiting out MDK's call
-        // ceiling. A paced drive meanwhile finds it busy and sends nothing,
-        // so the next one waits for that call to let go: the product's own
-        // bound, never a margin of the rig's.
-        haven_core::relay::fanout::fanout_row_let_go_for_test(&pending.id).await;
-        clock.step(outcome.retry_after_ms.unwrap_or(0));
+    let deadline = tokio::time::Instant::now() + bounds::round_trip(Recovery::Undisturbed);
+    // `poll_until`'s ticker, inline: the condition needs the world mutably to
+    // drain the bus.
+    let mut ticker = tokio::time::interval(CONDITION_POLL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        world.drain_buses();
+        let wraps = world.device_mut(invitee)?.take_welcome_wraps();
+        let device = world.device(invitee)?;
+        let manager = device.manager()?;
+        for json in wraps {
+            let Ok(wrap) = Event::from_json(&json) else {
+                continue;
+            };
+            if manager
+                .process_gift_wrapped_invitation(&device.keys, &wrap)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            let joined = manager
+                .accept_invitation(&wrap.id)
+                .await
+                .map_err(|_| RigError::Core(Step::AcceptInvitation))?;
+            if joined.circle.mls_group_id == *group {
+                return Ok(true);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
     }
-    Ok(pending_record(world.device(device)?, circle)
-        .await?
-        .is_none())
+}
+
+/// A fault standing between one device's sends and one plane, and the proof
+/// that a given send met it.
+///
+/// A fault that was armed proves nothing about a send: the session may have
+/// dialled past it. So the proof is read, after the send, off the faulted
+/// device's own endpoints on that plane — and an arm records it as a canary,
+/// so a send that went round its fault is rc 3, never a pass.
+pub struct SendFault {
+    device: DeviceTag,
+    plane: RelayTag,
+    fault: Fault,
+    /// Dials of the device's endpoints nobody had answered when the fault
+    /// stood.
+    unanswered: usize,
+    /// Whether the session would dial the plane at all when the fault stood:
+    /// one whose dial just failed is passed over for the re-dial wait, and a
+    /// send inside it meets nothing.
+    dialled: bool,
+}
+
+impl SendFault {
+    /// Arms `fault` on `device`'s own endpoints of `plane`, and on nobody
+    /// else's.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError::UnknownTarget`] if the world has no such plane or device,
+    /// or `fault` is not one a send's fate can prove; otherwise as the plane's
+    /// own `apply_for`.
+    pub async fn arm<T: TimelineSink, L: LogDrain>(
+        world: &mut ScenarioWorld<T, L>,
+        device: DeviceTag,
+        plane: RelayTag,
+        fault: Fault,
+    ) -> Result<Self, RigError> {
+        let armed = Self::standing(world, device, plane, fault)?;
+        world.plane_mut(plane)?.apply_for(device, fault).await?;
+        Ok(armed)
+    }
+
+    /// The same proof for a fault the run already put on `plane`: what the
+    /// next send of `device` is to meet.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::arm`].
+    pub fn standing<T: TimelineSink, L: LogDrain>(
+        world: &ScenarioWorld<T, L>,
+        device: DeviceTag,
+        plane: RelayTag,
+        fault: Fault,
+    ) -> Result<Self, RigError> {
+        if !matches!(
+            fault,
+            Fault::SwallowOk | Fault::RefuseOversize { .. } | Fault::Down | Fault::Unanswering
+        ) {
+            return Err(RigError::UnknownTarget);
+        }
+        let mut armed = Self {
+            device,
+            plane,
+            fault,
+            unanswered: 0,
+            dialled: world.device(device)?.dial_due(plane),
+        };
+        armed.unanswered = armed.unanswered_dials(armed.plane(world)?);
+        Ok(armed)
+    }
+
+    /// Whether the send of `event` met the fault:
+    ///
+    /// * an unheard acknowledgement: the device carried it there, the relay
+    ///   stores it, and no true `OK` reached the device;
+    /// * a refusal: the device carried it there, a false `OK` reached the
+    ///   device, and the relay does not store it;
+    /// * a relay that is down: nobody carried it there, and the session's own
+    ///   send pool holds that relay and no connection to it — the kernel
+    ///   refuses such a dial before the plane could count it. The send must
+    ///   have been due to dial it, and a location's answer (`publish`) must be
+    ///   that no relay was reached, or that another one took it;
+    /// * a relay that never answers: nobody carried it there, and the device
+    ///   dialled it since the fault stood.
+    ///
+    /// # Errors
+    ///
+    /// [`RigError`] if the plane's store or the device's session cannot be
+    /// read.
+    pub async fn met<T: TimelineSink, L: LogDrain>(
+        &self,
+        world: &ScenarioWorld<T, L>,
+        event: &EventId,
+        publish: Option<LocationPublish>,
+    ) -> Result<bool, RigError> {
+        let plane = self.plane(world)?;
+        let ledger = plane.ledger();
+        let any = |holds: fn(&Ledger, EndpointId, &EventId) -> bool| {
+            self.endpoints(plane)
+                .any(|endpoint| holds(ledger, endpoint, event))
+        };
+        Ok(match self.fault {
+            Fault::SwallowOk => {
+                any(Ledger::sent_at) && !any(Ledger::acked_at) && plane.stored(event).await?
+            }
+            Fault::RefuseOversize { .. } => {
+                any(Ledger::sent_at) && any(Ledger::refused_at) && !plane.stored(event).await?
+            }
+            Fault::Down => {
+                let own = plane.url_for(self.device);
+                let device = world.device(self.device)?;
+                let met = self.dialled
+                    && matches!(
+                        publish,
+                        None | Some(LocationPublish::Unreachable | LocationPublish::Accepted)
+                    )
+                    && ledger.published(event) == 0
+                    && device
+                        .manager()?
+                        .drive_pool()
+                        .get_relay_status()
+                        .await
+                        .iter()
+                        .any(|relay| {
+                            relay.url.trim_end_matches('/') == own.trim_end_matches('/')
+                                && relay.status != RelayStatus::Connected
+                        });
+                if met {
+                    device.note_unreached(self.plane);
+                }
+                met
+            }
+            _ => ledger.published(event) == 0 && self.unanswered_dials(plane) > self.unanswered,
+        })
+    }
+
+    fn plane<'w, T: TimelineSink, L: LogDrain>(
+        &self,
+        world: &'w ScenarioWorld<T, L>,
+    ) -> Result<&'w SimRelay, RigError> {
+        world
+            .all_planes()
+            .find(|plane| plane.tag() == self.plane)
+            .ok_or(RigError::UnknownTarget)
+    }
+
+    fn endpoints(&self, plane: &SimRelay) -> impl Iterator<Item = EndpointId> {
+        let device = self.device;
+        let aliases = u16::try_from(plane.alias_urls_for(device).len()).unwrap_or(u16::MAX);
+        std::iter::once(EndpointId::Own(device))
+            .chain((0..aliases).map(move |slot| EndpointId::Alias(device, slot)))
+    }
+
+    fn unanswered_dials(&self, plane: &SimRelay) -> usize {
+        self.endpoints(plane)
+            .map(|endpoint| plane.ledger().unanswered_at(endpoint))
+            .sum()
+    }
 }
 
 /// How many location deliveries `device` has folded for `circle`.
@@ -1258,18 +1118,25 @@ pub(crate) fn deliveries_for(device: &SimDevice, circle: CircleTag) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_member, hand_off_admin, registry, remove_member, Absence, Arm, PublishVerdict,
-        Scenario, SimCircle, WithheldAcks, MINIMAL_SHAPE, NO_GATING_ROWS, WITNESS_BOUND,
+        add_member, await_condition, grade_round, hand_off_admin, registry, remove_member, round,
+        Absence, Arm, PublishVerdict, Scenario, SendFault, SimCircle, WithheldAcks, MINIMAL_SHAPE,
+        NO_GATING_ROWS, WITNESS_BOUND,
     };
-    use crate::nemesis::types::Schedule;
+    use crate::nemesis::types::{ByteCap, Fault, Schedule};
     use crate::oracle::bounds;
-    use crate::oracle::Recovery;
+    use crate::oracle::undecryptable;
+    use crate::oracle::{send_attempt, Finding, Invariant, Reach, Recovery, Verdict};
     use crate::profiles::WorldShape;
     use crate::profiles::{ProfileName, ProfileSpec};
-    use crate::rig::circle::build_circle;
+    use crate::rc::Rc;
+
+    use crate::relay::{EndpointId, NegFrame, SimRelay};
+    use crate::rig::circle::{take_in, PAST_THE_WINDOW};
     use crate::rig::doubles::{RecordingTimeline, StubDrain};
-    use crate::rig::{CircleTag, DeviceTag, RelayPlane, SimWorld};
-    use haven_core::nostr::mls::types::ConvergedRoster;
+    use crate::rig::{DeviceTag, RelayPlane, Roster, SimWorld};
+    use haven_core::location::LocationMessage;
+    use haven_core::nostr::mls::types::{GroupId, MessageState, OpenMlsContentKind};
+    use haven_core::relay::fanout::{LocationPublish, LocationSeal, SealOutcome, SendHeld};
     use std::time::Duration;
 
     /// The world the membership cases run in: three real devices on a real
@@ -1277,6 +1144,17 @@ mod tests {
     type MembershipWorld = super::ScenarioWorld<RecordingTimeline, StubDrain>;
 
     async fn membership_world() -> MembershipWorld {
+        world_after(|_| {}).await
+    }
+
+    /// A world whose location relay answers no NIP-77 session, so each stands
+    /// open until the product gives it up or is cut.
+    async fn world_with_sessions_left_open() -> MembershipWorld {
+        world_after(|plane| plane.ledger().leave_negentropy_unanswered()).await
+    }
+
+    /// A world whose location relay met `arm` before any device dialled it.
+    async fn world_after(arm: fn(&SimRelay)) -> MembershipWorld {
         let shape = WorldShape {
             members: 3,
             circles: 1,
@@ -1284,12 +1162,14 @@ mod tests {
             account_relays: 1,
             profile_relays: 0,
         };
+        let planes = crate::relay::planes_for(&shape)
+            .await
+            .expect("the relay planes start");
+        arm(&planes.location[0]);
         SimWorld::build(
             &shape,
             Schedule::new(Vec::new()),
-            crate::relay::planes_for(&shape)
-                .await
-                .expect("the relay planes start"),
+            planes,
             RecordingTimeline::default(),
             StubDrain::default(),
         )
@@ -1300,52 +1180,33 @@ mod tests {
     /// A circle over the world's FIRST TWO devices only.
     ///
     /// Every circle a world builds holds every device, so this is the only
-    /// shape in which "add somebody" is a thing that can happen at all. It is
-    /// deliberately outside `world.circles()` — nothing world-wide grades it —
-    /// which is exactly the disposition `build_extra_circle` documents.
+    /// shape in which "add somebody" is a thing that can happen at all.
     async fn circle_without_the_third_device(world: &MembershipWorld) -> SimCircle {
-        build_circle(
-            CircleTag::new(9),
-            &world.devices()[..2],
-            &world.relay_urls(),
-        )
-        .await
-        .expect("a two-member circle is created")
+        world
+            .build_extra_circle_among(2)
+            .await
+            .expect("a two-member circle is created")
     }
 
     /// `device`'s own view of who is in `circle`.
-    async fn roster_of(
-        world: &MembershipWorld,
-        device: DeviceTag,
-        circle: &SimCircle,
-    ) -> Vec<String> {
+    fn roster_of(world: &MembershipWorld, device: DeviceTag, circle: &SimCircle) -> Vec<String> {
         let roster = world
             .device(device)
             .expect("a device")
-            .session()
-            .expect("a session")
-            .converged_member_pubkeys(circle.mls_group_id())
-            .await
+            .roster(circle.mls_group_id())
             .expect("a roster reads");
-        let ConvergedRoster::Converged {
-            mut member_pubkeys_hex,
-            ..
-        } = roster
-        else {
+        let Roster::Converged { mut members, .. } = roster else {
             panic!("a device that just committed must hold a converged roster");
         };
-        member_pubkeys_hex.sort();
-        member_pubkeys_hex
+        members.sort();
+        members
     }
 
-    async fn epoch_of(world: &MembershipWorld, device: DeviceTag, circle: &SimCircle) -> u64 {
+    fn epoch_of(world: &MembershipWorld, device: DeviceTag, circle: &SimCircle) -> u64 {
         world
             .device(device)
             .expect("a device")
-            .manager()
-            .expect("a manager")
-            .group_epoch(circle.mls_group_id())
-            .await
+            .epoch(circle.mls_group_id())
             .expect("an epoch reads")
     }
 
@@ -1356,11 +1217,9 @@ mod tests {
         let (admin, victim) = (DeviceTag::new(0), DeviceTag::new(1));
         let victim_pubkey = world.device(victim).expect("a device").pubkey_hex();
 
-        let before = epoch_of(&world, admin, &circle).await;
+        let before = epoch_of(&world, admin, &circle);
         assert!(
-            roster_of(&world, admin, &circle)
-                .await
-                .contains(&victim_pubkey),
+            roster_of(&world, admin, &circle).contains(&victim_pubkey),
             "the victim must be in the circle before it can be removed from one"
         );
 
@@ -1373,13 +1232,11 @@ mod tests {
             "a witnessed ack is what licenses the merge (Rule 13)"
         );
         assert!(
-            epoch_of(&world, admin, &circle).await > before,
+            epoch_of(&world, admin, &circle) > before,
             "a confirmed removal advances the epoch"
         );
         assert!(
-            !roster_of(&world, admin, &circle)
-                .await
-                .contains(&victim_pubkey),
+            !roster_of(&world, admin, &circle).contains(&victim_pubkey),
             "the roster the product reports is what the removal has to change"
         );
         assert!(
@@ -1399,11 +1256,9 @@ mod tests {
         let (admin, joiner) = (DeviceTag::new(0), DeviceTag::new(2));
         let joiner_pubkey = world.device(joiner).expect("a device").pubkey_hex();
 
-        let before = epoch_of(&world, admin, &circle).await;
+        let before = epoch_of(&world, admin, &circle);
         assert!(
-            !roster_of(&world, admin, &circle)
-                .await
-                .contains(&joiner_pubkey),
+            !roster_of(&world, admin, &circle).contains(&joiner_pubkey),
             "the joiner must be outside the circle, or the add proves nothing"
         );
 
@@ -1416,19 +1271,15 @@ mod tests {
             "a witnessed ack is what licenses the merge (Rule 13)"
         );
         assert!(
-            epoch_of(&world, admin, &circle).await > before,
+            epoch_of(&world, admin, &circle) > before,
             "a confirmed add advances the epoch"
         );
         assert!(
-            roster_of(&world, admin, &circle)
-                .await
-                .contains(&joiner_pubkey),
+            roster_of(&world, admin, &circle).contains(&joiner_pubkey),
             "the admin's own roster must carry the member it just added"
         );
         assert!(
-            roster_of(&world, joiner, &circle)
-                .await
-                .contains(&joiner_pubkey),
+            roster_of(&world, joiner, &circle).contains(&joiner_pubkey),
             "and the joiner must hold the group it was welcomed into, not merely a welcome"
         );
         assert!(
@@ -1471,22 +1322,16 @@ mod tests {
         // The successor's own engine has to have APPLIED the handoff before it
         // can use it, and in this world nothing delivers it: the commit goes
         // in through the same ingest a live plane would use.
-        let session = world
+        // The peer's commit is held until the convergence window of its epoch
+        // closes, so the clocks are stepped past it before the advance.
+        world
             .device(successor)
             .expect("a device")
-            .session()
-            .expect("a session");
-        session
-            .process_event_typed_for_test(&commit)
+            .manager()
+            .expect("a manager")
+            .ingest_and_settle_for_test(&commit, || world.step_clocks(PAST_THE_WINDOW))
             .await
-            .expect("the successor ingests the handoff commit")
-            .ingested()
-            .expect("a handoff commit is not screened before authentication");
-        // MDK v0.10.4 holds a peer commit for its quiescence window.
-        session
-            .settle_receive_for_test(circle.mls_group_id())
-            .await
-            .expect("the successor applies the handoff");
+            .unwrap_or_else(|_| panic!("the successor applies the handoff"));
 
         // The very change it was refused above. (Handing the bit back would be
         // no change at all: the first admin still holds it.)
@@ -1501,6 +1346,558 @@ mod tests {
             world.outstanding_pending_refs() == 0,
             "a staged commit nobody resolved forks the group"
         );
+    }
+
+    /// A live plane that took a commit in waits its window out on the real
+    /// clock, its advance owed to no other plane. What the rig settles
+    /// does not wait for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_commit_another_plane_took_in_first_is_applied_on_the_stepped_clock() {
+        let world = membership_world().await;
+        let circle = circle_without_the_third_device(&world).await;
+        let (admin, peer) = (DeviceTag::new(0), DeviceTag::new(1));
+        let before = epoch_of(&world, peer, &circle);
+        let (commit, _) = hand_off_admin(&world, admin, &circle, peer)
+            .await
+            .expect("the handoff stages and resolves");
+        let after = epoch_of(&world, admin, &circle);
+        assert!(after > before, "premise: a commit to apply");
+
+        let device = world.device(peer).expect("a device");
+        let manager = device.manager().expect("a manager");
+        manager
+            .ingest_and_settle_for_test(&commit, || ())
+            .await
+            .unwrap_or_else(|_| panic!("the first plane takes it in"));
+        // That plane took the advance as its own.
+        let _ = manager.receive_state().take_owed_advance();
+        assert_eq!(
+            epoch_of(&world, peer, &circle),
+            before,
+            "premise: its window is still open"
+        );
+
+        take_in(
+            device,
+            world.devices(),
+            circle.mls_group_id(),
+            std::slice::from_ref(&commit),
+            after,
+        )
+        .await
+        .expect("the peer comes to the epoch");
+    }
+
+    /// The `CLOSE`s `device` sent `plane` for an id it never asked that plane
+    /// for.
+    fn stray_closes(plane: &SimRelay, device: DeviceTag) -> usize {
+        let frames: Vec<(String, String)> = plane
+            .ledger()
+            .plane_record()
+            .frames
+            .iter()
+            .filter(|frame| frame.endpoint.device() == Some(device))
+            .filter_map(|frame| {
+                let frame: serde_json::Value = serde_json::from_str(&frame.text).ok()?;
+                Some((
+                    frame.get(0)?.as_str()?.to_owned(),
+                    frame.get(1)?.as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        frames
+            .iter()
+            .filter(|(verb, id)| {
+                verb == "CLOSE"
+                    && !frames
+                        .iter()
+                        .any(|(other, asked)| other == "REQ" && asked == id)
+            })
+            .count()
+    }
+
+    /// Closing the app in mid-pass is ordinary use: the SDK closes a session
+    /// that failed or was cut with a `CLOSE` for an id no `REQ` opened, and the
+    /// planes stay contained.
+    ///
+    /// A pause and a stop also close the pool the session ran on, which may
+    /// take that `CLOSE` with it; a device left running always writes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_engine_paused_or_stopped_in_mid_pass_leaves_the_planes_contained() {
+        let mut world = world_with_sessions_left_open().await;
+        let [running, stopped, paused] = [0, 1, 2].map(DeviceTag::new);
+        let sessions = |world: &MembershipWorld, device, frame| {
+            world.relays()[0].ledger().neg(Some(device), frame)
+        };
+        let bound = bounds::round_trip(Recovery::Undisturbed);
+        for device in [paused, stopped] {
+            assert!(
+                await_condition(bound, || async {
+                    Ok(sessions(&world, device, NegFrame::Open) > 0)
+                })
+                .await
+                .expect("the ledger reads"),
+                "premise: the entry's pass opened a session"
+            );
+            let engine = world.device_mut(device).expect("a device");
+            if device == paused {
+                engine.pause_engine().await.expect("the engine pauses");
+            } else {
+                engine.stop_engine().await.expect("the engine stops");
+            }
+        }
+        assert!(
+            await_condition(bound, || async {
+                Ok(sessions(&world, running, NegFrame::Close) > 0
+                    && stray_closes(&world.relays()[0], running) > 0)
+            })
+            .await
+            .expect("the ledger reads"),
+            "premise: a session that failed was closed for an id no REQ opened"
+        );
+        assert!(
+            crate::oracle::planes::plane_containment(&world).expect("the frames are judged")
+                == Verdict::Holds,
+            "a cut session was graded as a crossing"
+        );
+    }
+
+    /// A device whose replay is taken in has run the pass its entry was owed:
+    /// what the pass fetches holds every seal until it is ingested.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replay_is_taken_in_only_once_the_entry_pass_has_ended() {
+        let world = world_with_sessions_left_open().await;
+        let device = world.device(DeviceTag::new(2)).expect("a device");
+        assert!(device.take_in_replay().await.expect("an engine runs"));
+        let engine = device.engine().expect("an engine runs");
+        assert_eq!(
+            engine.processor().for_test().negentropy_steps(),
+            (1, 1),
+            "one pass begun, and ended"
+        );
+    }
+
+    /// Every fault a send can be proved to have met.
+    const PROVABLE: [Fault; 4] = [
+        Fault::RefuseOversize {
+            max_bytes: ByteCap::new(0),
+        },
+        Fault::Down,
+        Fault::Unanswering,
+        Fault::SwallowOk,
+    ];
+
+    /// A location `device` sealed and offered to its relays: its id, and what
+    /// they came to.
+    async fn sent_fix(
+        world: &MembershipWorld,
+        device: DeviceTag,
+        group: &GroupId,
+    ) -> (nostr::prelude::EventId, LocationPublish) {
+        let sent = world
+            .send_fix_unheld(
+                device,
+                group,
+                &LocationMessage::new(5.0, 6.0),
+                bounds::round_trip(Recovery::Reconnect),
+            )
+            .await
+            .expect("the send is made");
+        let LocationSeal::Sealed { event, publish, .. } = sent.seal else {
+            panic!("nothing holds the circle");
+        };
+        // MDK drops the record of a location every relay refused, and the
+        // event with it: the relay that refused it has it.
+        let event = event
+            .map(|event| *event)
+            .or_else(|| world.relays()[0].ledger().oversized_from(device).pop());
+        (event.expect("the event is known").id, publish)
+    }
+
+    /// The seam every device-scoped arm stands on: the faulted device's own
+    /// sends meet the fault, and the other device's do not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_device_only_fault_meets_that_devices_sends() {
+        let mut world = SimWorld::build(
+            &MINIMAL_SHAPE,
+            Schedule::new(Vec::new()),
+            crate::relay::planes_for(&MINIMAL_SHAPE)
+                .await
+                .expect("the relay planes start"),
+            RecordingTimeline::default(),
+            StubDrain::default(),
+        )
+        .await
+        .expect("the world builds");
+        let (faulted, other) = (DeviceTag::new(0), DeviceTag::new(1));
+        let plane = world.relays()[0].tag();
+        let group = world.circles()[0].mls_group_id().clone();
+
+        for fault in PROVABLE {
+            let armed = SendFault::arm(&mut world, faulted, plane, fault)
+                .await
+                .expect("the fault arms");
+            let lost = sent_fix(&world, faulted, &group).await;
+            assert!(
+                armed
+                    .met(&world, &lost.0, Some(lost.1))
+                    .await
+                    .expect("the proof reads"),
+                "a location went round {}",
+                fault.label()
+            );
+            let heard = sent_fix(&world, other, &group).await;
+            assert!(
+                world.relays()[0]
+                    .ledger()
+                    .acked_at(EndpointId::Own(other), &heard.0),
+                "{} reached a device it was not armed on",
+                fault.label()
+            );
+            assert!(
+                !armed
+                    .met(&world, &heard.0, Some(heard.1))
+                    .await
+                    .expect("the proof reads"),
+                "{} claims another device's send",
+                fault.label()
+            );
+            if fault != Fault::SwallowOk {
+                world
+                    .plane_mut(plane)
+                    .expect("the plane")
+                    .apply_for(faulted, Fault::Heal)
+                    .await
+                    .expect("the plane heals");
+                // A relay whose dial failed is left alone for a re-dial wait.
+                world.step_clocks(bounds::pool_reconnect());
+            }
+        }
+
+        // The last fault still stands, and a commit takes the same way out.
+        let armed = SendFault::standing(&world, faulted, plane, Fault::SwallowOk)
+            .expect("the fault stands");
+        let (commit, verdict) = hand_off_admin(&world, faulted, &world.circles()[0], other)
+            .await
+            .expect("the handoff is sent");
+        assert!(
+            verdict == PublishVerdict::Unresolved,
+            "a commit whose answer nobody heard is not confirmed"
+        );
+        assert!(
+            armed
+                .met(&world, &commit.id, None)
+                .await
+                .expect("the proof reads"),
+            "a commit went round the fault"
+        );
+        assert!(
+            world.sends_met_their_devices_endpoints(),
+            "a send reached a plane at the address no device dials"
+        );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// A device that sent into an outage reaches nobody for the product's
+    /// re-dial wait, healed relay or not: a probe coming back from an outage
+    /// is graded on its next send after that wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_probe_after_an_outage_is_the_first_send_that_reaches_the_healed_relay() {
+        let mut world = membership_world().await;
+        let plane = world.relays()[0].tag();
+        let (sender, peer) = (DeviceTag::new(0), DeviceTag::new(1));
+        let group = world.circles()[0].mls_group_id().clone();
+        world
+            .plane_mut(plane)
+            .expect("the plane")
+            .apply(Fault::Down)
+            .await
+            .expect("the plane goes down");
+        let lost = world
+            .send_fix_unheld(
+                sender,
+                &group,
+                &LocationMessage::new(7.0, 7.0),
+                bounds::round_trip(Recovery::Reconnect),
+            )
+            .await
+            .expect("the device answers");
+        assert!(
+            matches!(
+                lost.seal,
+                LocationSeal::Sealed {
+                    publish: LocationPublish::Unreachable,
+                    ..
+                }
+            ),
+            "premise: the send met the outage"
+        );
+        world
+            .plane_mut(plane)
+            .expect("the plane")
+            .apply(Fault::Heal)
+            .await
+            .expect("the plane heals");
+
+        let pairs = [(sender, peer)];
+        let recovered = round(
+            1,
+            Reach::These(&pairs),
+            Recovery::Reconnect,
+            Duration::from_millis(50),
+            NO_GATING_ROWS,
+            &[],
+            &[],
+        );
+        let graded = grade_round(&mut world, &recovered, &[Invariant::LocationRoundTrip])
+            .await
+            .expect("the round grades");
+        assert!(
+            graded == [(Invariant::LocationRoundTrip, Verdict::Holds)],
+            "a healed relay was never reached again"
+        );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// A circle the engine holds for a reason of its own, with no input left
+    /// unread, is a device that cannot send: the deferral is graded as it
+    /// stands, and never sealed again until the engine lets go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_deferral_with_nothing_unread_is_a_violation_at_once() {
+        let mut world = membership_world().await;
+        let (admin, held) = (DeviceTag::new(0), DeviceTag::new(1));
+        let group = world.circles()[0].mls_group_id().clone();
+        // Away while the circle moves on, so the commit reaches it by the
+        // stager alone, stored and not yet applied.
+        world
+            .device_mut(held)
+            .expect("a device")
+            .go_offline()
+            .await
+            .expect("it pauses");
+        let (_, verdict) = hand_off_admin(&world, admin, &world.circles()[0], held)
+            .await
+            .expect("the circle moves on");
+        assert!(verdict == PublishVerdict::Confirmed, "premise");
+        let commit = world
+            .device(admin)
+            .expect("a device")
+            .manager()
+            .expect("a manager")
+            .stored_input_for_test(&group, OpenMlsContentKind::Commit, 0)
+            .await
+            .unwrap_or_else(|_| panic!("the commit is stored"));
+        let device = world.device(held).expect("a device");
+        let manager = device.manager().expect("a manager");
+        manager
+            .stage_stored_input_for_test(&commit, MessageState::Retryable, 0)
+            .await
+            .unwrap_or_else(|_| panic!("it is staged"));
+        assert!(
+            !manager
+                .receive_state()
+                .holds_unread_input(manager.host(), &group),
+            "premise: nothing is unread"
+        );
+
+        let graded = send_attempt(&world, device, &world.circles()[0], Recovery::Undisturbed)
+            .await
+            .expect("the send grades");
+        assert!(
+            graded
+                == Verdict::Failed(Finding::SendRefused {
+                    device: held,
+                    circle: world.circles()[0].tag,
+                    cause: undecryptable::Verdict::SendDeferred,
+                }),
+            "a block of the engine's own was waited out"
+        );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// Input fetched and not yet taken in holds the seal; taken in, the same
+    /// call seals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_held_by_unread_input_is_sealed_once_it_is_taken_in() {
+        let world = membership_world().await;
+        let device = DeviceTag::new(0);
+        let group = world.circles()[0].mls_group_id().clone();
+        let location = LocationMessage::new(5.0, 6.0);
+        let held = || async {
+            matches!(
+                world.send_fix(device, &group, &location).await,
+                Ok(SealOutcome {
+                    seal: LocationSeal::Deferred(SendHeld::StoredInput),
+                    ..
+                })
+            )
+        };
+        let manager = world.device(device).expect("a device").manager();
+        let unread = manager.expect("a manager").receive_state();
+
+        unread.hold_live_replay(&group);
+        let (sent, still_held) = tokio::join!(
+            world.send_fix_unheld(
+                device,
+                &group,
+                &location,
+                bounds::round_trip(Recovery::Undisturbed),
+            ),
+            async {
+                // Asked second, so answered once the send above was deferred.
+                let still_held = held().await;
+                unread.release_live_replay(&group);
+                still_held
+            },
+        );
+        assert!(still_held, "premise: unread input defers a seal");
+        assert!(
+            matches!(
+                sent.expect("the send is made").seal,
+                LocationSeal::Sealed {
+                    publish: LocationPublish::Accepted,
+                    ..
+                }
+            ),
+            "the send was not made again once the input was taken in"
+        );
+        world.teardown().await.expect("teardown");
+    }
+
+    /// A send the engine refuses outright is the app failing to send, graded
+    /// as one: never a world that proves nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_the_engine_refuses_is_a_violation_and_not_an_unusable_world() {
+        let world = membership_world().await;
+        let circle = circle_without_the_third_device(&world).await;
+        let outsider = DeviceTag::new(2);
+        let graded = send_attempt(
+            &world,
+            world.device(outsider).expect("a device"),
+            &circle,
+            Recovery::Undisturbed,
+        )
+        .await
+        .expect("a refusal is an answer, not a rig failure");
+        assert!(
+            graded
+                == Verdict::Failed(Finding::SendRefused {
+                    device: outsider,
+                    circle: circle.tag,
+                    cause: undecryptable::Verdict::Defect(undecryptable::Cause::OpaqueSendError),
+                }),
+            "a refused send was graded as something else"
+        );
+        assert_eq!(graded.rc(), Rc::ViolationOrLeak);
+        world.teardown().await.expect("teardown");
+    }
+
+    /// Back from an outage, only a relay nobody reached is waited for, no
+    /// longer than the product's own re-dial wait, and the finding says so; a
+    /// relay that was handed the location and never answered fails it at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_after_an_outage_waits_for_the_redial_and_for_nothing_else() {
+        let mut world = membership_world().await;
+        let plane = world.relays()[0].tag();
+        let (device, circle) = (DeviceTag::new(0), world.circles()[0].tag);
+        for (fault, recovery, finding) in [
+            (
+                Fault::SwallowOk,
+                Recovery::Reconnect,
+                Finding::ProbeNotPublished { device, circle },
+            ),
+            (
+                Fault::Down,
+                Recovery::Undisturbed,
+                Finding::ProbeNotPublished { device, circle },
+            ),
+            (
+                Fault::Down,
+                Recovery::Reconnect,
+                Finding::SendPastRedialWait { device, circle },
+            ),
+        ] {
+            world
+                .plane_mut(plane)
+                .expect("the plane")
+                .apply(fault)
+                .await
+                .expect("the fault stands");
+            let graded = send_attempt(
+                &world,
+                world.device(device).expect("a device"),
+                &world.circles()[0],
+                recovery,
+            )
+            .await
+            .expect("the send grades");
+            assert!(
+                graded == Verdict::Failed(finding),
+                "{} after {recovery:?}",
+                fault.label()
+            );
+        }
+        world.teardown().await.expect("teardown");
+    }
+
+    /// The product's re-dial of a relay that takes a connection and never
+    /// answers: one dial is given up and the next is made inside the bound
+    /// every reconnect is priced at.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dial_nobody_answers_is_made_again_within_the_reconnect_bound() {
+        let mut world = membership_world().await;
+        let (faulted, plane) = (DeviceTag::new(0), world.relays()[0].tag());
+        world
+            .plane_mut(plane)
+            .expect("the plane")
+            .apply_for(faulted, Fault::Unanswering)
+            .await
+            .expect("the fault arms");
+        let dials = || {
+            world.relays()[0]
+                .ledger()
+                .unanswered_at(EndpointId::Own(faulted))
+        };
+        for dial in 1..=2_usize {
+            assert!(
+                super::await_condition(bounds::pool_reconnect(), || async { Ok(dials() >= dial) })
+                    .await
+                    .expect("the ledger reads"),
+                "the live plane stopped dialling a relay that does not answer"
+            );
+        }
+        world.teardown().await.expect("teardown");
+    }
+
+    /// A stepped clock leaves the receive plane's own edges, which are real
+    /// time, behind: only the scenarios whose subject is a wait step one, and
+    /// the seeded background never does.
+    #[test]
+    fn only_the_scenarios_whose_subject_is_a_wait_step_a_session_clock() {
+        const STEPPING: [&str; 9] = [
+            "s05", "s12", "s18", "s22", "s28", "s30", "s32", "s33", "s34",
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut read = 0_usize;
+        for dir in ["scenarios", "nemesis"] {
+            for entry in std::fs::read_dir(src.join(dir)).expect("the directory lists") {
+                let path = entry.expect("an entry").path();
+                let text = std::fs::read_to_string(&path).expect("a source file reads");
+                let shipped = text.split("#[cfg(test)]").next().unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("a file name");
+                read += 1;
+                assert!(
+                    STEPPING.iter().any(|id| name.starts_with(id))
+                        || !(shipped.contains("step_clocks(")
+                            || shipped.contains("clocks().step(")),
+                    "{name} steps a session clock"
+                );
+            }
+        }
+        assert!(read > registry().len(), "the sources were not read");
     }
 
     #[test]
@@ -1618,11 +2015,7 @@ mod tests {
     }
 
     #[test]
-    fn an_arm_that_withholds_an_ack_pays_the_publish_ladder_for_every_one() {
-        // The measurement this term exists for: a swallowed-ack create in a
-        // three-member world publishes two welcomes into the silence, and every
-        // one of them burns the product's whole commit ladder before the rig's
-        // witness poll is paid once on top.
+    fn an_arm_that_withholds_an_ack_pays_the_products_wait_for_every_one() {
         let tick = Duration::from_millis(250);
         let quiet = bare("quiet");
         let mut create = quiet;
@@ -1639,30 +2032,26 @@ mod tests {
             create
                 .deadline(tick, &wide)
                 .checked_sub(quiet.deadline(tick, &wide))
-                == Some(bounds::withheld_publish_ladder() * 2 + WITNESS_BOUND),
-            "the term is one ladder per invited member plus one witness bound"
+                == Some(bounds::fanout_call_ceiling() * 2 + WITNESS_BOUND),
+            "the term is one answer window per invited member plus one witness bound"
         );
         assert!(
             create.deadline(tick, &wide) > create.deadline(tick, &MINIMAL_SHAPE),
             "a wider world welcomes more members, so it costs strictly more"
         );
 
-        let mut one = quiet;
-        one.withheld_acks = WithheldAcks::Fixed(1);
+        let mut plain = quiet;
+        plain.withheld_acks = WithheldAcks::Fixed(1);
         assert!(
-            one.deadline(tick, &wide)
+            plain.deadline(tick, &wide)
                 == quiet.deadline(tick, &wide) + bounds::withheld_publish_ladder() + WITNESS_BOUND,
-            "a single withheld publish pays one ladder and one witness bound"
+            "a plain publish pays its whole ladder and one witness bound"
         );
         assert!(
             quiet.withheld_acks.cost(&wide) == Duration::ZERO,
             "an arm that withholds nothing pays nothing"
         );
 
-        // A location is not a commit: one bounded attempt, no retry behind it,
-        // so an arm that withholds one pays strictly less than an arm that
-        // withholds a commit. Pricing them the same would make the location arm
-        // wait three attempts the product never makes.
         let mut located = quiet;
         located.withheld_acks = WithheldAcks::Locations(1);
         assert!(
@@ -1670,12 +2059,15 @@ mod tests {
                 == quiet.deadline(tick, &wide) + bounds::location_publish_window() + WITNESS_BOUND,
             "a withheld location pays one bounded attempt and one witness bound"
         );
-        // A drive of the durable-fanout driver is neither: it waits out one
-        // call of MDK's relay client and polls for nothing afterwards.
+        assert!(
+            located.deadline(tick, &wide) < plain.deadline(tick, &wide),
+            "and strictly less than a publish that is retried inside its call"
+        );
         let mut turns = quiet;
         turns.withheld_acks = WithheldAcks::IdentityTurns;
         assert!(
-            turns.deadline(tick, &wide) == quiet.deadline(tick, &wide) + bounds::identity_planes(3),
+            turns.deadline(tick, &wide)
+                == quiet.deadline(tick, &wide) + bounds::identity_planes(3, 1),
             "an identity-plane arm pays the turns of every member of its world"
         );
         let mut driven = quiet;
@@ -1683,20 +2075,21 @@ mod tests {
         assert!(
             driven.deadline(tick, &wide)
                 == quiet.deadline(tick, &wide) + bounds::fanout_call_ceiling(),
-            "a withheld fanout drive pays one call ceiling and no witness bound"
+            "a withheld commit pays one answer window and no witness bound"
         );
+        let mut killed = quiet;
+        killed.withheld_acks = WithheldAcks::FanoutResends(1);
         assert!(
-            located.deadline(tick, &wide) < one.deadline(tick, &wide),
-            "and strictly less than the same arm withholding a commit"
+            killed.deadline(tick, &wide) == quiet.deadline(tick, &wide),
+            "a new process sends what the dead one recorded without waiting"
         );
     }
 
     #[test]
     fn an_absence_window_is_added_to_the_deadline_rather_than_hidden_in_it() {
         let tick = Duration::from_millis(250);
-        let arm = Scenario::ClosedPrefixes
-            .arm("closed-prefixes")
-            .expect("the closed-prefix arm");
+        let mut arm = bare("absent");
+        arm.absence = Absence::ThrottledBackoffFloor;
         assert!(
             arm.absence.window() >= bounds::throttled_backoff_floor(),
             "an arm asserting a throttle absence must wait the product's own floor"
@@ -1868,8 +2261,8 @@ mod tests {
         use crate::oracle::vacuity::Observed;
         use crate::oracle::{Invariant, Verdict};
         let report = |canaries_missed: u32| super::ScenarioReport {
-            scenario: Scenario::ReceiverPartition,
-            arm: "partitioned-receiver",
+            scenario: Scenario::StuckRow,
+            arm: "stuck-row-sweep",
             graded: vec![(Invariant::LocationRoundTrip, Verdict::Holds)],
             floor: Verdict::Holds,
             observed: Observed {

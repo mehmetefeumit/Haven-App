@@ -119,13 +119,15 @@ test result: ok. 40 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out; fi
 # whose halves read as a keyword next to a cell. Neither may be spelled out in
 # the prose above, because a comment line is scanned exactly like a log line.
 #
-# Two public toolchain URLs come with the block and are the file's only ones:
-# the MDK repository each git dependency is fetched from, and the cargo
-# profile reference the `Finished` line hyperlinks. Both are printed by the
-# toolchain, neither is a relay, a host of ours or anything that tells one
+# Three public toolchain URLs come with the block and are the file's only ones:
+# the MDK and OpenMLS repositories git dependencies are fetched from, and the
+# cargo profile reference the `Finished` line hyperlinks. All are printed by the
+# toolchain, none is a relay, a host of ours or anything that tells one
 # user, circle or device from another; the hyperlink's target survives
 # stripping deliberately, so a URL in an OSC payload is still scanned.
-# The `Compiling` lines here are exempt from S2 and S6 only, and the two
+# The `Compiling` lines here are exempt from S2 and S6 only (the `openmls` one,
+# verbatim from the bridge's `cargo test` transcript in CI run 52710583127,
+# carries the one pre-release tag the shape admits), and the two
 # `Running` lines in cargo 1.100's build-dir layout (verbatim from the logscan
 # crate's own transcript in CI run 43278194001) from S4 only, inside their
 # test-binary path. The `Finished`, the deps-layout `Running` and the
@@ -137,6 +139,7 @@ test result: ok. 40 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out; fi
 [1m[92m   Compiling[0m cgka-engine v0.9.4 (https://github.com/marmot-protocol/mdk?rev=e391adc133a9b60e420da7a0446f014a180ac8d2#e391adc1)
 [1m[92m   Compiling[0m storage-sqlite v0.9.4 (https://github.com/marmot-protocol/mdk?rev=e391adc133a9b60e420da7a0446f014a180ac8d2#e391adc1)
 [1m[92m   Compiling[0m geo-types v0.7.19
+[1m[92m   Compiling[0m openmls v0.10.0-rc.1 (https://github.com/openmls/openmls.git?rev=d8f4c85cd43e8ee62723e4ba1d28ec618dd90562#d8f4c85c)
 [1m[92m   Compiling[0m cgka-session v0.9.4 (https://github.com/marmot-protocol/mdk?rev=e391adc133a9b60e420da7a0446f014a180ac8d2#e391adc1)
 [1m[92m   Compiling[0m transport-nostr-peeler v0.9.4 (https://github.com/marmot-protocol/mdk?rev=e391adc133a9b60e420da7a0446f014a180ac8d2#e391adc1)
 [1m[92m    Finished[0m ]8;;https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles\`dev` profile [unoptimized + debuginfo]]8;;\ target(s) in 22.61s

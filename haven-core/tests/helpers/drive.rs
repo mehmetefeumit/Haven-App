@@ -1,258 +1,269 @@
-//! Fixtures for tests of the fanout driver's receive and send entries.
-//!
-//! Real MDK engines; the fanout transport is scripted and the publisher of
-//! what has no record only records, so nothing is dialled. Every instant the
-//! driver reads comes from [`ManualClock`]; the only real time a test pays is
-//! the engine's own announced deadline where a received commit or proposal
-//! has to be applied (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK).
+//! The members of a circle driven through the circle API: their clocks, what
+//! they seal, take in and stage, and what a loopback relay was sent of it.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use cgka_engine::{ConvergenceClock, ConvergenceTime};
+use cgka_traits::maintenance::{MonotonicClock, SystemWallClock, WallClock};
+use cgka_traits::transport_adapter::OutboundFanout;
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{
-    EpochState, FanoutProbe, GroupId, LocationMessageResult, PendingStateRef,
-};
-use haven_core::relay::fanout::scripted::ScriptedFanout;
-use haven_core::relay::fanout::UnrecordedPublisher;
-use haven_core::relay::fanout::{DriveMode, FanoutClock, ModeSource, Publishing};
-use nostr::Event;
-use tokio::sync::Notify;
+use haven_core::nostr::mls::types::{GroupId, LocationMessageResult, SendIntent};
+use haven_core::nostr::mls::{SessionHost, TestOpenOptions};
+use haven_core::relay::fanout::{EvolutionStatus, ResumeOutcome};
+use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode};
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use marmot_session::PendingCommit;
+use nostr::prelude::{Event, Kind};
 
 use super::{CircleFixture, CircleMember};
-
-/// A mode that is full until it is read with the engine held for the
-/// `after`-th time more, and finish-only — its lifecycle over — from that
-/// read on: a pause that lands while a pass waits for the engine.
-pub struct NarrowsWhenHeld<'a> {
-    member: &'a CircleMember,
-    after: AtomicU64,
-    narrowed: std::sync::atomic::AtomicBool,
-}
-
-impl<'a> NarrowsWhenHeld<'a> {
-    pub const fn after(member: &'a CircleMember, held_reads: u64) -> Self {
-        Self {
-            member,
-            after: AtomicU64::new(held_reads),
-            narrowed: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    /// Whether the read that ends the foreground has been made.
-    pub fn narrowed(&self) -> bool {
-        self.narrowed.load(Ordering::SeqCst)
-    }
-}
-
-impl ModeSource for NarrowsWhenHeld<'_> {
-    fn mode(&self) -> DriveMode {
-        if self.member.session().session_is_held_for_test()
-            && self
-                .after
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                })
-                .is_err()
-        {
-            self.narrowed.store(true, Ordering::SeqCst);
-        }
-        if self.narrowed.load(Ordering::SeqCst) {
-            DriveMode::FinishOnly
-        } else {
-            DriveMode::Full
-        }
-    }
-
-    fn stands(&self) -> bool {
-        !self.narrowed.load(Ordering::SeqCst)
-    }
-}
 
 pub const SECOND_MS: u64 = 1_000;
 pub const MINUTE_MS: u64 = 60 * SECOND_MS;
 pub const HOUR_MS: u64 = 60 * MINUTE_MS;
 
-/// The driver's clock, set by the test. A wait on it ends when the test
-/// moves it there, never by itself.
-pub struct ManualClock {
-    now: AtomicU64,
-    moved: Notify,
+/// More than MDK's convergence quiescence and less than any wait of a relay's.
+const PAST_THE_WINDOW: Duration = Duration::from_secs(10);
+
+/// The clocks a member's session reads: real time, plus an offset the test
+/// steps where it would have slept.
+///
+/// The rule every step keeps: the wall and the uptime always run, and move
+/// together through the one call [`Self::advance`]. MDK's own retry wait is
+/// on the wall and Haven's is on the uptime, so a step of one alone passes
+/// half a wait and proves nothing; and an instant held by hand would date
+/// events apart from the relays' and the peers' time.
+///
+/// Only MDK's convergence window is held, unless built
+/// [`running`](Self::running): it measures quiet, dates nothing, and a test
+/// of what happens inside it would race a window that ran.
+pub struct MemberClocks {
+    started: Instant,
+    started_wall_ms: u64,
+    window_runs: bool,
+    ahead_ms: AtomicU64,
+    window_ms: AtomicU64,
 }
 
-impl ManualClock {
-    pub const ORIGIN: u64 = 1_700_000_000_000;
+impl MemberClocks {
+    /// Clocks whose convergence window ends only when the test steps it.
+    pub fn held() -> Arc<Self> {
+        Self::new(false)
+    }
 
-    pub fn at(offset_ms: u64) -> Arc<Self> {
+    /// Clocks whose convergence window also ends by itself, as a device's
+    /// does.
+    pub fn running() -> Arc<Self> {
+        Self::new(true)
+    }
+
+    fn new(window_runs: bool) -> Arc<Self> {
         Arc::new(Self {
-            now: AtomicU64::new(Self::ORIGIN + offset_ms),
-            moved: Notify::new(),
+            started: Instant::now(),
+            started_wall_ms: SystemWallClock.now_ms(),
+            window_runs,
+            ahead_ms: AtomicU64::new(0),
+            window_ms: AtomicU64::new(0),
         })
     }
 
-    pub fn set(&self, offset_ms: u64) {
-        self.now.store(Self::ORIGIN + offset_ms, Ordering::SeqCst);
-        self.moved.notify_waiters();
+    /// `by` passes on all three: a relay's retry wait, a maintenance
+    /// spacing, an expiry. The other members' clocks do not follow: step
+    /// theirs too where they are to read what this one dates.
+    ///
+    /// Nor do these stamps of the circle's rows, which stay on the system
+    /// clock: a peer's last arrival ([`arrived_at`]), the last epoch change,
+    /// and the instant a confirmed repair charges its 24 hours from. Compare
+    /// them, and ask `repair_epoch_rotation` again, by the system's time.
+    pub fn advance(&self, by: Duration) {
+        self.ahead_ms.fetch_add(millis(by), Ordering::SeqCst);
+    }
+
+    /// MDK's convergence window ends, and nothing else moves.
+    pub fn pass_the_window(&self) {
+        self.step_the_window(PAST_THE_WINDOW);
+    }
+
+    /// `by` passes on MDK's convergence clock, and nothing else moves: for a
+    /// deadline MDK announced on it.
+    pub fn step_the_window(&self, by: Duration) {
+        self.window_ms.fetch_add(millis(by), Ordering::SeqCst);
+    }
+
+    /// These clocks as an opener takes them.
+    pub fn options(self: &Arc<Self>) -> TestOpenOptions {
+        let mut options = TestOpenOptions::default();
+        options.wall = Arc::clone(self) as Arc<dyn WallClock>;
+        options.uptime = Arc::clone(self) as Arc<dyn MonotonicClock>;
+        options.convergence = Some(Arc::clone(self) as Arc<dyn ConvergenceClock>);
+        options
+    }
+
+    fn ahead_ms(&self) -> u64 {
+        self.ahead_ms.load(Ordering::SeqCst)
     }
 }
 
-impl FanoutClock for ManualClock {
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).expect("a test's wait fits")
+}
+
+impl WallClock for MemberClocks {
+    fn now(&self) -> cgka_traits::Timestamp {
+        cgka_traits::Timestamp(self.now_ms() / SECOND_MS)
+    }
+
     fn now_ms(&self) -> u64 {
-        self.now.load(Ordering::SeqCst)
-    }
-
-    fn until<'a>(&'a self, at_ms: u64) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            loop {
-                let moved = self.moved.notified();
-                if self.now_ms() >= at_ms {
-                    return;
-                }
-                moved.await;
-            }
-        })
+        SystemWallClock.now_ms() + self.ahead_ms()
     }
 }
 
-/// The publisher of what has no record: it keeps what it is handed, with the
-/// relays it was handed it for, and answers as told.
-pub struct Recorder {
-    acks: bool,
-    handed: Mutex<Vec<(Event, Vec<String>)>>,
+impl MonotonicClock for MemberClocks {
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed() + Duration::from_millis(self.ahead_ms())
+    }
 }
 
-impl Recorder {
-    pub const fn acking(acks: bool) -> Self {
-        Self {
-            acks,
-            handed: Mutex::new(Vec::new()),
+impl ConvergenceClock for MemberClocks {
+    fn now(&self) -> ConvergenceTime {
+        let ran = if self.window_runs {
+            millis(self.started.elapsed())
+        } else {
+            0
+        };
+        let monotonic_ms = ran + self.ahead_ms() + self.window_ms.load(Ordering::SeqCst);
+        ConvergenceTime {
+            monotonic_ms,
+            wall_ms: self.started_wall_ms + monotonic_ms,
         }
     }
-
-    pub fn handed(&self) -> Vec<(Event, Vec<String>)> {
-        self.handed.lock().expect("recorder").clone()
-    }
 }
 
-impl UnrecordedPublisher for Recorder {
-    fn publish_unrecorded<'a>(
-        &'a self,
-        event: &'a Event,
-        relays: &'a [String],
-    ) -> Pin<Box<dyn Future<Output = Vec<haven_core::relay::fanout::UnrecordedAnswer>> + Send + 'a>>
-    {
-        let acked: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> = {
-            Box::pin(async move {
-                self.handed
-                    .lock()
-                    .expect("recorder")
-                    .push((event.clone(), relays.to_vec()));
-                self.acks
-            })
-        };
-        Box::pin(
-            async move { haven_core::relay::fanout::UnrecordedAnswer::all(relays, acked.await) },
-        )
-    }
+// ── What a member and a relay hold ───────────────────────────────────────────
 
-    fn publish_authenticated<'a>(
-        &'a self,
-        _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
-        _relay: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = haven_core::relay::identity::AuthSendOutcome>
-                + Send
-                + 'a,
-        >,
-    > {
-        haven_core::relay::fanout::scripted::not_resent()
-    }
-}
-
-/// A driver over the scripted transport, with no wake budget of its own.
-pub fn through<'a>(
-    fanout: &'a ScriptedFanout,
-    publisher: &'a Recorder,
-    clock: &'a ManualClock,
-    mode: &'a dyn ModeSource,
-) -> Publishing<'a, ScriptedFanout> {
-    Publishing {
-        fanout,
-        publisher,
-        clock,
-        deadline_ms: None,
-        mode,
-    }
-}
-
-/// [`through`], inside a wake that ends `room_ms` from now on `clock`.
-pub fn within<'a>(
-    fanout: &'a ScriptedFanout,
-    publisher: &'a Recorder,
-    clock: &'a ManualClock,
-    mode: &'a dyn ModeSource,
-    room_ms: u64,
-) -> Publishing<'a, ScriptedFanout> {
-    Publishing {
-        deadline_ms: Some(clock.now_ms() + room_ms),
-        ..through(fanout, publisher, clock, mode)
-    }
-}
-
-pub async fn ngid(member: &CircleMember, group: &GroupId) -> [u8; 32] {
+pub fn ngid(member: &CircleMember, group: &GroupId) -> [u8; 32] {
     member
         .circle
         .get_circle(group)
-        .await
         .expect("the circle store is read")
         .expect("the circle exists")
         .circle
         .nostr_group_id
 }
 
-pub async fn roster(member: &CircleMember, group: &GroupId) -> Vec<String> {
+pub fn roster(member: &CircleMember, group: &GroupId) -> Vec<String> {
     member
-        .session()
-        .member_pubkeys(group)
-        .await
+        .host()
+        .read_groups(|groups| groups.member_pubkeys(group))
         .expect("roster")
 }
 
-pub async fn epoch(member: &CircleMember, group: &GroupId) -> u64 {
-    member.session().epoch(group).await.expect("epoch")
+pub fn epoch(member: &CircleMember, group: &GroupId) -> u64 {
+    member
+        .host()
+        .read_groups(|groups| groups.epoch(group))
+        .expect("epoch")
 }
 
-pub async fn records_of(member: &CircleMember, group: &GroupId) -> Vec<FanoutProbe> {
-    let mut records = Vec::new();
-    for id in member
-        .session()
-        .fanout_ids_for_test(group)
+pub fn disbanded(member: &CircleMember, group: &GroupId) -> bool {
+    member.host().read_groups(|groups| groups.disbanded(group))
+}
+
+/// The records of what `member` still owes a relay for `group`.
+pub async fn records_of(member: &CircleMember, group: &GroupId) -> Vec<OutboundFanout> {
+    member
+        .host()
+        .receive(DriveMode::FinishOnly)
         .await
+        .expect("a hold")
+        .local(None, |rt| rt.outbound_fanouts_for_group(group))
+        .unwrap_or_else(|_| panic!("the records are read"))
+}
+
+/// The commit of its own `member` has staged for `group` and not resolved.
+/// `None` also after one was staged and undone: [`super::stranded::newest_commit_row`]
+/// tells that from nothing staged.
+pub async fn staged(member: &CircleMember, group: &GroupId) -> Option<PendingCommit> {
+    member
+        .host()
+        .reading()
+        .await
+        .expect("the session reads")
+        .pending_commit(group)
+        .unwrap_or_else(|_| panic!("the circle is read"))
+}
+
+/// The group messages `relay` holds, in the order it was sent them.
+pub fn group_messages(relay: &ScriptedRelay) -> Vec<Event> {
+    of_kind(relay, Kind::MlsGroupMessage)
+}
+
+/// The gift wraps `relay` holds, in the order it was sent them.
+pub fn gift_wraps(relay: &ScriptedRelay) -> Vec<Event> {
+    of_kind(relay, Kind::GiftWrap)
+}
+
+fn of_kind(relay: &ScriptedRelay, kind: Kind) -> Vec<Event> {
+    relay
+        .published()
+        .into_iter()
+        .filter(|event| event.kind == kind)
+        .collect()
+}
+
+/// Whether `results` carry a location `sender` sealed at `latitude`.
+pub fn has_fix(results: &[LocationMessageResult], sender: &CircleMember, latitude: f64) -> bool {
+    results.iter().any(|result| {
+        matches!(
+            result,
+            LocationMessageResult::Location { sender_pubkey, content, .. }
+                if *sender_pubkey == sender.pubkey_hex() && is_at(content, latitude)
+        )
+    })
+}
+
+/// Whether the location JSON `content` is at `latitude`.
+pub fn is_at(content: &str, latitude: f64) -> bool {
+    LocationMessage::from_string(content)
+        .is_ok_and(|location| (location.latitude - latitude).abs() < 1e-9)
+}
+
+/// Whether `member`'s last-known store holds a fix `sender` sealed at
+/// `latitude`. Asked at the system's time, so stepping the member's clocks
+/// expires no fix here: for that, give `snapshot_last_known_for_circle` the
+/// member's own time.
+pub fn stored_fix(
+    member: &CircleMember,
+    group: &GroupId,
+    sender: &CircleMember,
+    latitude: f64,
+) -> bool {
+    member
+        .circle
+        .snapshot_last_known_for_circle(&ngid(member, group), haven_core::util::unix_now_secs())
         .expect("the store is read")
-    {
-        records.extend(
-            member
-                .session()
-                .fanout_probe_for_test(&id)
-                .await
-                .expect("the store is read"),
-        );
-    }
-    records
+        .iter()
+        .any(|row| {
+            row.sender_pubkey == sender.pubkey_hex() && (row.latitude - latitude).abs() < 1e-9
+        })
 }
 
-pub async fn staged_ref(member: &CircleMember, group: &GroupId) -> Option<PendingStateRef> {
-    match member.session().epoch_state(group).await {
-        Some(EpochState::PendingPublish(staged)) => Some(staged.pending_ref()),
-        _ => None,
-    }
+/// When `member`'s circle last had a peer's event arrive, on the system
+/// clock: a step of the member's clocks does not show in it.
+pub fn arrived_at(member: &CircleMember, group: &GroupId) -> Option<i64> {
+    member
+        .circle
+        .circle_health(&ngid(member, group))
+        .expect("the stamp is read")
+        .last_peer_event_at_ms
 }
 
-/// A location `sender` seals the legacy way, at the epoch it stands on.
+// ── What a member does ───────────────────────────────────────────────────────
+
+/// A location `sender` seals at the epoch it stands on, and sends to the
+/// circle's relays, as the app in front does.
 pub async fn sealed_by(sender: &CircleMember, group: &GroupId, latitude: f64) -> Event {
     sender
         .circle
@@ -262,77 +273,10 @@ pub async fn sealed_by(sender: &CircleMember, group: &GroupId, latitude: f64) ->
         .0
 }
 
-/// A location `sender` seals as the foreground sends one: through the
-/// driver in the full mode, no relay taken. A call answered held by stranded
-/// input the hand-back has not reached is made again at once, as the driver
-/// asks (`retry_after_ms` zero), for as many calls as the engine's store can
-/// hold rows to hand back.
-pub async fn sealed_in_front_by(sender: &CircleMember, group: &GroupId, latitude: f64) -> Event {
-    use haven_core::relay::fanout::{scripted::Inert, LocationSeal, SendHeld, WallClock};
-    let publishing: Publishing<'_, Inert> = Publishing {
-        fanout: &Inert,
-        publisher: &Inert,
-        clock: &WallClock,
-        deadline_ms: None,
-        mode: &DriveMode::Full,
-    };
-    for _ in 0..=2048 / haven_core::nostr::mls::HAND_BACK_WHOLE {
-        match publishing
-            .seal_location(&sender.circle, group, &LocationMessage::new(latitude, 2.0))
-            .await
-            .expect("the member seals a location")
-            .seal
-        {
-            LocationSeal::Sealed { event, .. } => return *event,
-            LocationSeal::Deferred(SendHeld::StoredInput) => {}
-            LocationSeal::Deferred(held) => panic!("the member's send was held: {held:?}"),
-        }
-    }
-    panic!("the member's send was still held by stranded input")
-}
-
-/// Whether `results` carry a location `sender` sealed at `latitude`.
-pub fn has_fix(results: &[LocationMessageResult], sender: &CircleMember, latitude: f64) -> bool {
-    let wanted = format!("{latitude}");
-    results.iter().any(|result| {
-        matches!(
-            result,
-            LocationMessageResult::Location { sender_pubkey, content, .. }
-                if *sender_pubkey == sender.pubkey_hex() && content.contains(&wanted)
-        )
-    })
-}
-
-/// Whether `member`'s last-known store holds a fix `sender` sealed at
-/// `latitude`.
-pub async fn stored_fix(
-    member: &CircleMember,
-    group: &GroupId,
-    sender: &CircleMember,
-    latitude: f64,
-) -> bool {
-    let id = ngid(member, group).await;
-    member
-        .circle
-        .snapshot_last_known_for_circle(&id, haven_core::util::unix_now_secs())
-        .expect("the store is read")
-        .iter()
-        .any(|row| {
-            row.sender_pubkey == sender.pubkey_hex() && (row.latitude - latitude).abs() < 1e-9
-        })
-}
-
-/// When `member`'s circle last had a peer's fix arrive.
-pub async fn arrived_at(member: &CircleMember, group: &GroupId) -> Option<i64> {
-    let id = ngid(member, group).await;
-    member
-        .circle
-        .circle_health(&id)
-        .expect("the stamp is read")
-        .last_peer_event_at_ms
-}
-
-/// Whether `reader` reads the location `event` carries, the legacy way.
+/// Whether taking `event` in once, passing no wait, handed `reader` a
+/// location. An ingest that fails answers `false`, and a location kept
+/// earlier that the same call opens answers `true`: to prove that this one
+/// was read, look for its place with [`has_fix`].
 pub async fn reads(reader: &CircleMember, event: &Event) -> bool {
     reader
         .circle
@@ -345,24 +289,59 @@ pub async fn reads(reader: &CircleMember, event: &Event) -> bool {
         })
 }
 
-/// Waits until the deadline the engine announces for `member`'s circle — the
-/// eviction's when one is scheduled, else the convergence pass's — is one the
-/// engine itself reads as due, or it announces none. The engine's clock
-/// cannot be set (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK), so the
-/// engine is asked again after each wait it announces: its own answer ends
-/// the wait, never a margin of the test's choosing.
-pub async fn wait_out_the_engine(member: &CircleMember, group: &GroupId) {
-    for _ in 0..1_000 {
-        let announced = match member.session().eviction_due_after_for_test(group).await {
-            Some(wait) => Some(wait),
-            None => member.session().receive_retick_after(group).await,
-        };
-        match announced {
-            Some(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
-            _ => return,
-        }
+/// `member`'s convergence window ends and `group` is advanced by the drive a
+/// wake with no permission to send makes, which stages nothing. What the
+/// drive handed on.
+///
+/// One pass, and it makes the advance itself. A test of a plane that must
+/// make that advance ends the window alone
+/// ([`MemberClocks::pass_the_window`], which is what replaces a sleep up to a
+/// deadline the engine announced), or this will have done the work under
+/// test. A commit that is still a candidate needs a second pass
+/// ([`disband`]).
+pub async fn settle(member: &CircleMember, group: &GroupId) -> Vec<LocationMessageResult> {
+    member.clocks.pass_the_window();
+    member
+        .circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(group));
+    let resumed = finishes(member).await;
+    assert!(!resumed.errored, "the circle's advance was refused");
+    resumed.replayed
+}
+
+/// The drive of a wake that may send nothing new.
+pub async fn finishes(member: &CircleMember) -> ResumeOutcome {
+    member
+        .circle
+        .drive_background(BackgroundSends {
+            permitted: false,
+            window: None,
+            epoch: 0,
+        })
+        .await
+        .expect("a hold")
+}
+
+/// `member` is handed `events` in the order given, as a receive plane that
+/// only finishes takes them, then [`settle`]s. What all of it handed on.
+pub async fn takes_in(
+    member: &CircleMember,
+    group: &GroupId,
+    events: &[Event],
+) -> Vec<LocationMessageResult> {
+    let mut handed = Vec::new();
+    for event in events {
+        handed.extend(
+            member
+                .circle
+                .ingest_for_test(event)
+                .await
+                .expect("the event is taken in"),
+        );
     }
-    panic!("the engine never read the deadline it announced as due");
+    handed.extend(settle(member, group).await);
+    handed
 }
 
 /// `fx`'s member `leaver` proposes its leave.
@@ -375,136 +354,128 @@ pub async fn leave_of(fx: &CircleFixture, leaver: usize) -> Event {
         .expect("a first leave in this epoch proposes")
 }
 
-/// Has `admin` take `leave` and then fixes of `witness` through a finish-only
-/// poll until the eviction of the member who left is due: nothing is staged,
-/// recorded or sent on the way.
-pub async fn make_a_departure_due(
-    admin: &CircleMember,
-    witness: &CircleMember,
-    group: &GroupId,
-    leave: &Event,
-) {
-    let transport = ScriptedFanout::default();
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let mode = DriveMode::FinishOnly;
-    let finish_only = within(&transport, &outbox, &clock, &mode, HOUR_MS);
-    let _ = finish_only
-        .ingest_for_poll(&admin.circle, leave)
+/// Has `admin` take `leave` in and its wait pass, until the eviction of the
+/// member who left is due and not made: nothing is staged, recorded or sent.
+pub async fn make_a_departure_due(admin: &CircleMember, group: &GroupId, leave: &Event) {
+    let _ = admin
+        .circle
+        .ingest_for_test(leave)
         .await
         .expect("the leave is ingested");
-    for tick in 0..4_u32 {
-        wait_out_the_engine(admin, group).await;
-        let fix = sealed_by(witness, group, f64::from(tick).mul_add(0.25, 20.0)).await;
-        let _ = finish_only
-            .ingest_for_poll(&admin.circle, &fix)
-            .await
-            .expect("a polled fix is ingested");
-    }
-    wait_out_the_engine(admin, group).await;
+    let wait = eviction_due_in(admin, group)
+        .await
+        .expect("premise: the leave schedules an eviction");
+    admin.clocks.step_the_window(Duration::from_millis(wait));
     assert!(
-        transport.calls().is_empty()
-            && outbox.handed().is_empty()
-            && staged_ref(admin, group).await.is_none()
-            && admin
-                .session()
-                .eviction_due_after_for_test(group)
-                .await
-                .is_some(),
+        eviction_due_in(admin, group).await == Some(0)
+            && staged(admin, group).await.is_none()
+            && records_of(admin, group).await.is_empty(),
         "premise: the eviction is due and nothing was made of it",
     );
 }
 
-/// The id of the commit `member` most recently stored for `group`, its own
-/// included. Staging a commit writes one, and undoing it leaves that row
-/// behind: an unchanged answer says nothing was staged in between.
-pub async fn newest_commit_row(member: &CircleMember, group: &GroupId) -> Option<Vec<u8>> {
+/// How long until `member` may commit the eviction of a member who left
+/// `group`, in milliseconds; `None` when none is owed.
+pub async fn eviction_due_in(member: &CircleMember, group: &GroupId) -> Option<u64> {
     member
-        .session()
-        .stored_convergence_input_for_test(
-            group,
-            haven_core::nostr::mls::types::OpenMlsContentKind::Commit,
-            0,
-        )
+        .host()
+        .receive(DriveMode::FinishOnly)
         .await
-        .ok()
-        .map(|record| record.id.as_slice().to_vec())
+        .expect("a hold")
+        .local(Some(group), |rt| {
+            rt.scheduled_self_remove_auto_commit_delay_ms(group)
+        })
+        .unwrap_or_else(|_| panic!("the schedule is read"))
 }
 
-/// Has `member` take a leave and the eviction that commits it, in that
-/// order and with no advance between them, and apply the eviction.
-pub async fn follows_the_eviction(member: &CircleMember, leave: &Event, eviction: &Event) {
-    member
-        .session()
-        .process_event(leave)
+/// Moves `group` onto `relays`, by a commit `relay` — the circle's one — is
+/// sent and never answers for: it stays `member`'s pending commit. `relay`
+/// keeps later events again once this returns, so a resend confirms; the
+/// relay is due one only once its retry wait has passed
+/// ([`MemberClocks::advance`]).
+pub async fn stage_relays(
+    member: &CircleMember,
+    group: &GroupId,
+    relay: &ScriptedRelay,
+    relays: &[&str],
+) -> PendingCommit {
+    relay.on_publish(|_| Verdict::HangUp);
+    let asked: Vec<String> = relays.iter().map(ToString::to_string).collect();
+    let made = member
+        .circle
+        .update_circle_relays_driven(group, &asked)
         .await
-        .expect("the leave is ingested");
-    member
-        .session()
-        .process_event_settled_for_test(eviction)
+        .expect("the change is asked for");
+    relay.on_publish(|_| Verdict::Keep);
+    assert!(
+        made.status == EvolutionStatus::Unresolved,
+        "premise: no relay answered for the commit"
+    );
+    staged(member, group)
         .await
-        .expect("the eviction is ingested");
+        .expect("premise: the commit is pending")
 }
 
-/// `admin` disbands `group`: the request, the commit the engine's next
-/// advance stages for it, confirmed as a relay's acknowledgement would, and
-/// the advance that settles it once the engine's own deadline for it has
-/// come (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK: real time, as
-/// the engine announces it). Every circle already requires the lifecycle
-/// component, so nothing has to enable disbanding first. The disband commit
-/// is handed back, for the other members to take in.
-pub async fn disband(admin: &CircleMember, group: &GroupId) -> Event {
-    use haven_core::nostr::mls::types::SendIntent;
-    let requested = admin
-        .session()
-        .send(SendIntent::Disband {
+/// `admin` disbands `group`, whose one relay is `relay`: the commit the
+/// engine makes of the request, confirmed on `relay`'s acknowledgement, and
+/// the advance that settles it. The commit is handed back, for the other
+/// members to [`take_in_disband`].
+pub async fn disband(admin: &CircleMember, group: &GroupId, relay: &ScriptedRelay) -> Event {
+    let before = group_messages(relay).len();
+    let mut drive = admin.host().drive().await.expect("a hold");
+    let asked = drive
+        .send_host_change(SendIntent::Disband {
             group_id: group.clone(),
         })
-        .await
-        .expect("the disband is asked for");
-    let staged = match super::stranded::try_staged(&requested) {
-        Some(staged) => staged,
-        None => super::stranded::staged(
-            &admin
-                .session()
-                .advance_convergence(group)
-                .await
-                .expect("the advance runs"),
-        ),
-    };
-    let _ = admin
-        .session()
-        .confirm_published(staged.1)
-        .await
-        .expect("confirmed");
-    for _ in 0..4 {
-        if admin
-            .session()
-            .group_record(group)
-            .await
-            .is_ok_and(|record| record.disbanded.is_some())
-        {
-            return staged.0;
-        }
-        wait_out_the_engine(admin, group).await;
-        let _ = admin.session().advance_convergence(group).await;
+        .await;
+    assert!(matches!(asked, Ok(Ok(_))), "the disband is asked for");
+    let made = admin
+        .circle
+        .receive_state()
+        .advance(&mut drive, admin.host(), group, Duration::from_secs(5))
+        .await;
+    assert!(matches!(made, Ok(Ok(_))), "the advance runs");
+    drop(drive);
+    let sent = group_messages(relay).split_off(before);
+    assert!(sent.len() == 1, "the disband is one commit");
+    // The commit is a candidate until a convergence pass of its own selects
+    // it: the first pass opens that one, the second closes it.
+    for _ in 0..2 {
+        let _ = settle(admin, group).await;
     }
-    panic!("premise: the circle was disbanded");
+    assert!(disbanded(admin, group), "the circle was not disbanded");
+    sent.into_iter().next().expect("one commit")
 }
 
-/// Has `member` take in the disband `commit` and settle it once the
-/// engine's own deadline for it has come, as [`disband`] does for its admin.
+/// Has `member` take in the disband `commit` and settle it.
 pub async fn take_in_disband(member: &CircleMember, group: &GroupId, commit: &Event) {
-    let _ = member
-        .session()
-        .process_event_settled_for_test(commit)
-        .await;
-    for _ in 0..4 {
-        if member.session().disbanded(group).await {
-            return;
-        }
-        wait_out_the_engine(member, group).await;
-        let _ = member.session().advance_convergence(group).await;
-    }
-    panic!("premise: the member settled the disband");
+    let _ = takes_in(member, group, std::slice::from_ref(commit)).await;
+    assert!(
+        disbanded(member, group),
+        "the member did not settle the disband"
+    );
+}
+
+/// Makes `call` while the session's lock is held elsewhere, runs `land` once
+/// the call waits for it, and gives the call the lock: a pause, an opt-out or
+/// a change of mode that lands while a pass waits for the engine.
+///
+/// # Panics
+///
+/// When the call ends without waiting for the lock. The call's first wait
+/// must be the one for the session: another would pass for it.
+pub async fn lands_while_waiting<T>(
+    host: &SessionHost,
+    call: impl Future<Output = T>,
+    land: impl FnOnce(),
+) -> T {
+    let mut call = Box::pin(call);
+    let lock = host.locked().await;
+    assert!(
+        futures::poll!(call.as_mut()).is_pending(),
+        "the call did not wait for the session"
+    );
+    land();
+    drop(lock);
+    call.await
 }

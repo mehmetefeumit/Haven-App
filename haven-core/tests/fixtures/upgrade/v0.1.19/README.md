@@ -39,12 +39,12 @@ keys and what the test expects. Never regenerate these files with newer code.
 
 The transcript's two locations passed their NIP-40 `expiration` (228 s after
 each was made) minutes after this fixture was written. The test takes each
-event in with the drive's clock reading the instant it was made, so the
-calendar cannot age it; a receive change that judged them by the wall clock,
-or by MDK's own clock, would fail the test at the first location. Fix that
-change: regenerating would test the new code against itself. That clock
-(`upgrade_world::receive`) was added to the tree's generator after this
-fixture was made; these files are `generator.patch`'s.
+event in with the member's own clock reading the instant it was made, so the
+calendar cannot age it; a receive change that judged them by the system's
+clock would fail the test at the first location. Fix that change: regenerating
+would test the new code against itself. That clock
+(`upgrade_world::Member::receive`) was added to the tree's generator after
+this fixture was made; these files are `generator.patch`'s.
 
 ## Release peer
 

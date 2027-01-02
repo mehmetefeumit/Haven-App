@@ -170,11 +170,12 @@ class ClockSkewBanner extends ConsumerWidget {
         unawaited(
           SemanticsService.sendAnnouncement(
             View.of(context),
-            // The general announcement says Haven "is sharing your location
-            // again", which is an over-claim for the sole-source fault: there,
-            // sharing may never have stopped (see resolveClockSkewCopy).
-            // Branch on the verdict that WAS on screen, not the cleared one.
-            isSoleSourceVerdict(previous)
+            // The general announcement says the clock problem is gone, which
+            // over-claims for the sole-source fault: there, no clock was ever
+            // shown to be wrong (see resolveClockSkewCopy). Branch on the
+            // verdict that WAS on screen, not the cleared one. It over-claims
+            // too where the complaint only lost its subject.
+            isSoleSourceVerdict(previous) || next.withdrawn
                 ? l10n.clockSkewDisagreementResolvedAnnouncement
                 : l10n.clockSkewResolvedAnnouncement,
             Directionality.of(context),

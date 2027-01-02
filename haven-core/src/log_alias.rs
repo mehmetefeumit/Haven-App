@@ -79,11 +79,12 @@ use std::fmt;
 use std::sync::{OnceLock, PoisonError, RwLock};
 
 use hmac::{Hmac, Mac};
-use nostr::PublicKey;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::validation::parse_public_key;
 
 /// The kind of thing a [`LogHandle`] stands for.
 ///
@@ -312,7 +313,7 @@ fn normalise(class: LogAliasClass, value: &[u8]) -> Cow<'_, [u8]> {
         // Canonical form is the raw 32 bytes, so a caller holding the byte array
         // and a caller holding the 64-hex spelling (the FFI, Dart) meet.
         LogAliasClass::Circle => decode_32(text).map_or(Cow::Borrowed(value), Cow::Owned),
-        LogAliasClass::Peer => PublicKey::parse(text).map_or(Cow::Borrowed(value), |pk| {
+        LogAliasClass::Peer => parse_public_key(text).map_or(Cow::Borrowed(value), |pk| {
             Cow::Owned(pk.to_bytes().to_vec())
         }),
         // Same 32-byte canonical form; a non-hex id (no Nostr event has one)
@@ -433,7 +434,7 @@ mod tests {
     #[test]
     fn the_nip21_uri_spelling_agrees_too() {
         let _guard = lock();
-        // `PublicKey::parse` accepts a `nostr:` URI, and the UI layer passes
+        // `parse_public_key` accepts a `nostr:` URI, and the UI layer passes
         // pubkeys around in whichever spelling it received — an untested third
         // spelling would silently become a second handle for one person.
         assert_eq!(
@@ -446,10 +447,10 @@ mod tests {
     fn different_peer_pubkeys_yield_different_handles() {
         let _guard = lock();
         // A second REAL, PARSEABLE key (not just different bytes): the risk this
-        // guards against is `normalise`'s `PublicKey::parse` path collapsing two
+        // guards against is `normalise`'s `parse_public_key` path collapsing two
         // distinct valid keys onto one normalised form, which a raw-bytes
         // comparison would never exercise.
-        let other = nostr::Keys::generate().public_key().to_hex();
+        let other = nostr::prelude::Keys::generate().public_key().to_hex();
         assert_ne!(other, HEX_PUBKEY, "test vector collision — regenerate");
         assert_ne!(
             peer(PeerPubkey(HEX_PUBKEY)).to_string(),
@@ -457,7 +458,7 @@ mod tests {
         );
         // ...and the npub spelling of that same second key must land on the
         // same handle as its own hex spelling, not on the first key's.
-        let other_npub = nostr::PublicKey::parse(&other)
+        let other_npub = nostr::prelude::PublicKey::parse(&other)
             .expect("generated key parses")
             .to_bech32()
             .expect("encodes as npub");
@@ -468,6 +469,15 @@ mod tests {
         assert_ne!(
             peer(PeerPubkey(&other_npub)).to_string(),
             peer(PeerPubkey(NPUB_PUBKEY)).to_string()
+        );
+    }
+
+    #[test]
+    fn a_longer_hex_key_is_not_aliased_as_the_peer_it_begins_with() {
+        let _guard = lock();
+        assert_ne!(
+            peer(PeerPubkey(HEX_PUBKEY)).to_string(),
+            peer(PeerPubkey(&format!("{HEX_PUBKEY}00"))).to_string()
         );
     }
 

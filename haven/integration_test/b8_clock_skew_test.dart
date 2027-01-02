@@ -19,10 +19,10 @@
 ///     outer NIP-40 `expiration` as `inner_created_at + retention` for
 ///     APPLICATION messages. So the TTL rides the same skewed clock as
 ///     `created_at` — a backdated event is born already expired.
-///   * **The receiver's relay pool** — `nostr-relay-pool` drops any event
+///   * **The receiver's relay pool** — `nostr-sdk` drops any event
 ///     whose NIP-40 expiration is behind the RECEIVING device's clock, on
 ///     receipt and with no grace
-///     (`nostr-relay-pool-0.44.3/src/relay/inner.rs:1193`), before any Haven
+///     (`nostr-sdk/src/relay/inner.rs:1637`), before any Haven
 ///     code sees it. Haven itself judges no expiration (Marmot
 ///     `transports/nostr.md:190-192`). So once two clocks disagree by the
 ///     228 s retention (`kClockSkewTotalLossThreshold`) nothing crosses
@@ -114,6 +114,7 @@ import 'package:haven/src/providers/service_providers.dart'
     show clockSkewDetectorProvider;
 import 'package:haven/src/rust/api.dart'
     show
+        BackgroundSendsFfi,
         CircleFfi,
         LocationMessageResultKindFfi,
         LocationPublishFfi,
@@ -129,12 +130,10 @@ import 'package:haven/src/widgets/location/clock_skew_banner.dart'
     show ClockSkewBanner;
 import 'package:integration_test/integration_test.dart';
 
-import 'e2e/_lib/circle_creation.dart'
-    show DeliveredCircle, createCircleDelivered;
+import 'e2e/_lib/circle_creation.dart' show createCircleDelivered;
 import 'e2e/_lib/clock_skew_oracles.dart';
 import 'e2e/_lib/coordination.dart' show waitForKeyPackage;
-import 'e2e/_lib/driven_location.dart'
-    show SealedForTest, sealLocationForTest;
+import 'e2e/_lib/driven_location.dart' show SealedForTest, sealLocationForTest;
 import 'e2e/_lib/scenario_harness.dart';
 import 'e2e/_lib/synthetic_user.dart' show SyntheticUser;
 import 'e2e/_lib/test_relay.dart'
@@ -359,25 +358,15 @@ void main() {
         );
       }
 
-      final aliceSecret = await alice.getSecretBytes();
-      final DeliveredCircle creation;
-      try {
-        creation = await createCircleDelivered(
-          manager: alice.circleManager,
-          relayManager: relayManager,
-          identitySecretBytes: aliceSecret,
-          members: <MemberKeyPackageFfi>[bobKp, carolKp],
-          name: 'B8 Clock Skew Circle',
-          circleType: 'location_sharing',
-          relays: <String>[defaultStrfryUrl],
-          scenario: 'b8',
-        );
-      } finally {
-        // Security Rule 9: minimise the Dart-side secret's lifetime.
-        for (var i = 0; i < aliceSecret.length; i++) {
-          aliceSecret[i] = 0;
-        }
-      }
+      final creation = await createCircleDelivered(
+        manager: alice.circleManager,
+        relayManager: relayManager,
+        members: <MemberKeyPackageFfi>[bobKp, carolKp],
+        name: 'B8 Clock Skew Circle',
+        circleType: 'location_sharing',
+        relays: <String>[defaultStrfryUrl],
+        scenario: 'b8',
+      );
 
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);
       final carolCircle = await carol.acceptInvitationViaRelay(relay: relay);
@@ -485,18 +474,18 @@ void main() {
         note(
           'forward-skew-publish',
           'a device whose clock is +${_skew.inHours}h cannot publish at all: '
-          'the correctly-clocked relay refuses the kind-445 '
-          // harness-log-ok: _rejectionClass allowlist-classifies this.
-          '("${_rejectionClass(fast.rejection)}"). Every event this '
-          'device signs carries a '
-          'future `created_at` (peeler event.rs:180) and a spec-conformant '
-          'relay bounds that. NOT GATED: the only local lever that clears it '
-          'is signing a `created_at` the device clock does not hold, and that '
-          'rewrite moves the TTL, the `since` cursor floor and the '
-          "peeler's inner/outer binding with it, so it is deferred to its "
-          'own security analysis. What IS gated is that the refusal is no '
-          'longer silent — '
-          'see $kOkRejectionClassified below.',
+              'the correctly-clocked relay refuses the kind-445 '
+              // harness-log-ok: _rejectionClass allowlist-classifies this.
+              '("${_rejectionClass(fast.rejection)}"). Every event this '
+              'device signs carries a '
+              'future `created_at` (peeler event.rs:180) and a spec-conformant '
+              'relay bounds that. NOT GATED: the only local lever that clears '
+              'it is signing a `created_at` the device clock does not hold, '
+              'and that rewrite moves the TTL, the `since` cursor floor and '
+              "the peeler's inner/outer binding with it, so it is deferred to "
+              'its own security analysis. What IS gated is that the refusal is '
+              'no longer silent — '
+              'see $kOkRejectionClassified below.',
         );
       }
 
@@ -559,7 +548,7 @@ void main() {
           record(
             'forward-skew-receive',
             'the relay accepted a location published +${_skew.inHours}h in '
-            'the future, but the peer never surfaced it.',
+                'the future, but the peer never surfaced it.',
           );
         }
       }
@@ -610,8 +599,11 @@ void main() {
       // Fetch both BEFORE the jump: the relay still holds them at true time,
       // and reading them now keeps the sample acquisition independent of
       // whatever the skewed clock does to a later REQ.
-      final sampleAOnWire =
-          await _fetchById(relay, ngidHex, sampleAPublish.eventId);
+      final sampleAOnWire = await _fetchById(
+        relay,
+        ngidHex,
+        sampleAPublish.eventId,
+      );
       final sampleCOnWire = await _fetchById(relay, ngidHex, sampleCEventId);
       if (sampleAOnWire == null || sampleCOnWire == null) {
         throw StateError(
@@ -739,26 +731,26 @@ void main() {
           note(
             'backward-skew-publish',
             'a device whose clock is -${_skew.inHours}h cannot publish at all: '
-            'the event is born already expired (NIP-40 expiration = created_at '
-            '+ ${_expectedRetentionSecs}s, both from the skewed clock) and the '
-            'relay refuses it at ingest '
-            // harness-log-ok: a closed LocationPublishFfi variant name
-            '(${slow.answer.name}). NOT GATED: the '
-            'expiration is derived inside the engine from the '
-            'message-retention component, so the only local lever is clock '
-            'correction, which is deferred.',
+                'the event is born already expired (NIP-40 expiration = '
+                'created_at + ${_expectedRetentionSecs}s, both from the skewed '
+                'clock) and the relay refuses it at ingest '
+                // harness-log-ok: a closed LocationPublishFfi variant name
+                '(${slow.answer.name}). NOT GATED: the '
+                'expiration is derived inside the engine from the '
+                'message-retention component, so the only local lever is clock '
+                'correction, which is deferred.',
           );
         } else {
           record(
             'backward-skew-publish',
             'a kind-445 from a device whose clock is -${_skew.inHours}h was '
-            'not taken, and its send answered something other than the '
-            'expected born-expired refusal '
-            // harness-log-ok: a closed LocationPublishFfi variant name
-            '(${slow.answer.name}). The born-expired '
-            'refusal '
-            "is this lane's declared delivery cost; anything else is a real, "
-            'fixable regression.',
+                'not taken, and its send answered something other than the '
+                'expected born-expired refusal '
+                // harness-log-ok: a closed LocationPublishFfi variant name
+                '(${slow.answer.name}). The born-expired '
+                'refusal '
+                "is this lane's declared delivery cost; anything else is a "
+                'real, fixable regression.',
           );
         }
       }
@@ -777,11 +769,12 @@ void main() {
         note(
           'backward-skew-readside',
           'retention, receive and catch-up were NOT measured for the '
-          '-${_skew.inHours}h event: the relay refused it at ingest, so it '
-          'never reached the wire for a reader to miss. These three costs are '
-          'only observable against a relay that ACCEPTS a born-expired event '
-          'and drops it later; on this hermetic relay the loss happens one '
-          'step earlier and is already recorded as backward-skew-publish.',
+              '-${_skew.inHours}h event: the relay refused it at ingest, so it '
+              'never reached the wire for a reader to miss. These three costs '
+              'are only observable against a relay that ACCEPTS a born-expired '
+              'event and drops it later; on this hermetic relay the loss '
+              'happens one step earlier and is already recorded as '
+              'backward-skew-publish.',
         );
       }
 
@@ -792,12 +785,13 @@ void main() {
           note(
             'backward-skew-retention',
             'a location published by a -${_skew.inHours}h device is already '
-            'expired the instant it is written (NIP-40 expiration = '
-            'created_at + ${_expectedRetentionSecs}s, both from the skewed '
-            'clock) and the relay accepted it but no longer serves it. The '
-            'publisher saw a successful OK-ack and reported success. NOT '
-            'GATED: expiration is derived from `created_at` inside the engine, '
-            'so the only local lever is clock correction, which is deferred.',
+                'expired the instant it is written (NIP-40 expiration = '
+                'created_at + ${_expectedRetentionSecs}s, both from the skewed '
+                'clock) and the relay accepted it but no longer serves it. The '
+                'publisher saw a successful OK-ack and reported success. NOT '
+                'GATED: expiration is derived from `created_at` inside the '
+                'engine, so the only local lever is clock correction, which is '
+                'deferred.',
           );
         } else {
           // --- 3b: does the cursor-anchored catch-up still fetch it? -------
@@ -819,17 +813,18 @@ void main() {
             note(
               'backward-skew-receive',
               'a correctly-clocked peer never gets the location: its outer '
-              'NIP-40 expiration is ~${_skew.inHours}h in the past, so the '
-              "peer's relay pool drops it on receipt, before any Haven code "
-              'runs (nostr-relay-pool relay/inner.rs:1193). NOT GATED: the '
-              'fix is clock correction on the sender, which is deferred.',
+                  'NIP-40 expiration is ~${_skew.inHours}h in the past, so the '
+                  "peer's relay pool drops it on receipt, before any Haven "
+                  'code runs (nostr-relay-pool relay/inner.rs:1193). NOT '
+                  'GATED: the fix is clock correction on the sender, which is '
+                  'deferred.',
             );
           } else {
             record(
               'backward-skew-decrypt',
               'an authentic location handed straight to the decrypt API was '
-              'refused. Haven must not judge validity by the expiration '
-              '(Marmot transports/nostr.md:190-192).',
+                  'refused. Haven must not judge validity by the expiration '
+                  '(Marmot transports/nostr.md:190-192).',
             );
           }
 
@@ -849,16 +844,17 @@ void main() {
             note(
               'backward-skew-catchup',
               'catch-up skipped backlog the relay still holds: the natural '
-              'cursor window reached ${magnitudeBucket(natural.eventsApplied)} '
-              'event(s), a widened window reached '
-              '${magnitudeBucket(widened.eventsApplied)}. The cursor '
-              "advances to the SENDER's created_at "
-              '(catchup.rs::cursor_advance_ms) and the next REQ floor is only '
-              'GROUP_RESUBSCRIBE_BUFFER_SECS = 60 s below it (cursor.rs), so '
-              'anything minted further back is outside every subsequent '
-              'window. NOT GATED: this is a property of where the cursor '
-              'window sits relative to a skewed `created_at`, which no '
-              'detection change moves.',
+                  'cursor window reached '
+                  '${magnitudeBucket(natural.eventsApplied)} event(s), a '
+                  'widened window reached '
+                  '${magnitudeBucket(widened.eventsApplied)}. The cursor '
+                  "advances to the SENDER's created_at "
+                  '(catchup.rs::cursor_advance_ms) and the next REQ floor is '
+                  'only GROUP_RESUBSCRIBE_BUFFER_SECS = 60 s below it '
+                  '(cursor.rs), so anything minted further back is outside '
+                  'every subsequent window. NOT GATED: this is a property of '
+                  'where the cursor window sits relative to a skewed '
+                  '`created_at`, which no detection change moves.',
             );
           }
         }
@@ -995,21 +991,22 @@ void main() {
         note(
           'fast-skew-deaf-unsurfaced',
           'a device whose clock is +${_poolDropSkewSecs}s receives no peer '
-          'location — its relay pool drops every one on receipt as expired — '
-          'and Haven raises NO clock verdict: the relay accepted its publish '
-          "(the timestamp is inside the relay's future window), and the peer "
-          'timestamps that would reveal the skew are in the events the pool '
-          'dropped. Its peers go stale on the map with nothing saying why. '
-          'NOT GATED: no signal Haven has today can see this; closing it '
-          'needs a new time reference, which is an owner decision.',
+              'location — its relay pool drops every one on receipt as expired '
+              '— and Haven raises NO clock verdict: the relay accepted its '
+              "publish (the timestamp is inside the relay's future window), "
+              'and the peer timestamps that would reveal the skew are in the '
+              'events the pool dropped. Its peers go stale on the map with '
+              'nothing saying why. NOT GATED: no signal Haven has today can '
+              'see this; closing it needs a new time reference, which is an '
+              'owner decision.',
         );
       } else {
         final verdict = deafDetector.status.signal;
         note(
           'fast-skew-deaf-surfaced',
           'a device whose clock is +${_poolDropSkewSecs}s, deaf to its peers, '
-          'raised verdict ${verdict.name} and painted '
-          '${magnitudeBucket(deafTexts.length)} banner text(s).',
+              'raised verdict ${verdict.name} and painted '
+              '${magnitudeBucket(deafTexts.length)} banner text(s).',
         );
       }
       debugPrint('[b8] phase 5/6 complete');
@@ -1208,10 +1205,7 @@ _publishLocationDriven({
       latitude: coords.lat,
       longitude: coords.lon,
     );
-    final answer = await pool.publishLocationDriven(
-      circle: alice.circleManager,
-      sealed: sealed.sealed,
-    );
+    final answer = await pool.publishLocationDriven(sealed: sealed.sealed);
     debugPrint(
       // log-scan-ok: a closed LocationPublishFfi variant name
       // harness-log-ok: the send's variant name, a closed Haven vocabulary
@@ -1255,16 +1249,14 @@ _publishViaProductionPath({
       mlsGroupId: circle.mlsGroupId,
       latitude: coords.lat,
       longitude: coords.lon,
-      foreground: true,
+      inFront: () => true,
+      sendsEpoch: await relayService.backgroundSendsEpoch(),
     );
     final sealed = seal.sealed;
     if (sealed == null) {
       error = StateError('the seal was held');
     } else {
-      publish = await relayService.publishLocation(
-        circle: alice.circleManager,
-        sealed: sealed,
-      );
+      publish = await relayService.publishLocation(sealed: sealed);
     }
   } on Object catch (e) {
     error = e;
@@ -1320,6 +1312,11 @@ Future<_SweepResult> _sweep(
   final r = await relayManager.runCatchupAllCircles(
     circle: bob.user.circleManager,
     maxDurationSecs: BigInt.from(maxSecs),
+    // Receive-only: this sweep is not in front of its user.
+    sends: BackgroundSendsFfi(
+      permitted: false,
+      epoch: relayManager.backgroundSendsEpoch(),
+    ),
   );
   final counters = (
     circlesSwept: r.circlesSwept,

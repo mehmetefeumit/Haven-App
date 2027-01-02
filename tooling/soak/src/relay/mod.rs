@@ -1,12 +1,12 @@
 //! A relay plane: a real relay, the endpoint the devices dial, and the ledger
 //! of what crossed it.
 //!
-//! Nothing here simulates a relay. [`SimRelay`] runs `nostr-relay-builder`'s
-//! own `LocalRelay` over a real loopback socket, with a proxy in front that
-//! owns the client-facing stream — which is where every fault lands, because
-//! `nostr-relay-builder` has exactly two hook layers (build-time fields and
-//! per-`EVENT`/per-`REQ` policy plugins) and neither can drop a frame, forge
-//! one, or spell a machine-readable prefix of its own.
+//! Nothing here simulates a relay. [`SimRelay`] runs nostr-sdk's own
+//! `LocalRelay` over a real loopback socket, from the one recipe the tooling
+//! relay is built with (`haven_local_relay::relay`), with a proxy in front
+//! that owns the client-facing stream — which is where every fault lands,
+//! because the relay's own hooks (build-time fields and per-`EVENT`/per-`REQ`
+//! policy plugins) cannot drop a frame or forge one.
 //!
 //! # The two halves of a swallowed acknowledgement
 //!
@@ -33,12 +33,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use nostr::{Event, EventId, Filter};
-use nostr_database::{DatabaseEventStatus, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
-use nostr_relay_builder::builder::RateLimit;
-use nostr_relay_builder::{LocalRelay, RelayBuilder};
+use nostr::prelude::{Event, EventId, Filter};
+use nostr_database::{DatabaseEventStatus, NostrDatabase};
+use nostr_memory::MemoryDatabase;
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, RateLimit};
 
 use crate::nemesis::types::{Fault, RigCount};
 use crate::profiles::WorldShape;
@@ -50,21 +51,16 @@ use crate::rig::{sim_magnitude, DeviceTag, RelayTag, RigError, Step};
 /// The most events a plane's relay serves for a REQ whose filter sets no
 /// `limit`.
 ///
-/// `nostr-relay-builder`'s `default_filter_limit`
-/// (`nostr-relay-builder-0.44.1/src/builder.rs:225`, applied to a limitless
-/// filter at `local/inner.rs:852-854`). The field is `pub(crate)` with no
-/// getter, so no expression in this crate can read it: the value is written out
-/// here with its citation, and `tests/relay_faults.rs` pins it on the wire — a
+/// The recipe's own constant, which `tests/relay_faults.rs` pins on the wire: a
 /// store one past it, a REQ with no limit, exactly the newest this many back.
 /// S08 buries a commit under it; Haven's live group REQ sets no limit.
-pub const RELAY_DEFAULT_REPLAY_CAP: usize = 500;
+pub const RELAY_DEFAULT_REPLAY_CAP: usize = haven_local_relay::relay::FILTER_LIMIT;
 
 /// The `EVENT`s one session may publish a minute before a plane's relay
 /// answers `rate-limited:`: more than any run sends.
 ///
-/// The builder's default is 60 (`nostr-relay-builder-0.44.1/src/builder.rs:28-35`,
-/// checked per `EVENT` at `local/inner.rs:344-358`), refilled only after a gap
-/// of a whole second (`local/session.rs:95-146`). The rig walks its probes back
+/// The builder's default is 60 (nostr-sdk `RateLimit`), refilled only after a
+/// gap of a whole second. The rig walks its probes back
 /// to back, each device through one session per plane, so a weekly-sized world
 /// spent it before its teardown round and the relay refused the rig's own
 /// probe, a refusal no schedule asked for. The hermetic strfry sets no write
@@ -102,7 +98,7 @@ pub struct SimRelay {
     /// Each device's endpoints for addresses no plane serves: the same relay,
     /// a listener apiece, so each is a relay of its own to the device.
     aliases: BTreeMap<DeviceTag, Vec<Proxy>>,
-    db: MemoryDatabase,
+    db: Arc<MemoryDatabase>,
     // Kept alive deliberately: a `LocalRelay` shuts itself down when its last
     // handle is dropped, which would take the plane's store with it.
     _relay: LocalRelay,
@@ -166,11 +162,8 @@ impl SimRelay {
     /// Starts a plane whose relay clamps every filter's `limit` to `max` itself.
     ///
     /// The byte-fidelity control for [`Fault::ClampLimit`], which has to be
-    /// forged: a `QueryPolicy` answers `Accept`/`Reject` and cannot rewrite a
-    /// `limit` (`nostr-relay-builder-0.44.1/src/builder.rs:98-103`), and the
-    /// relay's own clamp runs before the policy loop ever sees the filter
-    /// (`local/inner.rs:838-877`). So this knob (`builder.rs:306`) is only ever
-    /// the comparison.
+    /// forged because the relay's own clamp is a build-time field: no schedule
+    /// can arm it mid-run. So this knob is only ever the comparison.
     ///
     /// # Errors
     ///
@@ -181,21 +174,18 @@ impl SimRelay {
 
     async fn build(
         tag: RelayTag,
-        configure: impl FnOnce(RelayBuilder) -> RelayBuilder,
+        configure: impl FnOnce(LocalRelayBuilder) -> LocalRelayBuilder,
     ) -> Result<Self, RigError> {
-        // `events: true` is not the default: a default memory database is an id
-        // tracker that stores nothing, and a plane that cannot serve a page
-        // back would make every catch-up scenario vacuous.
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        let relay = LocalRelay::new(configure(
-            RelayBuilder::default()
+        // Unbounded: a store that evicted would drop history no schedule asked
+        // it to forget.
+        let db = Arc::new(haven_local_relay::relay::store().build());
+        let relay = configure(
+            haven_local_relay::relay::builder()
                 .addr(IpAddr::V4(Ipv4Addr::LOCALHOST))
-                .database(db.clone())
+                .database(Arc::clone(&db))
                 .rate_limit(plane_rate_limit()),
-        ));
+        )
+        .build();
         relay
             .run()
             .await
@@ -262,15 +252,14 @@ impl SimRelay {
     ///
     /// Never through the client-facing proxy, and never through
     /// `LocalRelay::notify_event`, which fans an event out to live
-    /// subscriptions without saving it (`nostr-relay-builder-0.44.1/src/local/mod.rs:59-67`):
+    /// subscriptions without saving it:
     /// the point is a backlog that exists BEFORE anybody subscribes, so a seed
     /// reaches the store and no live subscriber. It is the store the builder
     /// was handed, which holds events only because [`Self::build`] asks for a
     /// full one.
     ///
     /// The count is exact because a duplicate is not an error: the store
-    /// answers `Ok(SaveEventStatus::Rejected(Duplicate))`
-    /// (`nostr-database-0.44.0/src/helper.rs:199-204`), so an arm reading
+    /// answers `Ok(SaveEventStatus::Rejected(Duplicate))`, so an arm reading
     /// "strictly more than N were stored" compares the return value.
     ///
     /// # Errors

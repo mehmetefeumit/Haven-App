@@ -1,5 +1,10 @@
 # M11 — Live-Sync Rollout (final milestone of the WN relay+epoch migration)
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 Status: Phase-A + REV-1 COMMITTED+PUSHED (`main`@`b2c82ab`), flag-off inert; Phase-B flip BLOCKED then blocker FIXED (staged 2026-07-11); P-15's real-relay settle-window percentiles are HISTORICAL — one run on 2026-07-11, no instrument left behind it, and their fork-safety framing is pre-Dark-Matter (§H2). **Flag-on `e2e-live-sync.yml` (deleted) reached GREEN end-to-end on BOTH platforms (2026-07-14) and is now PROMOTED into per-commit `ci.yml`** as `e2e-android-live-sync` + `e2e-ios-live-sync` (committed `b8ee978`), running alongside the flag-off poll-path lanes. One clean per-commit run is still pending confirmation: the first run (29368425974) went green on every lane EXCEPT the Android live-sync job, which GitHub **cancelled** mid-emulator-boot (Phase 1/4, `##[error]The operation was canceled.` — an infra/transient cancel, NOT a scenario failure; the flag-off Android job on a sibling runner passed at the same instant); a re-run is needed to confirm. M9 DEFERRED; M5 self-update stays off — **(Unit E, 2026-08-28: the flag and its provider are DELETED — nothing app-driven re-keys, and nothing ever will on a timer; the only user-reachable epoch change is the Repair action, admin-only then and open to any member since W13.)**
 
 Siblings: `docs/WN_RELAY_EPOCH_SYNC_MIGRATION.md` (master plan — the engine, convergence-primitive, and scheduled-resilience designs are folded in there as Appendices M3/M6/M8), `docs/M7_BACKGROUND_SHARING.md`, `docs/E2E_TROUBLESHOOTING.md` (flag-on CI harness).
@@ -121,8 +126,8 @@ app is in the foreground" — is not what the shipped disclosure says, and is no
 text is `haven-core/SECURITY.md`'s "Persistent receive connection (live-sync engine)" bullet: the
 socket also persists through a backgrounded period on **iOS** whenever background location sharing
 is on, because the CoreLocation session that keeps the process executable keeps the socket open with
-it, and the pool pings it every 55 s per relay (`nostr-relay-pool` 0.44.3,
-`src/relay/constants.rs:34` `PING_INTERVAL`). On **Android** the reverse holds: the pause handoff
+it, and the pool pings it every 55 s per relay (`nostr-sdk` 0.45.6,
+`src/relay/constants.rs:27` `PING_INTERVAL`). On **Android** the reverse holds: the pause handoff
 stops the engine before the MLS session goes to the foreground service (`MapShell._onPaused` →
 `_handOffMlsSession`) and the service isolate never opens one, so Android never holds this
 connection while backgrounded. Quote the shipped text, not the paragraph above.
@@ -146,7 +151,7 @@ The socket no longer persists through a backgrounded period on iOS. Since P4 the
 branch is PAUSED between publishes: `LiveSyncCore::pause_subscriptions` CLOSEs every REQ and
 terminates every relay (`client.disconnect()`, never `shutdown()`), so the crate's per-relay
 connection task and its 55 s pinger exit with it, and each publish tick opens ONE bounded burst
-(`open_background_burst` → settle → publish → fold → `settle_before_pause` → pause → shut the
+(`open_background_burst_within` → settle → publish → fold → `settle_before_pause` → pause → shut the
 publish pool) before closing again. A pause that drives no burst runs the same teardown through
 `BackgroundBurstCoordinator.closeIdle`. With background sharing OFF the iOS pause now STOPS the
 engine, as Android's does — `MapShell.shouldStopLiveSyncOnPause` is `!(isIOS &&

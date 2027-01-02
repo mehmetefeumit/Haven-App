@@ -151,6 +151,7 @@ class StubAccessNotifier extends LocationAccessNotifier {
 class _OffBackgroundSharing extends BackgroundSharingNotifier {
   _OffBackgroundSharing()
     : super(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
         isIOS: false,

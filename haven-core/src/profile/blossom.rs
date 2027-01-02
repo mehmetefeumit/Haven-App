@@ -68,9 +68,7 @@ use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use futures::StreamExt;
-use nostr::{
-    Alphabet, EventBuilder, JsonUtil, Keys, Kind, SingleLetterTag, Tag, TagKind, Timestamp,
-};
+use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
 
 use super::config::{
@@ -431,16 +429,13 @@ fn build_upload_auth_header(
     encoding: BlossomAuthEncoding,
 ) -> Result<String> {
     let expiration = Timestamp::now() + std::time::Duration::from_secs(BLOSSOM_AUTH_EXPIRY_SECS);
-    let x_tag = Tag::custom(
-        TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::X)),
-        [sha256_hex],
-    );
+    let x_tag = Tag::custom("x", [sha256_hex]);
     let event = EventBuilder::new(
         Kind::Custom(BLOSSOM_AUTH_KIND),
         "Haven profile picture upload",
     )
     .tags([Tag::hashtag("upload"), Tag::expiration(expiration), x_tag])
-    .sign_with_keys(keys)
+    .finalize(keys)
     .map_err(ProfileError::build)?;
     Ok(format!(
         "Nostr {}",
@@ -1358,7 +1353,7 @@ mod tests {
     /// Asserts `decoded` is a verifying kind-24242 upload authorization by
     /// `keys` for `sha_hex`, expiring ten minutes after it was signed.
     fn assert_upload_auth(decoded: &[u8], keys: &Keys, sha_hex: &str) {
-        let event: nostr::Event =
+        let event: nostr::prelude::Event =
             serde_json::from_slice(decoded).expect("auth payload is a nostr event");
         assert_eq!(event.kind.as_u16(), 24242, "auth event kind is 24242");
         assert_eq!(
@@ -1367,7 +1362,7 @@ mod tests {
             "auth event signed by identity key"
         );
         assert!(event.verify().is_ok(), "auth event signature verifies");
-        let now = nostr::Timestamp::now().as_secs();
+        let now = nostr::prelude::Timestamp::now().as_secs();
         assert!(
             event.created_at.as_secs() <= now + 1,
             "created_at is in the past"
@@ -1376,7 +1371,7 @@ mod tests {
             event
                 .tags
                 .iter()
-                .map(nostr::Tag::as_slice)
+                .map(nostr::prelude::Tag::as_slice)
                 .find(|s| s.len() >= 2 && s[0] == name)
                 .map(|s| s[1].clone())
         };
@@ -1396,6 +1391,22 @@ mod tests {
             "the token tolerates ten minutes of clock skew",
         );
         assert_eq!(BLOSSOM_AUTH_EXPIRY_SECS, 600);
+        let tags: Vec<&[String]> = event
+            .tags
+            .iter()
+            .map(nostr::prelude::Tag::as_slice)
+            .collect();
+        let expected = [
+            vec!["t".to_owned(), "upload".to_owned()],
+            vec!["expiration".to_owned(), expiration.to_string()],
+            vec!["x".to_owned(), sha_hex.to_owned()],
+        ];
+        assert_eq!(
+            tags,
+            expected.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            "exactly t, expiration and x, in this order"
+        );
+        assert_eq!(event.content, "Haven profile picture upload");
     }
 
     #[tokio::test]
@@ -1778,7 +1789,7 @@ mod tests {
         let sha_hex = hex::encode(processed.content_hash);
         let keys = Keys::generate();
         let pubkey_hex = keys.public_key().to_hex();
-        let npub = nostr::ToBech32::to_bech32(&keys.public_key()).expect("npub");
+        let npub = nostr::prelude::ToBech32::to_bech32(&keys.public_key()).expect("npub");
         let reason = format!("blocked {npub} {sha_hex} see blossom-reason.example");
         let mut refusing = mockito::Server::new_async().await;
         let _m = refusing

@@ -1,61 +1,49 @@
-//! Per-call identity connections: one relay, one client that answers one
-//! NIP-42 challenge, shut down on every path.
+//! Per-call identity connections for the account's own inbox reads.
 //!
-//! Authentication is a property of a whole client in `nostr-relay-pool`
-//! 0.44.3 (the signer and the switch live in the pool's shared state), so "only
+//! One relay, one client that answers one NIP-42 challenge, registered to read
+//! only, shut down on every path. Nothing Haven publishes is ever sent on one
+//! (owner-directed 2026-12-19; tracker T-INBOX-READ-GATE).
+//!
+//! Authentication is a property of a whole client in `nostr-sdk` 0.45.6 (the
+//! authenticator lives in the pool's shared state, `shared.rs:79`), so "only
 //! the relay that asked" is a client that holds only that relay. It is
 //! registered with the publish pool's options (`reconnect(false)`, no ping) and
-//! for one direction only: a write-only relay can carry no REQ, so no filter
-//! ever rides an authenticated retry socket.
+//! for reading only: a read-only relay can carry no `EVENT`
+//! (`relay/inner.rs:1788-1790`).
 //!
 //! The client holds `Nip42Signer::answering_once` and answers one challenge:
-//! the pool resends a REQ refused with `auth-required:` after every
-//! `Authenticated`, so a second answer would draw a third REQ from an own
-//! inbox read, which promises a relay refusing it after authentication one
-//! second chance.
+//! the pool resends a REQ refused with `auth-required:` when `Authenticated`
+//! follows (`relay/inner.rs:2177-2192`, `:2225-2251`), so a second answer
+//! would draw a third REQ from an own inbox read, which promises a relay
+//! refusing it after authentication one second chance.
 //!
-//! [`with_identity_relay`] awaits the client's shutdown before it returns, so
-//! the socket is closed when the call is over. A call dropped mid-await (a
-//! wake's budget ending) needs nothing of its own: the pool wraps its state in
-//! `atomic_destructor::AtomicDestructor`, whose last handle's drop spawns
-//! `shutdown()` (`nostr-relay-pool-0.44.3 pool/inner.rs:41-46`; the relay's
-//! own disconnects it, `relay/inner.rs:164-168`) — pinned by
-//! `nip42_identity_e2e::a_send_dropped_mid_wait_still_closes_its_identity_socket`.
+//! [`with_identity_relay`] awaits the client's shutdown before it returns,
+//! which ends the relay's connection task (`relay/inner.rs:1717-1751`). A call
+//! dropped mid-await (a wake's budget ending) needs nothing of its own: the
+//! pool shuts down when it is dropped (`pool/mod.rs:46-58`), and a relay when
+//! its last handle is (`relay/mod.rs:82-89`).
 //!
 //! Nothing here logs: everything it handles names a relay, a key or an event
 //! (Security Rule 15).
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nostr::message::MachineReadablePrefix;
-use nostr::{ClientMessage, Event, RelayMessage, RelayUrl};
-use nostr_sdk::pool::relay::RelayNotification;
-use nostr_sdk::{ClientOptions, Relay, RelayOptions, RelayStatus};
-use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::time::Instant;
+use futures::{FutureExt, StreamExt};
+use nostr::prelude::RelayUrl;
+use nostr_sdk::prelude::{
+    NotificationStreamWithGaps, Relay, RelayCapabilities, RelayNotification, RelayStatus,
+};
 
 use super::manager::{publish_relay_options, CONNECTION_TIMEOUT};
 use super::nip42::Nip42Signer;
 use super::url_norm::may_dial;
-use super::verified::identity_client;
+use super::verified::{identity_client, VerifiedOptions};
 
-/// How long a send waits for the relay to accept the answer to its challenge.
-///
-/// The pool's own wait for the same thing (`WAIT_FOR_AUTHENTICATION_TIMEOUT`,
-/// `nostr-relay-pool-0.44.3 relay/constants.rs:11`, which is `pub(super)`).
+/// How long an inbox read waits for the relay to accept the answer to its
+/// challenge: Haven's own bound.
 pub const AUTH_WAIT: Duration = Duration::from_secs(7);
-
-/// The direction the one relay is registered for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdentityUse {
-    /// Sending only: the relay holds no READ flag, so no REQ can be sent.
-    Write,
-    /// Reading only: the relay holds no WRITE flag, so no EVENT can be sent.
-    Read,
-}
 
 /// The relay could not be dialled: not a URL Haven dials, not registered, or
 /// not connected in time. Nothing was sent.
@@ -71,13 +59,14 @@ pub struct IdentityRelay {
     /// The relay's own notifications, taken before it was dialled: a relay
     /// that challenges on connect is answered before any caller could
     /// subscribe, and `Authenticated` / `AuthenticationFailed` reach no other
-    /// channel (`RelayPoolNotification` drops them).
-    pub notifications: broadcast::Receiver<RelayNotification>,
+    /// channel (`ClientNotification` drops them). A reader that fell behind
+    /// is told so, as a gap, in place of what it missed.
+    pub notifications: NotificationStreamWithGaps<RelayNotification>,
 }
 
 /// Runs `act` on `url`, connected through a fresh [`identity_client`] that holds
-/// that relay alone, for `direction` only, answering one challenge, and shuts
-/// the client down afterwards.
+/// that relay alone, for reading only, answering one challenge, and shuts the
+/// client down afterwards.
 ///
 /// # Errors
 ///
@@ -86,7 +75,6 @@ pub struct IdentityRelay {
 pub async fn with_identity_relay<T, F, Fut>(
     signer: Arc<Nip42Signer>,
     url: &RelayUrl,
-    direction: IdentityUse,
     act: F,
 ) -> Result<T, NotDialled>
 where
@@ -98,19 +86,29 @@ where
     }
     let client = identity_client(
         Arc::new(signer.answering_once()),
-        ClientOptions::default(),
+        VerifiedOptions::default(),
         None,
     );
     let result = async {
+        // The publish pool's options — no reconnect, no ping — and reading
+        // only: `GOSSIP` and `DISCOVERY` each carry a direction of their own,
+        // so neither is among it.
         client
-            .pool()
-            .add_relay(url.as_str(), identity_relay_options(direction))
+            .add_relay(url.as_str())
+            .opts(publish_relay_options())
+            .capabilities(RelayCapabilities::READ)
             .await
             .map_err(|_| NotDialled)?;
-        let relay = client.relay(url.as_str()).await.map_err(|_| NotDialled)?;
-        let notifications = relay.notifications();
+        let relay = client
+            .relay(url.as_str())
+            .await
+            .ok()
+            .flatten()
+            .ok_or(NotDialled)?;
+        let notifications = relay.notifications().with_gaps();
         relay
-            .try_connect(CONNECTION_TIMEOUT)
+            .try_connect()
+            .timeout(CONNECTION_TIMEOUT)
             .await
             .map_err(|_| NotDialled)?;
         Ok(act(IdentityRelay {
@@ -122,15 +120,6 @@ where
     .await;
     client.shutdown().await;
     result
-}
-
-/// The publish pool's options — no reconnect, no ping — for one direction.
-fn identity_relay_options(direction: IdentityUse) -> RelayOptions {
-    let options = publish_relay_options();
-    match direction {
-        IdentityUse::Write => options.read(false),
-        IdentityUse::Read => options.write(false),
-    }
 }
 
 /// A NIP-42 verdict for one relay.
@@ -179,201 +168,141 @@ impl AuthTracker {
     }
 }
 
-/// What one relay did with an event [`IdentityRelay::send_once_authenticated`]
-/// sent it.
-///
-/// Read off the relay's own `OK` frames for that event id — the category from
-/// the machine-readable prefix, never the relay's prose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthSendOutcome {
-    /// An `OK true`, or a `duplicate:`: the relay holds the event.
-    Accepted,
-    /// Every frame sent was answered `OK false`, at least one of them after
-    /// the connection authenticated.
-    Refused,
-    /// Every frame sent was answered `OK false` and none was sent after the
-    /// connection authenticated: the answer to the challenge failed, no
-    /// challenge came, or the relay did not accept it within [`AUTH_WAIT`].
-    NotAuthenticated,
-    /// A frame got no `OK` in time, or the socket went, and none was accepted:
-    /// the relay may hold the event.
-    Unanswered,
-    /// The relay was not dialled, or nothing could be handed to its socket:
-    /// nothing left the device.
-    NotSent,
-}
-
-impl AuthSendOutcome {
-    /// The outcome of a [`with_identity_relay`] call that ran a send: a relay
-    /// that was never dialled was sent nothing.
-    #[must_use]
-    pub const fn or_not_sent(result: Result<Self, NotDialled>) -> Self {
-        match result {
-            Ok(outcome) => outcome,
-            Err(NotDialled) => Self::NotSent,
-        }
-    }
-}
-
-/// The longest [`send_signed_once_authenticated`] can take with `ack_window`
-/// per `OK`, before its shutdown.
-///
-/// The connect, the first frame's `OK`, the wait for authentication and the
-/// second frame's `OK`. A caller with a budget adds this.
-#[must_use]
-pub const fn auth_send_ceiling(ack_window: Duration) -> Duration {
-    CONNECTION_TIMEOUT
-        .saturating_add(ack_window)
-        .saturating_add(AUTH_WAIT)
-        .saturating_add(ack_window)
-}
-
-/// Sends `event`, already signed, to `url` at most once after authenticating.
-///
-/// On its own identity connection ([`with_identity_relay`], write-only), and
-/// reads the answer off the relay's own `OK` frames.
-///
-/// The byte-identical event goes out at most twice: once to provoke the
-/// challenge a relay issues only on a gated write (strfry, `nostr-relay-builder`),
-/// and once more only after `Authenticated`. Never through `Relay::send_event`,
-/// whose hidden resend after an `auth-required:` would make the frames sent
-/// differ from the frames counted.
-pub async fn send_signed_once_authenticated(
-    signer: Arc<Nip42Signer>,
-    url: &RelayUrl,
-    event: &Event,
-    ack_window: Duration,
-) -> AuthSendOutcome {
-    AuthSendOutcome::or_not_sent(
-        with_identity_relay(signer, url, IdentityUse::Write, |mut relay| async move {
-            relay.send_once_authenticated(event, ack_window).await
-        })
-        .await,
-    )
-}
-
 impl IdentityRelay {
-    /// The body of [`send_signed_once_authenticated`], on a relay already
-    /// dialled.
-    pub async fn send_once_authenticated(
-        &mut self,
-        event: &Event,
-        ack_window: Duration,
-    ) -> AuthSendOutcome {
-        let mut auth = AuthTracker::default();
-        // An answer already in hand decides whether the first frame is sent
-        // after authentication.
-        while let Ok(notification) = self.notifications.try_recv() {
-            auth.observe(&notification);
-        }
-        let mut sent_after_auth = auth.is_authenticated();
-        if !self.send(event) {
-            return AuthSendOutcome::NotSent;
-        }
-        let mut unanswered = 1_usize;
-        let mut auth_failed = false;
-        let mut deadline = Instant::now() + ack_window;
-        loop {
-            let notification =
-                match tokio::time::timeout_at(deadline, self.notifications.recv()).await {
-                    Ok(Ok(notification)) => notification,
-                    // A lost notification may have been an `OK`; an `OK` never
-                    // read leaves its frame unanswered, which is the safe
-                    // reading.
-                    Ok(Err(RecvError::Lagged(_))) => continue,
-                    Ok(Err(RecvError::Closed)) | Err(_) => {
-                        return Self::ended(unanswered, sent_after_auth)
-                    }
-                };
-            if auth.observe(&notification) == Some(AuthVerdict::Failed) {
-                auth_failed = true;
-            }
-            match &notification {
-                RelayNotification::Message {
-                    message:
-                        RelayMessage::Ok {
-                            event_id,
-                            status,
-                            message,
-                        },
-                } if *event_id == event.id => {
-                    let prefix = MachineReadablePrefix::parse(message);
-                    if *status || prefix == Some(MachineReadablePrefix::Duplicate) {
-                        return AuthSendOutcome::Accepted;
-                    }
-                    unanswered = unanswered.saturating_sub(1);
-                    let wants_auth = prefix == Some(MachineReadablePrefix::AuthRequired);
-                    if unanswered == 0 && !sent_after_auth && !auth.is_authenticated() {
-                        // A refusal authentication would not change ends it.
-                        if !wants_auth || auth_failed {
-                            return AuthSendOutcome::NotAuthenticated;
-                        }
-                        deadline = Instant::now() + AUTH_WAIT;
-                    }
-                }
-                RelayNotification::RelayStatus { status } if gone(*status) => {
-                    return Self::ended(unanswered, sent_after_auth);
-                }
-                RelayNotification::Shutdown => return Self::ended(unanswered, sent_after_auth),
-                _ => {}
-            }
-            if unanswered > 0 {
-                continue;
-            }
-            if sent_after_auth {
-                return AuthSendOutcome::Refused;
-            }
-            if auth_failed {
-                return AuthSendOutcome::NotAuthenticated;
-            }
-            if auth.is_authenticated() {
-                if !self.send(event) {
-                    return AuthSendOutcome::NotAuthenticated;
-                }
-                sent_after_auth = true;
-                unanswered = 1;
-                deadline = Instant::now() + ack_window;
-            }
-        }
+    /// The next notification already in hand, if any: it waits for none, and a
+    /// gap ends the reading as an empty hand does.
+    pub fn in_hand(&mut self) -> Option<RelayNotification> {
+        // The stream's read is cooperative: inside the task's budget it
+        // answers pending with notifications still queued once that is spent.
+        tokio::task::unconstrained(self.notifications.next())
+            .now_or_never()??
+            .ok()
     }
-
-    /// Hands `event` to the socket; `false` when the pool refused it there,
-    /// before any byte left.
-    fn send(&self, event: &Event) -> bool {
-        self.relay
-            .send_msg(ClientMessage::Event(Cow::Borrowed(event)))
-            .is_ok()
-    }
-
-    /// The outcome when no further answer can come.
-    const fn ended(unanswered: usize, sent_after_auth: bool) -> AuthSendOutcome {
-        if unanswered > 0 {
-            AuthSendOutcome::Unanswered
-        } else if sent_after_auth {
-            AuthSendOutcome::Refused
-        } else {
-            AuthSendOutcome::NotAuthenticated
-        }
-    }
-}
-
-/// Whether `status` means the socket is gone.
-const fn gone(status: RelayStatus) -> bool {
-    matches!(
-        status,
-        RelayStatus::Disconnected
-            | RelayStatus::Terminated
-            | RelayStatus::Banned
-            | RelayStatus::Sleeping
-    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
+    use nostr::prelude::{
+        ClientMessage, EventBuilder, Filter, FinalizeEvent, Keys, Kind, RelayMessage,
+        SubscriptionId,
+    };
+    use nostr_sdk::prelude::NotificationStream;
+
+    use super::super::scripted_relay::{Frame, ScriptedRelay};
     use super::*;
+
+    /// Ends a test whose relay never says what it was scripted to; no passing
+    /// run waits it.
+    const BUDGET: Duration = Duration::from_secs(30);
+
+    /// More notices than a task turn's budget lets a cooperative read take.
+    const NOTICES: usize = 300;
+
+    /// The scripted relay's last frame.
+    const LAST: &str = "last";
 
     fn status(status: RelayStatus) -> RelayNotification {
         RelayNotification::RelayStatus { status }
+    }
+
+    fn signer() -> Arc<Nip42Signer> {
+        Arc::new(Nip42Signer::new(&Keys::generate()))
+    }
+
+    fn url(relay: &ScriptedRelay) -> RelayUrl {
+        RelayUrl::parse(relay.url()).expect("the scripted relay's url")
+    }
+
+    fn notice(text: &str) -> Frame {
+        Frame::Text(serde_json::json!(["NOTICE", text]).to_string())
+    }
+
+    fn is_notice(notification: &RelayNotification) -> bool {
+        matches!(
+            notification,
+            RelayNotification::Message { message }
+                if matches!(message.as_ref(), RelayMessage::Notice(_))
+        )
+    }
+
+    /// Reads `watcher`, a second reader of the relay's notifications, to the
+    /// notice [`LAST`]: every frame the relay sent before it has then reached
+    /// every reader of that relay.
+    async fn until_last(watcher: &mut NotificationStream<RelayNotification>) {
+        let last = async {
+            while let Some(notification) = watcher.next().await {
+                if let RelayNotification::Message { message } = &notification {
+                    if matches!(message.as_ref(), RelayMessage::Notice(text) if text == LAST) {
+                        return;
+                    }
+                }
+            }
+            panic!("the relay's notifications ended before its last frame");
+        };
+        tokio::time::timeout(BUDGET, last)
+            .await
+            .expect("the relay's scripted frames arrive");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_notification_in_hand_is_read() {
+        let relay = ScriptedRelay::start();
+        relay.answer(
+            |_| true,
+            std::iter::repeat_with(|| notice("n"))
+                .take(NOTICES)
+                .chain([notice(LAST)])
+                .collect(),
+        );
+        let read = with_identity_relay(signer(), &url(&relay), |mut conn| async move {
+            let mut watcher = conn.relay.notifications();
+            let asked = ClientMessage::req(SubscriptionId::generate(), vec![Filter::new()]);
+            conn.relay
+                .send_msg(asked)
+                .await
+                .expect("a read-only relay carries a REQ");
+            until_last(&mut watcher).await;
+            let mut read = 0_usize;
+            while let Some(notification) = conn.in_hand() {
+                read += usize::from(is_notice(&notification));
+            }
+            read
+        })
+        .await
+        .expect("the scripted relay is dialled");
+        assert_eq!(
+            read,
+            NOTICES + 1,
+            "notifications were left in hand, or one was read twice"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_identity_connection_is_registered_read_only_and_refuses_an_event() {
+        let relay = ScriptedRelay::start();
+        let event = EventBuilder::new(Kind::TextNote, "never sent")
+            .finalize(&Keys::generate())
+            .expect("a locally built event signs");
+        let (readable, writable, sent) =
+            with_identity_relay(signer(), &url(&relay), |conn| async move {
+                let capabilities = conn.relay.capabilities();
+                let sent = conn
+                    .relay
+                    .send_msg(ClientMessage::Event(Cow::Borrowed(&event)))
+                    .await;
+                (
+                    capabilities.can_read(),
+                    capabilities.can_write(),
+                    sent.is_ok(),
+                )
+            })
+            .await
+            .expect("the scripted relay is dialled");
+        assert!(readable && !writable);
+        assert!(!sent, "the pool refused the EVENT before any byte left");
+        assert_eq!(relay.offers(), 0);
     }
 
     #[test]
@@ -407,14 +336,6 @@ mod tests {
             auth.observe(&RelayNotification::AuthenticationFailed),
             Some(AuthVerdict::Failed),
             "a failure on the next connection is that connection's verdict"
-        );
-    }
-
-    #[test]
-    fn the_ceiling_is_every_wait_the_send_can_make() {
-        assert_eq!(
-            auth_send_ceiling(Duration::from_secs(5)),
-            CONNECTION_TIMEOUT + Duration::from_secs(10) + AUTH_WAIT
         );
     }
 }

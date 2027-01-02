@@ -29,7 +29,8 @@ enum OwnReachability {
 
   /// Proven: a relay was reached and what an inviter needs is not served —
   /// no relay accepted the publish, the package is gone, or the only package
-  /// out there is one this device cannot open (an adopted slot).
+  /// out there is one this device cannot open (an adopted slot). Or a relay
+  /// refuses this account's lists or package over the device's clock.
   notReady,
 
   /// A category has no relay to publish to.
@@ -48,6 +49,7 @@ class OwnReachabilityState {
     this.status = OwnReachability.checking,
     this.keyPackage,
     this.relayLists,
+    this.listsAwaitForeground = false,
   });
 
   /// What the outcomes add up to (see [reachabilityOf]); `ready` holds until
@@ -60,11 +62,23 @@ class OwnReachabilityState {
   /// The latest relay-list tick (kind 10002 and kind 10050), if one has
   /// reported.
   final RelayListMaintenanceResult? relayLists;
+
+  /// Whether the latest relay-list tick waited for the app to be back in
+  /// front for a list: [relayLists] then holds what was known of that list
+  /// before.
+  final bool listsAwaitForeground;
+
+  /// Whether a relay refused this account's lists or package over the
+  /// device's clock, and none took them.
+  bool get clockRefused =>
+      keyPackage?.clockRejected != null || relayLists?.clockRejected != null;
 }
 
 /// What [keyPackage] and [relayLists] prove about inviting this account.
 ///
 /// The states that wait on the user come first: a Retry cannot change them.
+/// Then a relay's complaint about this device's clock, whatever is still
+/// served: until the clock is right nothing newer is taken.
 @visibleForTesting
 OwnReachability reachabilityOf(
   KeyPackageMaintenanceOutcome? keyPackage,
@@ -88,6 +102,9 @@ OwnReachability reachabilityOf(
       )) {
     return OwnReachability.noRelaysConfigured;
   }
+  if (keyPackage.clockRejected != null || relayLists.clockRejected != null) {
+    return OwnReachability.notReady;
+  }
   final packageServed =
       keyPackage is! KeyPackageMaintenanceFailed && keyPackage.publishedCurrent;
   // A suppressed list is the stored setting's choice, not a failure to wait on.
@@ -98,8 +115,12 @@ OwnReachability reachabilityOf(
       )) {
     return OwnReachability.ready;
   }
-  return _packageProvenMissing(keyPackage) || lists.any(_listProvenMissing)
-      ? OwnReachability.notReady
+  if (_packageProvenMissing(keyPackage) || lists.any(_listProvenMissing)) {
+    return OwnReachability.notReady;
+  }
+  // A list only ever waited for has not been checked yet.
+  return relayLists.awaitsForeground
+      ? OwnReachability.checking
       : OwnReachability.cantCheck;
 }
 
@@ -114,6 +135,7 @@ bool _packageProvenMissing(KeyPackageMaintenanceOutcome o) => switch (o) {
   KeyPackageMaintenanceFailed(:final kind) => switch (kind) {
     // A publish goes only to relays that answered the probe.
     KeyPackageFailureKind.publishNotAcked ||
+    KeyPackageFailureKind.missingOnRelays ||
     KeyPackageFailureKind.initKeyPurgedUnreplaced => true,
     KeyPackageFailureKind.noRelayResponded ||
     KeyPackageFailureKind.tickErrored ||
@@ -121,6 +143,7 @@ bool _packageProvenMissing(KeyPackageMaintenanceOutcome o) => switch (o) {
     KeyPackageFailureKind.noRelaysConfigured ||
     KeyPackageFailureKind.awaitingResetAcknowledgement => false,
   },
+  KeyPackageMaintenanceAwaitingForeground() => false,
 };
 
 /// A relay answered — so this phone is online — and no own relay serves a
@@ -133,7 +156,8 @@ bool _listProvenMissing(RelayListCategoryResult c) => switch (c.action) {
   RelayListMaintenanceAction.suppressed ||
   RelayListMaintenanceAction.awaitingResetAcknowledgement ||
   RelayListMaintenanceAction.nothingConfigured ||
-  RelayListMaintenanceAction.failed => false,
+  RelayListMaintenanceAction.failed ||
+  RelayListMaintenanceAction.awaitingForeground => false,
 };
 
 /// Holds the latest outcome of each component and derives [OwnReachability].
@@ -151,12 +175,38 @@ class OwnReachabilityNotifier extends Notifier<OwnReachabilityState> {
   }
 
   /// Records a `KeyPackage` tick's outcome.
-  void recordKeyPackage(KeyPackageMaintenanceOutcome outcome) =>
-      _settle(keyPackage: outcome, relayLists: state.relayLists);
+  void recordKeyPackage(KeyPackageMaintenanceOutcome outcome) => _settle(
+    keyPackage: outcome,
+    relayLists: state.relayLists,
+    listsAwaitForeground: state.listsAwaitForeground,
+  );
 
-  /// Records a relay-list tick's outcome.
-  void recordRelayLists(RelayListMaintenanceResult result) =>
-      _settle(keyPackage: state.keyPackage, relayLists: result);
+  /// Records a relay-list tick's outcome. A list it only waited for keeps what
+  /// was known of it.
+  void recordRelayLists(RelayListMaintenanceResult result) {
+    if (!result.awaitsForeground) {
+      return _settle(
+        keyPackage: state.keyPackage,
+        relayLists: result,
+        listsAwaitForeground: false,
+      );
+    }
+    final before = state.relayLists;
+    RelayListCategoryResult known(
+      RelayListCategoryResult now,
+      RelayListCategoryResult? earlier,
+    ) => now.action == RelayListMaintenanceAction.awaitingForeground
+        ? earlier ?? now
+        : now;
+    _settle(
+      keyPackage: state.keyPackage,
+      relayLists: RelayListMaintenanceResult(
+        inbox: known(result.inbox, before?.inbox),
+        keyPackage: known(result.keyPackage, before?.keyPackage),
+      ),
+      listsAwaitForeground: true,
+    );
+  }
 
   /// Runs the publisher again (relay lists, then the `KeyPackage`) and
   /// completes when it has reported; [OwnReachability.checking] meanwhile,
@@ -164,7 +214,12 @@ class OwnReachabilityNotifier extends Notifier<OwnReachabilityState> {
   Future<void> republish() async {
     final republish = ++_republishes;
     _retrying = true;
-    _settle(keyPackage: state.keyPackage, relayLists: state.relayLists);
+    // This run says anew whether a list waits.
+    _settle(
+      keyPackage: state.keyPackage,
+      relayLists: state.relayLists,
+      listsAwaitForeground: false,
+    );
     try {
       // One fresh run. (`invalidate` + `read` from a Ref mounts an unbuilt
       // provider and then rebuilds it: two publishes.)
@@ -175,7 +230,11 @@ class OwnReachabilityNotifier extends Notifier<OwnReachabilityState> {
     } finally {
       if (republish == _republishes) {
         _retrying = false;
-        _settle(keyPackage: state.keyPackage, relayLists: state.relayLists);
+        _settle(
+          keyPackage: state.keyPackage,
+          relayLists: state.relayLists,
+          listsAwaitForeground: state.listsAwaitForeground,
+        );
       }
     }
   }
@@ -183,6 +242,7 @@ class OwnReachabilityNotifier extends Notifier<OwnReachabilityState> {
   void _settle({
     required KeyPackageMaintenanceOutcome? keyPackage,
     required RelayListMaintenanceResult? relayLists,
+    required bool listsAwaitForeground,
   }) {
     var status = _retrying
         ? OwnReachability.checking
@@ -198,6 +258,7 @@ class OwnReachabilityNotifier extends Notifier<OwnReachabilityState> {
       status: status,
       keyPackage: keyPackage,
       relayLists: relayLists,
+      listsAwaitForeground: listsAwaitForeground,
     );
   }
 }

@@ -94,9 +94,13 @@ import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/rust/frb_generated.dart';
+import 'package:haven/src/services/circle_service.dart' show openFailureKind;
 import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
+import 'package:haven/src/services/background_sends_permission.dart';
 import 'package:haven/src/services/catchup_service.dart';
+import 'package:haven/src/services/change_taken_mark.dart';
 import 'package:haven/src/services/identity_secure_storage.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
@@ -324,12 +328,14 @@ Future<bool> runBackgroundCatchupTask({
     return true;
   } on Object catch (e) {
     // Signal WorkManager to apply back-off / retry at next window.
-    // runtimeType only — never the error itself. `redact_hex_sequences`
-    // only collapses long hex runs; an npub, a relay URL or a display name
-    // in the error text would pass through untouched (Security Rule 8/15),
-    // so no debug-only detail line prints `e` either — this isolate's own
-    // release silencer would not save a debug build or an E2E capture.
-    debugPrint('[CatchupWorker] sweep failed: ${e.runtimeType}');
+    // The kind or runtimeType only — never the error itself.
+    // `redact_hex_sequences` only collapses long hex runs; an npub, a relay URL
+    // or a display name in the error text would pass through untouched
+    // (Security Rule 8/15), so no debug-only detail line prints `e` either —
+    // this isolate's own release silencer would not save a debug build or an
+    // E2E capture.
+    final kind = openFailureKind(e);
+    debugPrint('[CatchupWorker] sweep failed: $kind');
     return false;
   }
 }
@@ -595,29 +601,35 @@ Future<void> _runCatchupViaWorkerBootstrap() async {
   //    still reaches the teardown below — otherwise it would strand the
   //    just-opened circleManager, leaving the Rule-14 session slot held for the
   //    rest of the process's life (see the finally).
-  final relayService = NostrRelayService();
+  final relayService = markingRelayService();
   try {
     await relayService.initialize();
     debugPrint(kCatchupWorkerBootstrapOkMarker);
-    // 7. The M7 chokepoint — receive-only sweep, NOT the FGS
-    //    authoring cycle. isBackgroundWake:true re-checks consent inside
-    //    (C3). maxDurationSecs: 25 per D3 (bounds the Rust sweep only).
+    // 7. The M7 chokepoint — the sweep, NOT the FGS authoring cycle.
+    //    isBackgroundWake:true re-checks consent inside (C3).
+    //    maxDurationSecs: 25 per D3 (bounds the Rust sweep only).
     // L1: RELOAD the consent pref at the C3 chokepoint so an opt-out that
     // lands DURING this bootstrap (between the step-3b reload above and here
     // — the DB-open + relay-init gap) is seen, instead of the default
     // reader's cached snapshot. Closes the sub-second post-opt-out window in
-    // which a receive-only sweep could still connect to a relay.
+    // which a sweep could still connect to a relay.
     Future<bool> consented() async {
       final p = await SharedPreferences.getInstance();
       await p.reload();
       return p.getBool(kBackgroundSharingKey) ?? false;
     }
 
+    final gate = BackgroundSendsGate(
+      latch: relayService,
+      permission: createBackgroundSendsPermission(),
+    );
     final sweep = await CatchupService(
       circleManagerFactory: () async => circleManager,
       ownPubkeyHex: () async => pubkeyHex,
       relayService: relayService,
+      gate: gate,
       isBackgroundSharingEnabled: consented,
+      unboundedByOs: true,
     ).runCatchup(isBackgroundWake: true, maxDurationSecs: 25);
     // 8. Carry every leave this device asked for on, claiming no foreground:
     //    nothing calls the core's leave on a timer, so this wake is one of
@@ -626,6 +638,7 @@ Future<void> _runCatchupViaWorkerBootstrap() async {
       await LeaverBackstop().carryOn(
         manager: circleManager,
         driver: relayService,
+        background: gate.read,
       );
     }
     // Every counter is bucketed, never dropped (Rule 15 forbids an exact

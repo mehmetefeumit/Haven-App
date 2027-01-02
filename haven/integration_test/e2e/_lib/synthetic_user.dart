@@ -63,6 +63,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/utils/log_alias.dart'
     show LogAliasClass, logAliasHandle, magnitudeBucket;
 
+import 'driven_leave.dart';
 import 'driven_location.dart';
 import 'test_relay.dart';
 import 'test_user.dart';
@@ -122,10 +123,9 @@ class SyntheticUser {
   /// [seedOffset] deterministically varies the trailing seed byte so
   /// callers that bootstrap several users from the SAME base seed onto a
   /// relay that is not reset between tests get a DISTINCT identity each
-  /// time. Reusing a pubkey on a still-populated relay makes the
-  /// maintenance tick ADOPT the earlier instance's on-relay 30443 slot
-  /// (action=seededD, nothing published) instead of publishing this
-  /// instance's KeyPackage — see the `relaysHealed` gate below.
+  /// time. Reusing a pubkey on a still-populated relay leaves two
+  /// KeyPackages under it, one of them with no key on this instance, and an
+  /// inviter may fetch either.
   ///
   /// Throws if the relay rejects an event (an indicator of a
   /// strfry misconfiguration or a malformed event).
@@ -182,23 +182,18 @@ class SyntheticUser {
       try {
         final outcome = await relayManager.maintainKeyPackage(
           circle: user.circleManager,
-          identitySecretBytes: secret,
+          foreground: true,
         );
         if (outcome.relaysHealed < 1) {
           // Test-runner diagnostic: name the usual culprit per action so a
           // CI log alone pinpoints the cause. `seededD` with zero heals
-          // means the relay ALREADY serves a canonical 30443 for this
-          // pubkey; the tick adopted that `d` slot and published nothing —
-          // but the on-relay KeyPackage belongs to an EARLIER bootstrap of
-          // the same seed (its MLS private key lives in that instance's
-          // disposed storage), so this instance is NOT discoverable.
+          // means the device was given its slot and no relay took the
+          // package made for it.
           final hint = switch (outcome.action) {
             KpMaintenanceActionFfi.seededD =>
-              ' Hint: action=seededD means a 30443 for this pubkey already '
-                  'exists on the relay — usually an earlier test in this '
-                  'process bootstrapped the SAME seed onto a relay that is '
-                  'not reset between tests. Pass a distinct seedOffset so '
-                  'each bootstrap owns its identity.',
+              ' Hint: action=seededD means the slot was chosen and no relay '
+                  'took the package: the relay refused it or stopped '
+                  'answering between the read and the publish.',
             // The "tracked slot served everywhere" reading needs an ALREADY
             // tracked `d`, which a fresh data dir does not have — so on a
             // fresh dir this outcome can only be the zero-responder branch.
@@ -209,21 +204,21 @@ class SyntheticUser {
             KpMaintenanceActionFfi.alreadyHealthy =>
               outcome.relaysTargeted == 0
                   ? ' Hint: action=alreadyHealthy with relaysTargeted=0 means '
-                      'NO relay was configured for this account — the '
-                      'bootstrap did not install the hermetic relay.'
+                        'NO relay was configured for this account — the '
+                        'bootstrap did not install the hermetic relay.'
                   : outcome.respondersProbed == 0
-                      ? ' Hint: action=alreadyHealthy with '
-                          'relaysTargeted='
-                          '${magnitudeBucket(outcome.relaysTargeted)} but '
-                          'respondersProbed=0 means every relay was '
-                          'unreachable on this tick, so the maintenance tick '
-                          'correctly failed closed. Suspect the guest network '
-                          '(a default-network handover strands a freshly '
-                          'opened socket), not the KeyPackage code.'
-                      : ' Hint: action=alreadyHealthy with '
-                          '${magnitudeBucket(outcome.respondersProbed)} '
-                          'responder(s) means the probe saw a tracked slot '
-                          'already served — check for a reused dataDir.',
+                  ? ' Hint: action=alreadyHealthy with '
+                        'relaysTargeted='
+                        '${magnitudeBucket(outcome.relaysTargeted)} but '
+                        'respondersProbed=0 means every relay was '
+                        'unreachable on this tick, so the maintenance tick '
+                        'correctly failed closed. Suspect the guest network '
+                        '(a default-network handover strands a freshly '
+                        'opened socket), not the KeyPackage code.'
+                  : ' Hint: action=alreadyHealthy with '
+                        '${magnitudeBucket(outcome.respondersProbed)} '
+                        'responder(s) means the probe saw a tracked slot '
+                        'already served — check for a reused dataDir.',
             _ => '',
           };
           throw StateError(
@@ -246,11 +241,17 @@ class SyntheticUser {
         final lists = await relayManager.maintainRelayList(
           circle: user.circleManager,
           identitySecretBytes: secret,
-          // A peer with no Relays page has no refusal to warn of.
+          // A peer with no Relays page has no refusal to warn of; it is no
+          // app the user could have sent away, so its own latch lets it send.
           foreground: false,
+          background: BackgroundSendsFfi(
+            permitted: true,
+            epoch: relayManager.backgroundSendsEpoch(),
+          ),
         );
         final inbox = lists.inbox;
-        final inboxServed = inbox.action == RelayListActionFfi.republished ||
+        final inboxServed =
+            inbox.action == RelayListActionFfi.republished ||
             (inbox.action == RelayListActionFfi.alreadyCurrent &&
                 inbox.respondersProbed > 0);
         if (!inboxServed) {
@@ -460,7 +461,8 @@ class SyntheticUser {
     }
     for (final url in inbox) {
       final reads = fetched.where((f) => canon(f.relayUrl) == canon(url));
-      final servedIt = reads.length == 1 &&
+      final servedIt =
+          reads.length == 1 &&
           reads.single.read == InboxReadFfi.served &&
           reads.single.events.any(
             (json) => (jsonDecode(json) as Map<String, dynamic>)['id'] == id,
@@ -618,8 +620,10 @@ class SyntheticUser {
     // performed. Sentinel coords are not personally identifying
     // today, but a future change that wires a real geofix into
     // this helper would silently regress the privacy posture.
-    debugPrint('[SyntheticUser:$role] published location '
-        'evt=${_eventHandle(id)}');
+    debugPrint(
+      '[SyntheticUser:$role] published location '
+      'evt=${_eventHandle(id)}',
+    );
     return id;
   }
 
@@ -696,18 +700,17 @@ class SyntheticUser {
     // [applyArrivalOrdered] with events captured live in publish
     // order. Dart's `List.sort` is stable, so equal-`created_at`
     // events keep their relay-arrival order.
-    final ordered = events
-        .map(
-          (e) =>
-              (createdAt: (e.raw['created_at'] as int?) ?? 0, event: e),
-        )
-        .toList()
-      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+    final ordered =
+        events
+            .map(
+              (e) => (createdAt: (e.raw['created_at'] as int?) ?? 0, event: e),
+            )
+            .toList()
+          ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
 
-    return _applyEventsInOrder(
-      [for (final entry in ordered) entry.event],
-      context: 'drainPendingCommits',
-    );
+    return _applyEventsInOrder([
+      for (final entry in ordered) entry.event,
+    ], context: 'drainPendingCommits');
   }
 
   /// Applies [events] to this peer's MDK **in the given order**,
@@ -838,75 +841,26 @@ class SyntheticUser {
   // Phase D — leave the circle (non-admin path only)
   // ===========================================================================
 
-  /// Drives the non-admin leave flow:
-  ///   1. `planLeave` confirms this peer is `LeavePlanKindFfi.nonAdmin`
-  ///   2. `proposeLeave` produces the SelfRemove commit
-  ///   3. publish the commit to [relay]
-  ///   4. `completeLeave` advances local MDK state
+  /// Leaves [circle] as a member who is no admin, through this peer's fanout
+  /// driver: the product's driven leave, sent to the circle's relays. Returns
+  /// once a relay holds the proposal; a remaining member commits it.
   ///
-  /// Throws if `planLeave` produces any other variant — the synthetic
-  /// peer is expected to be non-admin in the residual two-member group
-  /// (admin status moved to the lex-smallest non-self member when
-  /// Alice left via UI).
-  Future<void> leaveAsNonAdmin({
-    required CircleWithMembersFfi circle,
-    required TestRelay relay,
-  }) async {
-    final plan = await user.circleManager.planLeave(
-      mlsGroupId: circle.circle.mlsGroupId,
-      selfPubkeyHex: pubkeyHex,
-    );
-    debugPrint(
-      '[SyntheticUser:$role] planLeave → ${plan.kind.name}',
-    );
-    // Exhaustive switch with explicit arms per LeavePlanKindFfi
-    // variant. Future variants added to `haven-core`'s LeavePlan
-    // surface compile cleanly here (no exhaustiveness enforcement
-    // because FRB generates plain enums) but throw a named
-    // diagnostic at runtime, making the failure message actionable
-    // when the test invariant changes.
-    switch (plan.kind) {
-      case LeavePlanKindFfi.nonAdmin:
-        break; // expected path — fall through to the propose+publish steps
-      case LeavePlanKindFfi.adminHandoff:
-      case LeavePlanKindFfi.adminDemote:
-      case LeavePlanKindFfi.abandon:
-      case LeavePlanKindFfi.orphanLocalOnly:
-        throw StateError(
-          '[SyntheticUser:$role] leaveAsNonAdmin invoked but planLeave '
-          'returned ${plan.kind.name}. Test invariant violated: this '
-          'synthetic peer should not be admin (or sole-remaining / '
-          'orphaned) in the residual group.',
-        );
-    }
-
-    // `propose_leave` returns a bare SelfRemove *proposal* event JSON — a
-    // remaining member commits it later (RFC 9420 §12.1.2), so there is no
-    // `PendingStateRef` here to confirm or roll back on publish failure.
-    final proposalEventJson = await user.circleManager.proposeLeave(
-      mlsGroupId: circle.circle.mlsGroupId,
-    );
-    // A fresh peer's first leave is always a new proposal; `null` (already
-    // requested this epoch) would mean the scenario left it twice.
-    if (proposalEventJson == null) {
+  /// Throws if this peer is an admin: the driver would hand the circle over or
+  /// step down first, which is more epochs than the scenario asserts.
+  Future<void> leaveAsNonAdmin({required CircleWithMembersFfi circle}) async {
+    final members = await getMembers(circle.circle.mlsGroupId);
+    final self = pubkeyHex.toLowerCase();
+    if (members.any((m) => m.isAdmin && m.pubkey.toLowerCase() == self)) {
       throw StateError(
-        '[SyntheticUser:$role] leaveAsNonAdmin: leave already requested',
+        '[SyntheticUser:$role] leaveAsNonAdmin invoked by an admin',
       );
     }
-    final (accepted, _) = await relay.publishAndAwaitOk(proposalEventJson);
-    if (!accepted) {
-      // Never the relay's OK reason text (remote-authored prose, Security
-      // Rule 15) — the boolean rejection is the whole diagnostic here.
-      throw StateError(
-        '[SyntheticUser:$role] relay rejected SelfRemove',
-      );
-    }
-    await user.circleManager.completeLeave(
+    await proposeLeaveForTest(
+      relay: await _driverPool(),
+      circle: user.circleManager,
       mlsGroupId: circle.circle.mlsGroupId,
     );
-    debugPrint(
-      '[SyntheticUser:$role] leaveAsNonAdmin complete',
-    );
+    debugPrint('[SyntheticUser:$role] leaveAsNonAdmin complete');
   }
 
   /// Removes [memberPubkeyHexes] from [circle] as an admin, through this
@@ -925,9 +879,7 @@ class SyntheticUser {
       // button does.
       foreground: true,
     );
-    debugPrint(
-      '[SyntheticUser:$role] removeMembers → ${outcome.status.name}',
-    );
+    debugPrint('[SyntheticUser:$role] removeMembers → ${outcome.status.name}');
     return outcome;
   }
 
@@ -951,9 +903,7 @@ class SyntheticUser {
       final result = await user.circleManager.syncMyProfile(
         identitySecretBytes: secret,
       );
-      debugPrint(
-        '[SyntheticUser:$role] profile sync → ${result.outcome.name}',
-      );
+      debugPrint('[SyntheticUser:$role] profile sync → ${result.outcome.name}');
       return result.outcome;
     } finally {
       secret.fillRange(0, secret.length, 0);
@@ -1003,9 +953,7 @@ class SyntheticUser {
   /// assertion helpers; MLS epochs are unsigned 64-bit but realistic test
   /// groups stay well within 2^53 (Dart's safe integer range).
   Future<int> currentEpoch(List<int> mlsGroupId) async {
-    final epoch = await user.circleManager.groupEpoch(
-      mlsGroupId: mlsGroupId,
-    );
+    final epoch = await user.circleManager.groupEpoch(mlsGroupId: mlsGroupId);
     return epoch.toInt();
   }
 

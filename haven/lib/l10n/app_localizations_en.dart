@@ -137,6 +137,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'Couldn\'t finish setting up your account. Check your connection and try again.';
 
   @override
+  String get onboardingFinishSetupClockError =>
+      'Couldn\'t finish setting up your account, because relays reject the time on this phone. Turn on automatic date and time in system settings, then try again.';
+
+  @override
   String get onboardingCreateIdentityImportPrompt => 'Already have a key?';
 
   @override
@@ -475,7 +479,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get relaySettingsLegendNotOnRelay =>
-      'Not on this relay yet: it is missing, it is an old version, the relay refused it, or the relay didn\'t confirm. Tap a symbol to see which. Haven tries again at its next check: about every 10 minutes for your KeyPackage and every 30 minutes for your lists while Haven is open, and each time Haven starts. If one of your relays keeps showing this, you can replace it.';
+      'Not on this relay yet: it is missing, it is an old version, the relay refused it, or the relay didn\'t confirm. Tap a symbol to see which. Haven checks each time it starts. While it is open, it also checks about every 10 minutes for your KeyPackage and about every 30 minutes for your lists. If the relay still needs it, Haven sends it again. If a relay refused your KeyPackage or didn\'t confirm it, Haven may wait longer before sending it again. Haven can also send your KeyPackage in the background when Haven is allowed to restart sharing on its own. If one of your relays keeps showing this, you can replace it.';
+
+  @override
+  String get relaySettingsLegendKeyPackageClock =>
+      'If this phone\'s clock was ahead when your KeyPackage was made, others may not be able to invite you at first, even where your KeyPackage shows as published. They may have to wait until the real time reaches the time this phone showed then.';
 
   @override
   String get relaySettingsLegendNoAnswer =>
@@ -705,7 +713,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get fgsNotificationSharing =>
-      'Haven is sending and receiving location information';
+      'Haven is sending and receiving location and circle updates';
 
   @override
   String get androidResumeNoticeTitle => 'Location sharing has stopped';
@@ -979,9 +987,9 @@ class AppLocalizationsEn extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          'Circle \"$name\" created. $sentString of $totalString invitations sent so far. Haven keeps sending the rest while the app is open, for up to a day.',
+          'Circle \"$name\" created. $sentString of $totalString invitations sent so far. Haven keeps sending the rest for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If someone hasn’t joined by then, remove them and add them again.',
       one:
-          'Circle \"$name\" created. $sentString of 1 invitation sent so far. Haven keeps sending it while the app is open, for up to a day.',
+          'Circle \"$name\" created. $sentString of 1 invitation sent so far. Haven keeps sending it for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If they haven’t joined by then, remove them and add them again.',
     );
     return '$_temp0';
   }
@@ -1021,14 +1029,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get circleCreateRefusedNoLocationRelay =>
       'Haven can\'t create this circle: every relay it uses for circles is, or once was, on your own relay lists, so none of them can carry it.';
-
-  @override
-  String get circleCreateRefusedCircleFull =>
-      'A new circle can’t start with everyone you chose. Nothing was sent, and no circle was created. Starting with fewer people may help.';
-
-  @override
-  String get circleCreateRefusedCircleFullOne =>
-      'A new circle can’t start with this person. Nothing was sent, and no circle was created.';
 
   @override
   String addMemberTitle(String circleName) {
@@ -1089,9 +1089,9 @@ class AppLocalizationsEn extends AppLocalizations {
       total,
       locale: localeName,
       other:
-          '$sentString of $totalString invitations to $circleName sent so far. Haven keeps sending the rest while the app is open, for up to a day.',
+          '$sentString of $totalString invitations to $circleName sent so far. Haven keeps sending the rest for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If someone hasn’t joined by then, remove them and add them again.',
       one:
-          '$sentString of 1 invitation to $circleName sent so far. Haven keeps sending it while the app is open, for up to a day.',
+          '$sentString of 1 invitation to $circleName sent so far. Haven keeps sending it for up to four days, while Haven is open and in the background when it’s allowed to restart sharing on its own. If they haven’t joined by then, remove them and add them again.',
     );
     return '$_temp0';
   }
@@ -1107,11 +1107,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get addMemberCircleFull =>
-      'This circle has no room for this person. Nothing was sent, and nobody was added.';
+      'This circle has no room for this person, so nobody was added.';
 
   @override
   String get addMemberCircleFullSeveral =>
-      'This circle can’t take everyone you chose. Nothing was sent, and nobody was added. Fewer people may fit.';
+      'This circle can’t take everyone you chose, so nobody was added. Fewer people may fit.';
 
   @override
   String get missedInvitationsShowWho => 'Show who';
@@ -1417,6 +1417,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
     return 'You can be in up to $limitString circles at a time. Leave a circle, then accept this invitation.';
   }
+
+  @override
+  String get invitationOwnChangeUnresolvedError =>
+      'This invitation can’t be accepted yet. A change this phone made to the circle is still waiting for a relay to confirm it. Your invitation is kept. You can accept it later.';
 
   @override
   String get invitationDeclineError =>
@@ -2089,15 +2093,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get clockSkewBodyRejected =>
-      'Your circles are not receiving your location, because the relays reject the time this phone stamps on it. Turn on automatic date and time in system settings to fix it.';
+      'Relays reject the time this phone stamps on what Haven sends, so your location may not reach your circles and others may not be able to invite you. Turn on automatic date and time in system settings to fix it.';
 
   @override
   String get clockSkewBodyBehind =>
       'This phone is running behind the rest of your circles, so the locations it sends expire early, and your circles can miss some or all of them. Turn on automatic date and time in system settings to fix it.';
 
   @override
-  String get clockSkewResolvedAnnouncement =>
-      'The clock problem is gone. Haven is sharing your location again.';
+  String get clockSkewResolvedAnnouncement => 'The clock problem is gone.';
 
   @override
   String get clockSkewTitleDisagreement =>
@@ -2171,8 +2174,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get sharingHealthRepairAction => 'Repair';
 
   @override
-  String get sharingHealthRepairSent =>
-      'Repair sent. The others will catch up once their phones have picked it up.';
+  String get sharingHealthRepairScheduled =>
+      'Haven will repair this circle once no other changes to it are arriving. The others will catch up when their phones have picked up the repair.';
 
   @override
   String get sharingHealthRepairNothingToDo =>
@@ -2268,11 +2271,19 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get sharingHealthBodyAwaitsForeground =>
-      'Its relays changed while Haven was in the background. Haven finishes switching while it’s open; until then this circle isn’t shared in the background.';
+      'Its relays changed while Haven was in the background. Haven finishes switching while it’s open, or in the background when it’s allowed to restart sharing on its own. Until then this circle isn’t shared in the background.';
 
   @override
   String get sharingHealthBodyAwaitingRelays =>
-      'A change to this circle is waiting for a relay to confirm it. Until then, Haven isn’t sending your location to this circle or showing new locations from it. It keeps trying while the app is open.';
+      'A change to this circle is waiting for a relay to confirm it. Until then, Haven isn’t sending your location to this circle or showing new locations from it. It keeps trying while Haven is open, and in the background when Haven is allowed to restart sharing on its own.';
+
+  @override
+  String get sharingHealthTitleRelaysRequireAuth =>
+      'This circle’s relays won’t take Haven’s messages';
+
+  @override
+  String get sharingHealthBodyRelaysRequireAuth =>
+      'This circle’s relays accept messages only from apps that sign in to them. Haven doesn’t sign in to send circle messages, because that would show the relays who sends them. So your location and changes can’t reach this circle. To keep sharing with these people, make a new circle.';
 
   @override
   String get sharingHealthBodyAcknowledged =>
@@ -2352,11 +2363,15 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get changeNoteWelcomeOwed =>
-      'An invitation to this circle hasn’t gone through. Haven keeps sending it while the app is open, for up to a day after you invited them. If the person hasn’t joined by then, remove them and add them again.';
+      'Haven couldn’t confirm that an invitation to this circle was sent. If the person hasn’t joined, remove them and add them again to send a new one. If that doesn’t help, they may need to change the relays they receive invitations on.';
+
+  @override
+  String get changeNoteWelcomeTooLarge =>
+      'An invitation to this circle couldn’t be sent, because it is too large for every relay the invited person receives invitations on. Adding them again won’t help on its own. First, they need to receive invitations on a relay that accepts larger messages. Then you can remove them and add them again.';
 
   @override
   String get changeNoteCircleFull =>
-      'An invitation waiting to be sent from this circle was cancelled: the circle can’t take everyone it would add. Nothing was sent, and nobody was added.';
+      'An invitation waiting to be sent from this circle was cancelled because the circle can’t take everyone it would add. Nobody was added.';
 
   @override
   String get changeNoteUnreadLocation =>

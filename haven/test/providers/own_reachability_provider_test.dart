@@ -7,14 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
+import 'package:haven/src/rust/api.dart' show DeviceClockComplaintFfi;
 import 'package:haven/src/services/relay_service.dart';
 
 import '../mocks/mock_relay_service.dart' show relayListsCurrent;
 
-const _published = KeyPackageMaintenancePublished(
-  relaysAcked: 1,
-  isFreshSlotMinted: true,
-);
+const _published = KeyPackageMaintenancePublished(relaysAcked: 1);
 
 const _healthyCurrent = KeyPackageMaintenanceHealthy(
   canonicalOnRelays: 1,
@@ -37,11 +35,13 @@ RelayListMaintenanceResult _lists(
   RelayListMaintenanceAction action, {
   bool ownConfirmed = false,
   int respondersProbed = 0,
+  DeviceClockComplaintFfi? clockRejected,
 }) {
   final c = RelayListCategoryResult(
     action: action,
     ownConfirmed: ownConfirmed,
     respondersProbed: respondersProbed,
+    clockRejected: clockRejected,
   );
   return RelayListMaintenanceResult(inbox: c, keyPackage: c);
 }
@@ -175,6 +175,74 @@ void main() {
       },
     );
 
+    group('a relay refusing this account over the clock', () {
+      const blamed = KeyPackageMaintenanceHealthy(
+        canonicalOnRelays: 1,
+        respondersProbed: 1,
+        publishedCurrent: true,
+        clockRejected: DeviceClockComplaintFfi.ahead,
+      );
+      RelayListMaintenanceResult refused(RelayListMaintenanceAction action) =>
+          _lists(action, clockRejected: DeviceClockComplaintFfi.behind);
+
+      test('is not ready, whatever is still served', () {
+        expect(
+          reachabilityOf(blamed, relayListsCurrent),
+          OwnReachability.notReady,
+        );
+        expect(
+          reachabilityOf(
+            _healthyCurrent,
+            refused(RelayListMaintenanceAction.unacknowledged),
+          ),
+          OwnReachability.notReady,
+        );
+        // With nothing else proven either way.
+        expect(reachabilityOf(blamed, _offlineLists), OwnReachability.notReady);
+      });
+
+      test('comes after the reset notice, then no relays', () {
+        const clock = DeviceClockComplaintFfi.ahead;
+        expect(
+          reachabilityOf(
+            const KeyPackageMaintenanceFailed(
+              KeyPackageFailureKind.awaitingResetAcknowledgement,
+              clockRejected: clock,
+            ),
+            _lists(RelayListMaintenanceAction.nothingConfigured),
+          ),
+          OwnReachability.awaitingReset,
+        );
+        expect(
+          reachabilityOf(
+            blamed,
+            _lists(RelayListMaintenanceAction.nothingConfigured),
+          ),
+          OwnReachability.noRelaysConfigured,
+        );
+      });
+
+      test('takes a ready back at that tick, and gives it back at the first '
+          'one without it', () {
+        final container = ProviderContainer();
+        addTearDown(container.dispose);
+        final notifier = container.read(ownReachabilityProvider.notifier)
+          ..recordRelayLists(relayListsCurrent)
+          ..recordKeyPackage(_healthyCurrent);
+        OwnReachabilityState state() => container.read(ownReachabilityProvider);
+        expect(state().status, OwnReachability.ready);
+        expect(state().clockRefused, isFalse);
+
+        notifier.recordKeyPackage(blamed);
+        expect(state().status, OwnReachability.notReady);
+        expect(state().clockRefused, isTrue);
+
+        notifier.recordKeyPackage(_healthyCurrent);
+        expect(state().status, OwnReachability.ready);
+        expect(state().clockRefused, isFalse);
+      });
+    });
+
     test('a list the stored setting suppresses does not hold back ready', () {
       expect(
         reachabilityOf(
@@ -223,6 +291,73 @@ void main() {
         OwnReachability.cantCheck,
         reason: 'ready is not restored by a tick that proves nothing',
       );
+    });
+
+    test('a list pass that waited for the foreground leaves each verdict as '
+        'it was, a not ready over the clock included', () {
+      const waited = RelayListCategoryResult(
+        action: RelayListMaintenanceAction.awaitingForeground,
+        ownConfirmed: false,
+      );
+      const waitedPass = RelayListMaintenanceResult(
+        inbox: waited,
+        keyPackage: waited,
+      );
+      for (final earlier in [
+        relayListsCurrent,
+        _offlineLists,
+        _lists(RelayListMaintenanceAction.awaitingResetAcknowledgement),
+        _lists(RelayListMaintenanceAction.nothingConfigured),
+        _lists(
+          RelayListMaintenanceAction.unacknowledged,
+          respondersProbed: 1,
+          clockRejected: DeviceClockComplaintFfi.ahead,
+        ),
+      ]) {
+        final c = container();
+        final own = c.read(ownReachabilityProvider.notifier)
+          ..recordKeyPackage(_healthyCurrent)
+          ..recordRelayLists(earlier);
+        final before = c.read(ownReachabilityProvider);
+        own.recordRelayLists(waitedPass);
+        final after = c.read(ownReachabilityProvider);
+        expect(after.status, before.status);
+        expect(after.clockRefused, before.clockRefused);
+        expect(after.relayLists!.inbox, same(earlier.inbox));
+        expect(after.relayLists!.keyPackage, same(earlier.keyPackage));
+        expect(after.listsAwaitForeground, isTrue);
+
+        own.recordRelayLists(relayListsCurrent);
+        expect(c.read(ownReachabilityProvider).listsAwaitForeground, isFalse);
+      }
+    });
+
+    test('a pass that waited for one list still counts what it found out '
+        'about the other', () {
+      const waited = RelayListCategoryResult(
+        action: RelayListMaintenanceAction.awaitingForeground,
+        ownConfirmed: false,
+      );
+      final refused = _lists(
+        RelayListMaintenanceAction.unacknowledged,
+        respondersProbed: 1,
+        clockRejected: DeviceClockComplaintFfi.ahead,
+      );
+      final c = container();
+      c.read(ownReachabilityProvider.notifier)
+        ..recordKeyPackage(_healthyCurrent)
+        ..recordRelayLists(refused)
+        ..recordRelayLists(
+          RelayListMaintenanceResult(
+            inbox: relayListsCurrent.inbox,
+            keyPackage: waited,
+          ),
+        );
+      final state = c.read(ownReachabilityProvider);
+      expect(state.relayLists!.inbox, same(relayListsCurrent.inbox));
+      expect(state.relayLists!.keyPackage, same(refused.keyPackage));
+      expect(state.status, OwnReachability.notReady);
+      expect(state.clockRefused, isTrue);
     });
 
     test('a logout drops everything the last identity learnt', () {

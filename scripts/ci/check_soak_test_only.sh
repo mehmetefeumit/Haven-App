@@ -7,27 +7,29 @@
 # ## What the rig is, and why it needs a boundary
 #
 # `tooling/soak` builds `haven-soak`, which links haven-core with the
-# `test-utils` feature ON. That feature is the door to eleven test-only seams.
-# Eight only READ state the product deliberately does not expose (a typed ingest
-# that returns the engine's own error, a stored-message probe, the live-sync
-# processor, the circle rotation stamps, direct read/delete of the OpenMLS group
-# state inside the SQLCipher store, a count of the uncapped convergence buffer,
-# a count of the unpruned processed-transport-id rows, and a record of every
-# relay a client dials) plus the unencrypted-store constructors.
+# `test-utils` feature ON. That feature is the door to haven-core's test-only
+# seams. Most only READ state the product deliberately does not expose (the
+# typed stored-state read of `test_seams`, a stored input as the engine kept it,
+# direct reads of the OpenMLS group state inside the SQLCipher store, counts of
+# the convergence buffer and of the processed-transport-id rows, a record of
+# every relay a client dials) plus the unencrypted-store constructors.
 #
-# Three do MORE than read, and are worse. `set_stored_message_write_fault_for_test`
-# is a MUTATION seam: it installs an abort trigger on the engine's stored-message
-# table in a LIVE database, so the feature can make the product's own writes
-# fail rather than merely observe them. `forge_future_header_445_for_test` is an
-# OUTBOUND SEALING seam: it seals a kind-445 under the group key with a crafted
-# future inner header — member-level forging power, not a reader's.
-# `LiveSyncCore::new_local_with_relay_map_for_test` is an ADDRESS-MAP seam: it
-# rewrites each address the engine's auto-commit publish targets, so the
-# feature decides where an MLS commit goes (the publish itself stays the
-# engine's own `Client`, wrapped privately inside haven-core). A shipped build
-# that carried any of this would ship a door into its own MLS store, and with
-# those three a lever on it, a forge inside it and a hand on where its commits
-# go.
+# Some do MORE than read, and are worse. The `set_*_fault_for_test` family are
+# MUTATION seams: each installs an abort trigger on one of the engine's tables
+# in a LIVE database, so the feature can make the product's own writes fail
+# rather than merely observe them. `CircleManager::stage_stored_input_for_test`
+# writes a stored row as an ingest would have left it.
+# `CircleManager::forge_future_epoch_for_test` is an OUTBOUND SEALING seam: it
+# seals a kind-445 under the group key with a crafted future inner header —
+# member-level forging power, not a reader's.
+# `CircleManager::ingest_and_settle_for_test` drives the product's own poll to
+# its end. `TestOpenOptions::relay_map` and
+# `LiveSyncCore::new_local_with_relay_map_for_test` are ADDRESS-MAP seams: they
+# rewrite each address a session dials, so the feature decides where an MLS
+# commit goes (the send itself stays Haven's own transport on the session's
+# publish client). A shipped build that carried any of this would ship a door
+# into its own MLS store, and with these a lever on it, a forge inside it and a
+# hand on where its commits go.
 #
 # What stops a shipped build from CALLING any of them is the compiler, not this
 # guard: every seam is `#[cfg(any(test, feature = "test-utils"))]`, so the symbol
@@ -68,7 +70,7 @@
 #
 #      A dependency table is not the only door. A `[features]` ALIAS is the
 #      other one, and it is wider: `default = ["test-utils"]` in
-#      haven-core/Cargo.toml turns those eleven test-only seams on for every
+#      haven-core/Cargo.toml turns those test-only seams on for every
 #      consumer that does not opt out — every DEBUG build of the app included,
 #      since the `compile_error!` fires only with `debug_assertions` off.
 #      Checks 2, 3 and 4 as first written all stay green through that one-word
@@ -152,7 +154,7 @@ readonly SEAM_TEST='haven-core/tests/test_utils_seams.rs'
 readonly SEAM_SOCKET_TEST='haven-core/tests/test_utils_seams_sockets.rs'
 # Equality pin: a fixture added or removed without moving this line is a
 # self-test that no longer says what it runs.
-readonly SELF_TEST_FIXTURES=48
+readonly SELF_TEST_FIXTURES=56
 
 # Trees that ship. `haven/integration_test` and `tooling/` are deliberately
 # absent: that is the harness, and it is where the rig belongs.
@@ -207,7 +209,7 @@ readonly FEATURE_FREE_FILES=(
 # are handed to awk through `-v`, which consumes a backslash before the regex
 # engine ever sees it (check_no_identifier_logging.sh's header records the same
 # trap), and a bare `{` in an ERE starts an interval.
-readonly FOREIGN_RE='haven_core::|haven-core|cgka_session::|cgka_traits::|cgka_engine::|nostr::|nostr_sdk::|nostr_relay_builder::|nostr_database::|openmls|SessionError|EngineError|IngestOutcome|StaleReason|ScreenedIngest|MessageState|StoredMessageProbe|EpochId|GroupId|CircleRotationState|StopOutcome|LiveSyncEvent|OpenMlsGroupKey|ConvergedRoster|RelayKpSnapshot|RelayKpPerRelay|RelayKpEntry|KpMaintenanceDecision|IngestEffects|KeyPackageMetadata|GroupContextSnapshot|StoredKeyPackageBundle|OutboundFanout|PublishWork'
+readonly FOREIGN_RE='haven_core::|haven-core|marmot_session::|storage_sqlite::|transport_nostr_|nostr_memory::|cgka_traits::|cgka_engine::|nostr::|nostr_sdk::|nostr_relay_builder::|nostr_database::|openmls|SessionError|EngineError|IngestOutcome|StaleReason|ScreenedIngest|MessageState|StoredMessageProbe|EpochId|GroupId|CircleRotationState|StopOutcome|LiveSyncEvent|OpenMlsGroupKey|ConvergedRoster|RelayKpSnapshot|RelayKpPerRelay|RelayKpEntry|KpMaintenanceDecision|IngestEffects|KeyPackageMetadata|GroupContextSnapshot|StoredKeyPackageBundle|OutboundFanout|PublishWork|AccountDeviceEffects|PendingCommit|PublishFailure'
 readonly DEBUG_FMT_RE='[{][A-Za-z0-9_]*:[#]?x?[?][}]|dbg![(]'
 
 FAILED=0
@@ -229,7 +231,7 @@ check_no_production_reach() {
       hits="$(grep -rlF -- "${token}" "${root}/${tree}" 2>/dev/null)"
       if [[ -n "${hits}" ]]; then
         printf '%s\n' "${hits}" >&2
-        fail "'${token}' appears under ${tree}. The soak rig links haven-core with test-utils on — eleven test-only seams (a mutation seam, an outbound sealing seam and an address-map seam among them) and the unencrypted-store constructors — and must be unreachable from the shipped app."
+        fail "'${token}' appears under ${tree}. The soak rig links haven-core with test-utils on — its test-only seams (mutation seams, an outbound sealing seam and address-map seams among them) and the unencrypted-store constructors — and must be unreachable from the shipped app."
         rc=1
       fi
     done
@@ -360,7 +362,7 @@ check_test_utils_is_dev_only() {
     hits="$(feature_alias_hits "${m}")"
     if [[ -n "${hits}" ]]; then
       printf '%s\n' "${hits}" >&2
-      fail "${m#"${root}/"} pulls haven-core's test-utils into a [features] alias (line:alias above). An alias is not a dev edge: \`default = [\"test-utils\"]\` opens all eleven test-only seams for every consumer that does not opt out, and haven-core's compile_error! only fires with debug_assertions OFF — so every DEBUG build of the app would carry them while checks 2-4 stayed green."
+      fail "${m#"${root}/"} pulls haven-core's test-utils into a [features] alias (line:alias above). An alias is not a dev edge: \`default = [\"test-utils\"]\` opens every test-only seam for every consumer that does not opt out, and haven-core's compile_error! only fires with debug_assertions OFF — so every DEBUG build of the app would carry them while checks 2-4 stayed green."
       rc=1
     fi
   done < <(other_manifests "${root}")
@@ -764,16 +766,28 @@ TOML
     >> "${kpslot}/${SOAK_DIR}/tests/timeline_fields.rs"
   _case "a KeyPackage slot d beside an event id fails" 1 check_no_foreign_debug_format "${kpslot}"
 
-  # MDK v0.10.4 types whose derived Debug prints identifiers, imported bare: a
+  # MDK types whose derived Debug prints identifiers, imported bare: a
   # group id list, a KeyPackage ref and identity, group context, a stored
-  # KeyPackage bundle, and a signed event with its relay targets (two types).
+  # KeyPackage bundle, a signed event with its relay targets (two types), a
+  # call's effects, a staged commit, and a relay's refusal with its address.
   local mdk_type
   for mdk_type in IngestEffects KeyPackageMetadata GroupContextSnapshot \
-      StoredKeyPackageBundle OutboundFanout PublishWork; do
+      StoredKeyPackageBundle OutboundFanout PublishWork AccountDeviceEffects \
+      PendingCommit PublishFailure; do
     local mdkfix="${tmp}/mdk_${mdk_type}"; _mk "${mdkfix}"
     printf 'fn f(v: %s) { log::info!("{v:?}"); }\n' "${mdk_type}" \
       >> "${mdkfix}/${SOAK_DIR}/src/lib.rs"
     _case "a {v:?} of MDK's ${mdk_type} fails" 1 check_no_foreign_debug_format "${mdkfix}"
+  done
+
+  # The crates a value can be named through.
+  local crate_path
+  for crate_path in marmot_session::Value storage_sqlite::Value \
+      transport_nostr_peeler::Value transport_nostr_adapter::Value nostr_memory::Value; do
+    local cratefix="${tmp}/crate_${crate_path%%:*}"; _mk "${cratefix}"
+    printf 'fn f(v: %s) { log::info!("{v:?}"); }\n' "${crate_path}" \
+      >> "${cratefix}/${SOAK_DIR}/src/lib.rs"
+    _case "a {v:?} of a ${crate_path%%:*} value fails" 1 check_no_foreign_debug_format "${cratefix}"
   done
 
   local local_dbg="${tmp}/localdbg"; _mk "${local_dbg}"
@@ -841,9 +855,9 @@ main() {
 
   if (( FAILED )); then
     echo >&2
-    echo "The Tier-1 soak rig links haven-core with test-utils on: eleven test-only" >&2
-    echo "seams (a mutation seam, an outbound sealing seam and an address-map" >&2
-    echo "seam among them) and the unencrypted-store constructors. It must stay" >&2
+    echo "The Tier-1 soak rig links haven-core with test-utils on: its test-only" >&2
+    echo "seams (mutation seams, an outbound sealing seam and address-map" >&2
+    echo "seams among them) and the unencrypted-store constructors. It must stay" >&2
     echo "out of the" >&2
     echo "shipped app and out of every build path, and the compile-time trap that" >&2
     echo "enforces that must stay armed. See the header of this script and" >&2

@@ -5,7 +5,7 @@
 //!
 //! One install per process, so one test per binary (`profile_relay_override_*`
 //! follow the same rule). Every host is under `.invalid`, which never
-//! resolves, or a non-public literal the pick refuses, so nothing is dialled.
+//! resolves, or a non-public literal the pick refuses, so nothing is reached.
 
 mod helpers;
 
@@ -13,6 +13,7 @@ use haven_core::circle::{
     set_location_relays_for_test, Circle, CircleConfig, CircleError, MemberKeyPackage, RelayType,
 };
 use haven_core::location::LocationMessage;
+use haven_core::relay::dial_witness::{dials_cover_exactly, DialWatch};
 use helpers::{create_key_package_event, CircleMember};
 
 const LOC_A: &str = "wss://loc-a.invalid";
@@ -61,7 +62,7 @@ async fn invitee(inbox: &[&str], write: &[&str]) -> MemberKeyPackage {
     let member = CircleMember::new();
     MemberKeyPackage {
         key_package_event: create_key_package_event(
-            member.session(),
+            member.host(),
             &member.keys,
             &owned(&[INVITEE_INBOX]),
         )
@@ -100,13 +101,17 @@ async fn installed_override_reaches_the_pick_and_stays_subject_to_exclusion_and_
     );
     assert!(set_location_relays_for_test(Vec::new()).is_err());
     let public = owned(&[LOC_A, LOC_B, LOC_C, LOC_D]);
+    let Ok(watch) = DialWatch::arm() else {
+        panic!("this binary's only watch");
+    };
 
     let lines = helpers::capture_haven_log_here(async {
         // The pick draws from the override: three of its public entries, the
-        // same three in the routing component and in what a location is
-        // frozen for.
-        let device = CircleMember::new();
+        // same three in the routing component and dialled for a location. A
+        // dial that fails leaves its relay alone for a while on that device,
+        // so each circle has a device of its own.
         for _ in 0..8 {
+            let device = CircleMember::new();
             let circle = create(&device, Vec::new())
                 .await
                 .expect("the circle is created");
@@ -117,24 +122,25 @@ async fn installed_override_reaches_the_pick_and_stays_subject_to_exclusion_and_
                     "a non-public override entry was picked"
                 );
             }
-            assert_eq!(
-                device
-                    .session()
-                    .group_relays(&circle.mls_group_id)
-                    .await
-                    .expect("the routing component is read"),
-                circle.relays,
+            let routed = device
+                .host()
+                .read_groups(|groups| groups.group_routing(&circle.mls_group_id))
+                .expect("the routing component is read")
+                .1;
+            assert!(
+                routed == circle.relays,
+                "the routing component names other relays than the circle's row",
             );
-            let mut targets = device
+            let before = watch.dials().len();
+            device
                 .circle
                 .seal_location_for_test(&circle.mls_group_id, &LocationMessage::new(1.0, 2.0))
                 .await
-                .expect("the location is sealed")
-                .2;
-            targets.sort();
+                .expect("the location is sealed");
             assert_eq!(
-                targets, circle.relays,
-                "a location was frozen for other relays"
+                dials_cover_exactly(&watch.dials()[before..], &circle.relays),
+                Ok(()),
+                "a location was sent to other relays than the circle's"
             );
         }
 
@@ -146,14 +152,17 @@ async fn installed_override_reaches_the_pick_and_stays_subject_to_exclusion_and_
         let circle = create(&other, Vec::new())
             .await
             .expect("the circle is created");
-        assert_eq!(circle.relays, owned(&[LOC_D]));
+        assert!(
+            circle.relays == owned(&[LOC_D]),
+            "the pick is not the one relay the account does not use",
+        );
         add(&other, LOC_D, RelayType::KeyPackage);
         assert!(matches!(
             create(&other, vec![invitee(&[INVITEE_INBOX], &[]).await]).await,
             Err(CircleError::NoLocationRelay)
         ));
         assert_eq!(
-            other.circle.get_circles().await.expect("the circles").len(),
+            other.circle.get_circles().expect("the circles").len(),
             1,
             "a refused create stored a circle",
         );

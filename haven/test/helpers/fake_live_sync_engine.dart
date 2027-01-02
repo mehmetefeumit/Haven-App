@@ -54,6 +54,11 @@ class FakeLiveSyncEngine implements LiveSyncFfi {
   /// publishing what an earlier pass left owed.
   Completer<void>? claimGate;
 
+  /// When set, [settleBeforePause] or [pauseSubscriptions] does not resolve
+  /// until it completes.
+  Completer<void>? settleGate;
+  Completer<void>? pauseGate;
+
   /// Completed by a [stopSession] that ends the [startSession] in flight.
   Completer<void>? _startEnded;
 
@@ -180,14 +185,47 @@ class FakeLiveSyncEngine implements LiveSyncFfi {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   }) async {
     burstStartBudgets.add(budgetMs);
+    burstSends.add((permitted: sendsPermitted, epoch: sendsEpoch));
     calls.add('startIntoBurst');
-    await startSession(groups: groups, inboxRelays: inboxRelays);
+    await _start(groups: groups, inboxRelays: inboxRelays);
+  }
+
+  /// The word each [startSession], [settleBeforePause] and
+  /// [pauseSubscriptions] carried, in call order.
+  final List<({String call, bool foreground, BackgroundSendsFfi? background})>
+  words = [];
+
+  /// How many departures it was told of.
+  int departures = 0;
+
+  /// When true, [leaveFront] throws, with a hex-like detail.
+  bool failLeaveFront = false;
+
+  @override
+  void leaveFront() {
+    departures++;
+    calls.add('leaveFront');
+    if (failLeaveFront) {
+      throw Exception('boom for mls group deadbeefcafef00ddeadbeefcafef00d');
+    }
   }
 
   @override
   Future<void> startSession({
+    required List<FfiGroupSpec> groups,
+    required List<String> inboxRelays,
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) {
+    words.add((call: 'start', foreground: foreground, background: background));
+    return _start(groups: groups, inboxRelays: inboxRelays);
+  }
+
+  Future<void> _start({
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
   }) async {
@@ -285,15 +323,37 @@ class FakeLiveSyncEngine implements LiveSyncFfi {
   /// The budget each burst open was handed, in milliseconds, in call order.
   final List<BigInt> burstOpenBudgets = [];
 
+  /// What each burst open and burst maintenance was told it may send.
+  final List<({bool permitted, BigInt epoch})> burstSends = [];
+
+  /// How many burst maintenance passes were asked for, and what one throws.
+  int burstMaintenanceCalls = 0;
+  Object? burstMaintenanceThrows;
+
+  @override
+  Future<void> runBurstMaintenance({
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
+  }) async {
+    burstMaintenanceCalls++;
+    calls.add('burstMaintenance');
+    burstSends.add((permitted: sendsPermitted, epoch: sendsEpoch));
+    final error = burstMaintenanceThrows;
+    if (error != null) return Future<void>.error(error);
+  }
+
   /// What a burst open answers when it does not throw.
   BurstOpenFfi burstOpenAnswer = BurstOpenFfi.opened;
 
   @override
   Future<BurstOpenFfi> openBackgroundBurstWithin({
     required BigInt budgetMs,
+    required bool sendsPermitted,
+    required BigInt sendsEpoch,
   }) async {
     burstOpenCalls++;
     burstOpenBudgets.add(budgetMs);
+    burstSends.add((permitted: sendsPermitted, epoch: sendsEpoch));
     _paused = false;
     if (failBurstOpen) {
       throw Exception('boom for mls group deadbeefcafef00ddeadbeefcafef00d');
@@ -311,8 +371,13 @@ class FakeLiveSyncEngine implements LiveSyncFfi {
   }
 
   @override
-  Future<void> settleBeforePause() async {
+  Future<void> settleBeforePause({
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) async {
     settleCalls++;
+    words.add((call: 'settle', foreground: foreground, background: background));
+    await settleGate?.future;
     if (failSettle) {
       throw Exception('boom for mls group deadbeefcafef00ddeadbeefcafef00d');
     }
@@ -323,10 +388,15 @@ class FakeLiveSyncEngine implements LiveSyncFfi {
   // still reports as paused, which is precisely why `isPaused` cannot be read
   // as "the radio is off".
   @override
-  Future<void> pauseSubscriptions() async {
+  Future<void> pauseSubscriptions({
+    required bool foreground,
+    BackgroundSendsFfi? background,
+  }) async {
     pauseCalls++;
     calls.add('pause');
+    words.add((call: 'pause', foreground: foreground, background: background));
     _paused = true;
+    await pauseGate?.future;
     if (failPause) {
       throw Exception('boom for mls group deadbeefcafef00ddeadbeefcafef00d');
     }

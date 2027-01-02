@@ -109,7 +109,6 @@ class _CreateCountingDriver extends FakeChangeDriver {
   @override
   Future<CircleCreationOutcomeFfi> createCircle({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     required String circleType,
@@ -132,15 +131,11 @@ NostrCircleService _service(_FakeManager manager, {MockRelayService? relay}) =>
 /// The fake core's own refusal, as the service reports it — anything BUT the
 /// roster refusal, which is how a test asserts the gate let the call through.
 final Matcher _reachesTheCore = throwsA(
-  allOf(
-    isA<CircleServiceException>(),
-    isNot(isA<CircleRosterFullException>()),
-  ),
+  allOf(isA<CircleServiceException>(), isNot(isA<CircleRosterFullException>())),
 );
 
 Future<CircleCreationResult> _create(NostrCircleService service) =>
     service.createCircle(
-      identitySecretBytes: List<int>.filled(32, 7),
       memberKeyPackages: const [],
       name: 'New Circle',
       circleType: CircleType.locationSharing,
@@ -160,7 +155,8 @@ void main() {
       expect(
         manager.createCircleCalls,
         1,
-        reason: 'a roster below the bound must reach the core; the throw is '
+        reason:
+            'a roster below the bound must reach the core; the throw is '
             'the fake refusing to mint an opaque handle, not the gate',
       );
     });
@@ -179,13 +175,15 @@ void main() {
       expect(
         manager.createCircleCalls,
         0,
-        reason: 'refusing after staging would leave an MLS group and a '
+        reason:
+            'refusing after staging would leave an MLS group and a '
             'gift-wrapped Welcome behind for a circle the user never got',
       );
       expect(
         relay.methodCalls,
         isEmpty,
-        reason: 'a refusal must leave nothing on the wire. No Welcome CAN '
+        reason:
+            'a refusal must leave nothing on the wire. No Welcome CAN '
             'exist — it comes from the core result the assertion above proves '
             'was never asked for — so what this pins is the rest: a refused '
             'create opens no socket of its own, before the gate or after it',
@@ -204,38 +202,43 @@ void main() {
       expect(manager.createCircleCalls, 0);
     });
 
-    test('counts only accepted memberships, never pending invitations',
-        () async {
-      // A pending invitation publishes nothing, so it occupies no burst slot —
-      // counting it would refuse a create the coverage argument allows.
-      final manager = _FakeManager(
-        visible: [
-          ..._rows(kMaxCirclesPerAccount + 5, status: 'pending'),
-          ..._rows(1, status: 'accepted'),
-        ],
-      );
+    test(
+      'counts only accepted memberships, never pending invitations',
+      () async {
+        // A pending invitation publishes nothing, so it occupies no burst slot
+        // — counting it would refuse a create the coverage argument allows.
+        final manager = _FakeManager(
+          visible: [
+            ..._rows(kMaxCirclesPerAccount + 5, status: 'pending'),
+            ..._rows(1, status: 'accepted'),
+          ],
+        );
 
-      await expectLater(_create(_service(manager)), _reachesTheCore);
+        await expectLater(_create(_service(manager)), _reachesTheCore);
 
-      expect(manager.createCircleCalls, 1);
-    });
+        expect(manager.createCircleCalls, 1);
+      },
+    );
 
-    test('is refused when the roster cannot be read at all (fails closed)',
-        () async {
-      final manager = _FakeManager(rosterReadThrows: true);
+    test(
+      'is refused when the roster cannot be read at all (fails closed)',
+      () async {
+        final manager = _FakeManager(rosterReadThrows: true);
 
-      await expectLater(
-        _create(_service(manager)),
-        throwsA(isA<CircleServiceException>()),
-      );
+        await expectLater(
+          _create(_service(manager)),
+          throwsA(isA<CircleServiceException>()),
+        );
 
-      expect(
-        manager.createCircleCalls,
-        0,
-        reason: 'an unreadable roster is an unknown roster; growing it anyway '
-            'would make the bound advisory',
-      );
-    });
+        expect(
+          manager.createCircleCalls,
+          0,
+          reason:
+              'an unreadable roster is an unknown roster; growing it anyway '
+              'would make the bound advisory',
+        );
+      },
+    );
   });
 
   group('accepting an invitation', () {
@@ -250,24 +253,27 @@ void main() {
       expect(manager.acceptInvitationCalls, 1);
     });
 
-    test('is refused AT the bound, and the held Welcome is not ingested',
-        () async {
-      final manager = _FakeManager(
-        visible: _rows(kMaxCirclesPerAccount, status: 'accepted'),
-      );
+    test(
+      'is refused AT the bound, and the held Welcome is not ingested',
+      () async {
+        final manager = _FakeManager(
+          visible: _rows(kMaxCirclesPerAccount, status: 'accepted'),
+        );
 
-      await expectLater(
-        _service(manager).acceptInvitation(const [1, 2, 3]),
-        throwsA(isA<CircleRosterFullException>()),
-      );
+        await expectLater(
+          _service(manager).acceptInvitation(const [1, 2, 3]),
+          throwsA(isA<CircleRosterFullException>()),
+        );
 
-      expect(
-        manager.acceptInvitationCalls,
-        0,
-        reason: 'ingesting then refusing would consume the invitation, so the '
-            'user could not accept it after leaving a circle',
-      );
-    });
+        expect(
+          manager.acceptInvitationCalls,
+          0,
+          reason:
+              'ingesting then refusing would consume the invitation, so the '
+              'user could not accept it after leaving a circle',
+        );
+      },
+    );
 
     test('stays refused above the bound', () async {
       final manager = _FakeManager(
@@ -281,30 +287,34 @@ void main() {
       expect(manager.acceptInvitationCalls, 0);
     });
 
-    test('counts only accepted memberships, never pending invitations',
-        () async {
-      final manager = _FakeManager(
-        visible: [
-          ..._rows(kMaxCirclesPerAccount + 5, status: 'pending'),
-          ..._rows(1, status: 'accepted'),
-        ],
-      );
+    test(
+      'counts only accepted memberships, never pending invitations',
+      () async {
+        final manager = _FakeManager(
+          visible: [
+            ..._rows(kMaxCirclesPerAccount + 5, status: 'pending'),
+            ..._rows(1, status: 'accepted'),
+          ],
+        );
 
-      await _service(manager).acceptInvitation(const [1, 2, 3]);
+        await _service(manager).acceptInvitation(const [1, 2, 3]);
 
-      expect(manager.acceptInvitationCalls, 1);
-    });
+        expect(manager.acceptInvitationCalls, 1);
+      },
+    );
 
-    test('is refused when the roster cannot be read at all (fails closed)',
-        () async {
-      final manager = _FakeManager(rosterReadThrows: true);
+    test(
+      'is refused when the roster cannot be read at all (fails closed)',
+      () async {
+        final manager = _FakeManager(rosterReadThrows: true);
 
-      await expectLater(
-        _service(manager).acceptInvitation(const [1, 2, 3]),
-        throwsA(isA<CircleServiceException>()),
-      );
-      expect(manager.acceptInvitationCalls, 0);
-    });
+        await expectLater(
+          _service(manager).acceptInvitation(const [1, 2, 3]),
+          throwsA(isA<CircleServiceException>()),
+        );
+        expect(manager.acceptInvitationCalls, 0);
+      },
+    );
 
     test('is admitted again once the user makes room', () async {
       // The remedy the copy promises: "leave a circle, then accept this
@@ -328,7 +338,8 @@ void main() {
       expect(
         manager.acceptInvitationCalls,
         1,
-        reason: 'the held Welcome survived the refusal, so the same gift-wrap '
+        reason:
+            'the held Welcome survived the refusal, so the same gift-wrap '
             'id ingests on the retry',
       );
     });
@@ -352,7 +363,8 @@ void main() {
       expect(
         manager.acceptInvitationCalls,
         1,
-        reason: 'the second accept must not reach the core while the first '
+        reason:
+            'the second accept must not reach the core while the first '
             'still holds the last slot',
       );
 

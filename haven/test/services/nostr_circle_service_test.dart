@@ -23,12 +23,14 @@ import 'dart:typed_data';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/fake_change_driver.dart';
 import '../helpers/log_capture.dart';
 
@@ -40,24 +42,27 @@ import '../helpers/log_capture.dart';
 ///
 /// All methods throw [UnimplementedError] — they are never reached during
 /// the [NostrCircleService.initialize] path that these tests exercise.
-class _StubRelayService implements RelayService {
+class _StubRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -67,14 +72,14 @@ class _StubRelayService implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => const RelayListMaintenanceResult.failed();
 
   @override
   Future<SubscriptionHealthResult> maintainSubscriptionHealth({
     required bool foreground,
   }) async => const SubscriptionHealthResult.empty();
-
 
   @override
   Future<List<String>> fetchNip65Relays(String pubkey) =>
@@ -722,18 +727,20 @@ void main() {
       expect(keyringCalls, 0, reason: 'no open was started');
     });
 
-    test('the current handle is the open one, and none once released',
-        () async {
-      final manager = _FakeManager();
-      final service = NostrCircleService.withInjectedManager(
-        relayService: _StubRelayService(),
-        injectedManager: manager,
-      );
+    test(
+      'the current handle is the open one, and none once released',
+      () async {
+        final manager = _FakeManager();
+        final service = NostrCircleService.withInjectedManager(
+          relayService: _StubRelayService(),
+          injectedManager: manager,
+        );
 
-      expect(service.currentCircleManagerFfi, same(manager));
-      service.releaseForHandoff();
-      expect(service.currentCircleManagerFfi, isNull);
-    });
+        expect(service.currentCircleManagerFfi, same(manager));
+        service.releaseForHandoff();
+        expect(service.currentCircleManagerFfi, isNull);
+      },
+    );
 
     test('keyring initializer is called during initialize()', () async {
       var keyringCallCount = 0;
@@ -851,8 +858,7 @@ void main() {
       expect(keyringCallCount, 2);
     });
 
-    test(
-        'closeAndInvalidate latches the service: initialize() is refused '
+    test('closeAndInvalidate latches the service: initialize() is refused '
         'without ever re-opening the DB (M10 H1 wipe race)', () async {
       // The M10 logout-wipe deletes circles.db while an in-flight
       // maintenance/engine tick may still hold a reference to this service.
@@ -894,33 +900,34 @@ void main() {
       );
     });
 
-    test('a release that throws still leaves no handle behind the latch',
-        () async {
-      // A handle left in the field would be handed to the next caller,
-      // disposed, in place of the latch's refusal.
-      final manager = _ThrowingDisposeManager();
-      final service = NostrCircleService.withInjectedManager(
-        relayService: _StubRelayService(),
-        injectedManager: manager,
-      );
-
-      await expectLater(service.closeAndInvalidate(), throwsStateError);
-      expect(manager.disposeCalls, 1, reason: 'premise: the release threw');
-      CircleManagerFfi? handed;
-      try {
-        handed = await service.getCircleManagerFfi();
-      } on Object catch (_) {
-        // The latch's refusal.
-      }
-      expect(
-        handed,
-        isNull,
-        reason: 'the disposed handle was handed out after the logout',
-      );
-    });
-
     test(
-        'closeAndInvalidate DISPOSES the manager handle, releasing the '
+      'a release that throws still leaves no handle behind the latch',
+      () async {
+        // A handle left in the field would be handed to the next caller,
+        // disposed, in place of the latch's refusal.
+        final manager = _ThrowingDisposeManager();
+        final service = NostrCircleService.withInjectedManager(
+          relayService: _StubRelayService(),
+          injectedManager: manager,
+        );
+
+        await expectLater(service.closeAndInvalidate(), throwsStateError);
+        expect(manager.disposeCalls, 1, reason: 'premise: the release threw');
+        CircleManagerFfi? handed;
+        try {
+          handed = await service.getCircleManagerFfi();
+        } on Object catch (_) {
+          // The latch's refusal.
+        }
+        expect(
+          handed,
+          isNull,
+          reason: 'the disposed handle was handed out after the logout',
+        );
+      },
+    );
+
+    test('closeAndInvalidate DISPOSES the manager handle, releasing the '
         'Rule-14 session slot deterministically', () async {
       // The handle owns this DB's `LiveSessionGuard`; Rust releases it on
       // `Drop`, which for a flutter_rust_bridge `RustOpaque` happens only when
@@ -952,8 +959,7 @@ void main() {
       expect(manager.disposed, isTrue);
     });
 
-    test(
-        'the _wiped latch is enforced through _ensureInitialized (getters '
+    test('the _wiped latch is enforced through _ensureInitialized (getters '
         'cannot re-open a wiped service either)', () async {
       // The latch guards initialize(); every data-path method funnels through
       // _ensureInitialized() -> initialize(). Verify a representative such
@@ -990,8 +996,7 @@ void main() {
       );
     });
 
-    test(
-        'wipeAllMlsState surfaces a generic CircleServiceException on failure '
+    test('wipeAllMlsState surfaces a generic CircleServiceException on failure '
         '(no internal detail leak)', () async {
       // wipeAllMlsState() resolves the data dir then calls the FFI wipe. In a
       // unit test the throwing data-dir provider fails before the FFI is
@@ -1014,8 +1019,7 @@ void main() {
       }
     });
 
-    test(
-        'wipeAllMlsState does NOT latch the service — a later initialize() is '
+    test('wipeAllMlsState does NOT latch the service — a later initialize() is '
         'still allowed (unlike closeAndInvalidate)', () async {
       // wipeAllMlsState() is a lower-level primitive than closeAndInvalidate():
       // it releases the handle + deletes the DB, but deliberately does NOT set
@@ -1053,14 +1057,14 @@ void main() {
       expect(
         keyringCallCount,
         2,
-        reason: 'wipeAllMlsState must not latch _wiped; the subsequent '
+        reason:
+            'wipeAllMlsState must not latch _wiped; the subsequent '
             'initialize() must run the keyring again rather than short-'
             'circuiting on the wiped guard',
       );
     });
 
-    test(
-        'acknowledgeStorageReset surfaces a generic CircleServiceException on '
+    test('acknowledgeStorageReset surfaces a generic CircleServiceException on '
         'failure (no internal detail leak)', () async {
       final dataDir = _ThrowingDataDirectoryProvider();
       final service = NostrCircleService(
@@ -1079,8 +1083,7 @@ void main() {
       }
     });
 
-    test(
-        'closeAndInvalidate DRAINS an in-flight initialization before '
+    test('closeAndInvalidate DRAINS an in-flight initialization before '
         'returning (M10 H1 in-flight-open race)', () async {
       // The dangerous window: an initialize() suspended at its awaited DB open
       // at the instant logout latches the service. If closeAndInvalidate()
@@ -1115,13 +1118,15 @@ void main() {
 
       // Latch + drain. Must NOT complete while the init is still suspended.
       var closed = false;
-      final closeFuture =
-          service.closeAndInvalidate().then((_) => closed = true);
+      final closeFuture = service.closeAndInvalidate().then(
+        (_) => closed = true,
+      );
       await Future<void>.delayed(Duration.zero);
       expect(
         closed,
         isFalse,
-        reason: 'closeAndInvalidate must block on the in-flight init, not '
+        reason:
+            'closeAndInvalidate must block on the in-flight init, not '
             'return while a suspended open could still create on-disk state',
       );
 
@@ -1159,8 +1164,7 @@ void main() {
       await expectLater(
         service.pruneProcessedGiftWraps(),
         throwsA(anything),
-        reason:
-            'pruneProcessedGiftWraps must throw when initialization fails',
+        reason: 'pruneProcessedGiftWraps must throw when initialization fails',
       );
     });
   });
@@ -1187,38 +1191,40 @@ void _recoveryTests() {
   );
 
   group('the recovery read', () {
-    test('maps every cause by variant, worst first, and nothing to null',
-        () async {
-      final driver = FakeChangeDriver();
-      final service = NostrCircleService.withInjectedManager(
-        relayService: _StubRelayService(),
-        injectedManager: _LeaveManager(),
-        changeDriver: driver,
-      );
-      final read = <CircleRecoveryCause?>[];
-      for (final cause in RecoveryCauseFfi.values) {
-        driver.recovery = cause;
-        read.add(await service.circleRecovery(circle));
-      }
-      // Index for index: the core's worst-first order is kept, and each
-      // variant lands on its own Dart cause.
-      expect(
-        read.map((c) => c!.name),
-        RecoveryCauseFfi.values.map((c) => c.name),
-      );
-      expect(
-        CircleRecoveryCause.values,
-        hasLength(RecoveryCauseFfi.values.length),
-      );
-      driver.recovery = null;
-      expect(await service.circleRecovery(circle), isNull);
-      expect(driver.groupIds, everyElement(groupId));
-      expect(
-        driver.foregrounds,
-        everyElement(isFalse),
-        reason: 'the injected-manager service is never the app in front',
-      );
-    });
+    test(
+      'maps every cause by variant, worst first, and nothing to null',
+      () async {
+        final driver = FakeChangeDriver();
+        final service = NostrCircleService.withInjectedManager(
+          relayService: _StubRelayService(),
+          injectedManager: _LeaveManager(),
+          changeDriver: driver,
+        );
+        final read = <CircleRecoveryCause?>[];
+        for (final cause in RecoveryCauseFfi.values) {
+          driver.recovery = cause;
+          read.add(await service.circleRecovery(circle));
+        }
+        // Index for index: the core's worst-first order is kept, and each
+        // variant lands on its own Dart cause.
+        expect(
+          read.map((c) => c!.name),
+          RecoveryCauseFfi.values.map((c) => c.name),
+        );
+        expect(
+          CircleRecoveryCause.values,
+          hasLength(RecoveryCauseFfi.values.length),
+        );
+        driver.recovery = null;
+        expect(await service.circleRecovery(circle), isNull);
+        expect(driver.groupIds, everyElement(groupId));
+        expect(
+          driver.foregrounds,
+          everyElement(isFalse),
+          reason: 'the injected-manager service is never the app in front',
+        );
+      },
+    );
 
     test('a failed read throws fixed text and logs only its type', () async {
       final capture = LogCapture.install();
@@ -1285,7 +1291,9 @@ class _RemovalManager implements CircleManagerFfi {
   List<int>? askedFor;
 
   @override
-  List<String> unmadeRemovalMembers({required List<int> mlsGroupId}) {
+  Future<List<String>> unmadeRemovalMembers({
+    required List<int> mlsGroupId,
+  }) async {
     askedFor = mlsGroupId;
     final failure = error;
     if (failure != null) Error.throwWithStackTrace(failure, StackTrace.current);
@@ -1349,7 +1357,6 @@ void _publishResolutionTests() {
       List<KeyPackageData> invited = const [],
       List<String>? relays,
     }) => service.createCircle(
-      identitySecretBytes: List<int>.filled(32, 7),
       memberKeyPackages: invited,
       name: 'Founded',
       circleType: CircleType.locationSharing,
@@ -1384,20 +1391,14 @@ void _publishResolutionTests() {
         isEmpty,
         reason: 'empty is the request for Rust to pick from the location pool',
       );
-      expect(
-        t.driver.created?.members.map((m) => m.inboxRelays).toList(),
-        [
-          ['wss://inbox-a.example'],
-          ['wss://inbox-b.example'],
-        ],
-      );
-      expect(
-        t.driver.created?.members.map((m) => m.nip65Relays).toList(),
-        [
-          ['wss://nip65-a.example'],
-          <String>[],
-        ],
-      );
+      expect(t.driver.created?.members.map((m) => m.inboxRelays).toList(), [
+        ['wss://inbox-a.example'],
+        ['wss://inbox-b.example'],
+      ]);
+      expect(t.driver.created?.members.map((m) => m.nip65Relays).toList(), [
+        ['wss://nip65-a.example'],
+        <String>[],
+      ]);
       expect(
         t.driver.created?.members.map((m) => m.nip65WriteRelays).toList(),
         [
@@ -1440,11 +1441,15 @@ void _publishResolutionTests() {
         'Welcome counts, the owed invitees named by npub', () async {
       final t = build();
       t.driver.creation = CircleCreationOutcomeFfi(
-        circle: _circleWithRelays(const [8, 8], const ['wss://c.example'])
-            .circle,
+        circle: _circleWithRelays(
+          const [8, 8],
+          const ['wss://c.example'],
+        ).circle,
         welcomesSent: 1,
         welcomesTotal: 2,
         unsentRecipients: ['bb' * 32],
+        reinviteOwed: false,
+        welcomeTooLarge: false,
       );
 
       final result = await create(
@@ -1475,14 +1480,16 @@ void _publishResolutionTests() {
       expect(t.driver.created?.circleType, 'location_sharing');
     });
 
-    test('a create claims the foreground only when the app is resumed',
-        () async {
-      // The injected-manager service is the background isolate's: never in
-      // front, so it never asks the core to create.
-      final t = build();
-      await create(t.service);
-      expect(t.driver.foregrounds, [false]);
-    });
+    test(
+      'a create claims the foreground only when the app is resumed',
+      () async {
+        // The injected-manager service is the background isolate's: never in
+        // front, so it never asks the core to create.
+        final t = build();
+        await create(t.service);
+        expect(t.driver.foregrounds, [false]);
+      },
+    );
 
     group('a change the user asked for', () {
       // The core grants a foreground drive only to a live plane already
@@ -1491,7 +1498,6 @@ void _publishResolutionTests() {
       // the promise.
       final asks = <String, Future<Object?> Function(NostrCircleService)>{
         'createCircle': create,
-        'leave': (s) => s.leaveCircle(mlsGroupId: groupId),
         'removeMembers': (s) =>
             s.removeMember(mlsGroupId: groupId, memberPubkeyHex: 'aa' * 32),
         'addMembers': (s) => s.addMember(
@@ -1553,12 +1559,42 @@ void _publishResolutionTests() {
             settle: () async => settles++,
           );
 
-          await entry
-              .value(service)
-              .then<void>((_) {}, onError: (Object _) {});
+          await entry.value(service).then<void>((_) {}, onError: (Object _) {});
 
           expect(settles, 0);
           expect(driver.foregrounds, [false]);
+        });
+      }
+
+      // The one change asked at once: the core takes a press of Leave
+      // whatever the claim says, and one still waiting would be lost with the
+      // process.
+      for (final front in [true, false]) {
+        test('leave reaches the driver at once, in front of the user or not '
+            '(in front: $front), however long the session takes to settle its '
+            'claim', () async {
+          final driver = FakeChangeDriver();
+          var settles = 0;
+          final service = inFront(
+            driver,
+            front: () => front,
+            settle: () {
+              settles++;
+              return Completer<void>().future;
+            },
+          );
+
+          LeaveDelivery? answered;
+          unawaited(
+            service
+                .leaveCircle(mlsGroupId: groupId)
+                .then((delivery) => answered = delivery),
+          );
+          await pumpEventQueue();
+
+          expect(driver.calls, ['leave']);
+          expect(settles, 0);
+          expect(answered, LeaveDelivery.leaving);
         });
       }
 
@@ -1617,10 +1653,11 @@ void _publishResolutionTests() {
           welcomesSent: 0,
           welcomesTotal: 1,
           unsentRecipients: ['cd' * 32],
+          reinviteOwed: false,
+          welcomeTooLarge: false,
         );
         await expectLater(
           t.service.createCircle(
-            identitySecretBytes: List<int>.filled(32, 7),
             memberKeyPackages: [
               KeyPackageData(
                 pubkey: 'npub1planted',
@@ -1642,7 +1679,8 @@ void _publishResolutionTests() {
                 isA<CircleInviteesUnreachableException>(),
               RefusalFfi.noLocationRelay =>
                 isA<CircleNoLocationRelayException>(),
-              RefusalFfi.circleFull => isA<CircleFullException>(),
+              // A circle being made has no size to run out of, so this one is
+              // told as any failed create.
               _ =>
                 isA<CircleServiceException>()
                     .having(
@@ -1766,10 +1804,9 @@ void _publishResolutionTests() {
         verdict: verdict,
         replayed: [unrecoverable(groupId)],
         errored: false,
+        changeNewlyAccepted: false,
       );
-      t.driver.ingests = [
-        for (final v in ReceiveVerdictFfi.values) answer(v),
-      ];
+      t.driver.ingests = [for (final v in ReceiveVerdictFfi.values) answer(v)];
 
       final held = <ReceiveVerdictFfi, bool>{};
       for (final v in ReceiveVerdictFfi.values) {
@@ -1782,7 +1819,6 @@ void _publishResolutionTests() {
         ReceiveVerdictFfi.applied: false,
         ReceiveVerdictFfi.deferred_: true,
         ReceiveVerdictFfi.noEvidence: false,
-        ReceiveVerdictFfi.stranded: false,
       });
       expect(t.driver.foregrounds, everyElement(isFalse));
     });
@@ -1795,6 +1831,7 @@ void _publishResolutionTests() {
             verdict: ReceiveVerdictFfi.applied,
             replayed: [unrecoverable(groupId)],
             errored: true,
+            changeNewlyAccepted: false,
           ),
         ];
 
@@ -1805,24 +1842,26 @@ void _publishResolutionTests() {
         ..assertNoNeedles([_hexOf(groupId), 'ef' * 32]);
     });
 
-    test('an ingest the driver answers with an error fails with fixed text',
-        () async {
-      final capture = LogCapture.install();
-      final t = build()
-        ..driver.throws = 'mls group ${_hexOf(groupId)} at wss://x refused';
+    test(
+      'an ingest the driver answers with an error fails with fixed text',
+      () async {
+        final capture = LogCapture.install();
+        final t = build()
+          ..driver.throws = 'mls group ${_hexOf(groupId)} at wss://x refused';
 
-      await expectLater(
-        t.service.ingestEvent(eventJson: '{"id":"e"}'),
-        throwsA(
-          isA<CircleServiceException>().having(
-            (e) => e.message,
-            'message',
-            'Failed to decrypt location',
+        await expectLater(
+          t.service.ingestEvent(eventJson: '{"id":"e"}'),
+          throwsA(
+            isA<CircleServiceException>().having(
+              (e) => e.message,
+              'message',
+              'Failed to decrypt location',
+            ),
           ),
-        ),
-      );
-      capture.assertNoNeedles([_hexOf(groupId), 'wss://x']);
-    });
+        );
+        capture.assertNoNeedles([_hexOf(groupId), 'wss://x']);
+      },
+    );
 
     test("a seal is the driver's seal: sealed, held or refused by its typed "
         'fields, its replay converted', () async {
@@ -1832,6 +1871,7 @@ void _publishResolutionTests() {
         sealed: sealed,
         replayed: [unrecoverable(groupId)],
         errored: false,
+        changeNewlyAccepted: false,
       );
       final made = await t.service.sealLocation(
         mlsGroupId: groupId,
@@ -1846,12 +1886,13 @@ void _publishResolutionTests() {
       // Every hold, a routing collision included, is a hold: nothing sealed,
       // and every plane treats it as a deferral.
       for (final cause in SendHeldFfi.values.where(
-        (cause) => cause != SendHeldFfi.nothing,
+        (cause) => cause != SendHeldFfi.nothing && cause != SendHeldFfi.stopped,
       )) {
         t.driver.sealOutcome = SealOutcomeFfi(
           heldBy: cause,
           replayed: const [],
           errored: false,
+          changeNewlyAccepted: false,
         );
         final held = await t.service.sealLocation(
           mlsGroupId: groupId,
@@ -1861,10 +1902,27 @@ void _publishResolutionTests() {
         expect(held, isA<LocationSendHeld>(), reason: cause.name);
       }
 
+      // An end of the background's sends is no hold: nothing holds the circle.
+      t.driver.sealOutcome = const SealOutcomeFfi(
+        heldBy: SendHeldFfi.stopped,
+        replayed: [],
+        errored: false,
+        changeNewlyAccepted: false,
+      );
+      expect(
+        await t.service.sealLocation(
+          mlsGroupId: groupId,
+          latitude: 1,
+          longitude: 2,
+        ),
+        isA<LocationSendStopped>(),
+      );
+
       t.driver.sealOutcome = const SealOutcomeFfi(
         refusal: RefusalFfi.leaveInProgress,
         replayed: [],
         errored: false,
+        changeNewlyAccepted: false,
       );
       final refused = await t.service.sealLocation(
         mlsGroupId: groupId,
@@ -1883,6 +1941,7 @@ void _publishResolutionTests() {
           heldBy: SendHeldFfi.awaitingRelays,
           replayed: [],
           errored: true,
+          changeNewlyAccepted: false,
         );
       await t.service.sealLocation(
         mlsGroupId: groupId,
@@ -1892,11 +1951,7 @@ void _publishResolutionTests() {
       t.driver.throws = 'mls group ${_hexOf(groupId)} at wss://x refused';
 
       await expectLater(
-        t.service.sealLocation(
-          mlsGroupId: groupId,
-          latitude: 1,
-          longitude: 2,
-        ),
+        t.service.sealLocation(mlsGroupId: groupId, latitude: 1, longitude: 2),
         throwsA(
           isA<CircleServiceException>().having(
             (e) => e.message,
@@ -1937,19 +1992,20 @@ void _publishResolutionTests() {
     });
 
     test('every leave status maps to the delivery it means', () {
-      expect({for (final s in LeaveStatusFfi.values) s: leaveDeliveryOf(s)}, {
-        LeaveStatusFfi.completed: LeaveDelivery.left,
-        // The circle is not on this device: nothing of it is left to leave.
-        LeaveStatusFfi.circleNotFound: LeaveDelivery.left,
-        // The intent stands, and the next wake carries it on.
-        LeaveStatusFfi.proposed: LeaveDelivery.leaving,
-        LeaveStatusFfi.pending: LeaveDelivery.leaving,
-        LeaveStatusFfi.foregroundOnly: LeaveDelivery.leaving,
-        LeaveStatusFfi.engineHeld: LeaveDelivery.leaving,
-        // Refused for good, the intent ended.
-        LeaveStatusFfi.adminMustStepDown: LeaveDelivery.notMade,
-        LeaveStatusFfi.notLeaving: LeaveDelivery.notMade,
-      });
+      expect(
+        {for (final s in LeaveStatusFfi.values) s: leaveDeliveryOf(s)},
+        {
+          LeaveStatusFfi.completed: LeaveDelivery.left,
+          // The leave stands, and the next wake carries it on.
+          LeaveStatusFfi.proposed: LeaveDelivery.leaving,
+          LeaveStatusFfi.pending: LeaveDelivery.leaving,
+          LeaveStatusFfi.foregroundOnly: LeaveDelivery.leaving,
+          LeaveStatusFfi.engineHeld: LeaveDelivery.leaving,
+          LeaveStatusFfi.adminMustStepDown: LeaveDelivery.leaving,
+          LeaveStatusFfi.circleNotFound: LeaveDelivery.leaving,
+          LeaveStatusFfi.notLeaving: LeaveDelivery.notMade,
+        },
+      );
     });
 
     test('a leave the driver answers with an error fails with fixed text, and '
@@ -1970,7 +2026,10 @@ void _publishResolutionTests() {
       );
       t.driver
         ..throws = null
-        ..leaveOutcome = const LeaveOutcomeFfi(status: LeaveStatusFfi.proposed)
+        ..leaveOutcome = const LeaveOutcomeFfi(
+          status: LeaveStatusFfi.proposed,
+          changeNewlyAccepted: false,
+        )
         ..repair = const RepairOutcomeFfi(
           kind: RepairKindFfi.refused,
           refusal: RefusalFfi.foregroundOnly,
@@ -1992,7 +2051,10 @@ void _publishResolutionTests() {
       final capture = LogCapture.install();
       final t = build();
       for (final status in LeaveStatusFfi.values) {
-        t.driver.leaveOutcome = LeaveOutcomeFfi(status: status);
+        t.driver.leaveOutcome = LeaveOutcomeFfi(
+          status: status,
+          changeNewlyAccepted: false,
+        );
         await t.service.leaveCircle(mlsGroupId: groupId);
       }
 
@@ -2005,8 +2067,7 @@ void _publishResolutionTests() {
       );
     });
 
-    test('a repair maps each kind it can answer, none awaiting as made',
-        () async {
+    test('a repair maps each kind it can answer, and none as made', () async {
       final t = build();
       Future<EpochRepairResult> repairWith(RepairOutcomeFfi outcome) {
         t.driver.repair = outcome;
@@ -2017,22 +2078,8 @@ void _publishResolutionTests() {
       }
 
       expect(
-        await repairWith(
-          RepairOutcomeFfi(
-            kind: RepairKindFfi.rotated,
-            rotated: evolutionOutcome(PublishStatusFfi.confirmed),
-          ),
-        ),
-        isA<EpochRepairApplied>(),
-      );
-      expect(
-        await repairWith(
-          RepairOutcomeFfi(
-            kind: RepairKindFfi.rotated,
-            rotated: evolutionOutcome(PublishStatusFfi.unresolved),
-          ),
-        ),
-        isA<EpochRepairAwaitingRelays>(),
+        await repairWith(const RepairOutcomeFfi(kind: RepairKindFfi.scheduled)),
+        isA<EpochRepairScheduled>(),
       );
       expect(
         await repairWith(
@@ -2057,16 +2104,13 @@ void _publishResolutionTests() {
         await repairWith(const RepairOutcomeFfi(kind: RepairKindFfi.deferred_)),
         isA<EpochRepairDeferred>(),
       );
-      for (final notMade in [
+      for (final notMade in const [
         RepairOutcomeFfi(
-          kind: RepairKindFfi.rotated,
-          rotated: evolutionOutcome(PublishStatusFfi.rolledBack),
-        ),
-        const RepairOutcomeFfi(
           kind: RepairKindFfi.refused,
           refusal: RefusalFfi.foregroundOnly,
         ),
-        const RepairOutcomeFfi(kind: RepairKindFfi.rotated),
+        // MDK refused to schedule it, and says no more.
+        RepairOutcomeFfi(kind: RepairKindFfi.refused),
       ]) {
         await expectLater(
           repairWith(notMade),
@@ -2127,19 +2171,19 @@ CircleWithMembersFfi _circleWithRelays(
   List<int> groupId,
   List<String> relays,
 ) => CircleWithMembersFfi(
-      circle: CircleFfi(
-        mlsGroupId: Uint8List.fromList(groupId),
-        nostrGroupId: Uint8List.fromList(groupId),
-        displayName: 'Fixture',
-        circleType: 'location_sharing',
-        relays: relays,
-        createdAt: 0,
-        updatedAt: 0,
-      ),
-      membershipStatus: 'accepted',
-      members: const [],
-      engineState: CircleEngineStateFfi.live,
-    );
+  circle: CircleFfi(
+    mlsGroupId: Uint8List.fromList(groupId),
+    nostrGroupId: Uint8List.fromList(groupId),
+    displayName: 'Fixture',
+    circleType: 'location_sharing',
+    relays: relays,
+    createdAt: 0,
+    updatedAt: 0,
+  ),
+  membershipStatus: 'accepted',
+  members: const [],
+  engineState: CircleEngineStateFfi.live,
+);
 
 void _handoffTests() {
   group('releaseForHandoff', () {
@@ -2271,7 +2315,8 @@ void _handoffTests() {
       expect(
         h.keyringCalls,
         isEmpty,
-        reason: 'the refusal must precede every step of the open — reaching '
+        reason:
+            'the refusal must precede every step of the open — reaching '
             'the keyring means the gate is downstream of work that can '
             'succeed, and a successful open is exactly what re-takes the guard',
       );
@@ -2616,10 +2661,9 @@ void _handoffTests() {
 /// only actor left is this one — and only when the handover has ESTABLISHED
 /// that the service is not the holder.
 ///
-/// The open itself cannot succeed here (`CircleManagerFfi.newInstance` needs
-/// the Rust bridge and throws a `StateError` without it), which is exactly the
-/// failing open these seams hang off. Open ATTEMPTS are counted through the
-/// identity-secret provider, which `withFreshSecret` calls once per open.
+/// Every open fails here, with the bridge's typed answer: it is thrown by the
+/// identity-secret provider, which `withFreshSecret` calls once per open
+/// inside the same `try`, so open ATTEMPTS are counted there too.
 void _orphanedGuardRecoveryTests() {
   /// One `initialize()` against a scripted set of seams.
   ///
@@ -2630,6 +2674,7 @@ void _orphanedGuardRecoveryTests() {
     bool guardHeld = true,
     bool guardReadThrows = false,
     bool forceReleaseThrows = false,
+    OpenFailureKindFfi failure = OpenFailureKindFfi.sessionHeld,
     ForceReleaseOutcomeFfi releaseOutcome = ForceReleaseOutcomeFfi.drained,
   }) async {
     var opens = 0;
@@ -2643,8 +2688,7 @@ void _orphanedGuardRecoveryTests() {
       keyringInitializer: () async {},
       identitySecretBytesProvider: () async {
         opens++;
-        // A fresh buffer per call: `withFreshSecret` scrubs what it is given.
-        return List<int>.filled(32, 7);
+        throw OpenFailureFfi(kind: failure);
       },
       sessionHandover: handover == null
           ? null
@@ -2686,7 +2730,8 @@ void _orphanedGuardRecoveryTests() {
       expect(
         r.opens,
         2,
-        reason: 'exactly one retry — the release is worthless without an open '
+        reason:
+            'exactly one retry — the release is worthless without an open '
             'to use it, and a second retry would just re-stop the engine',
       );
     });
@@ -2730,8 +2775,7 @@ void _orphanedGuardRecoveryTests() {
       expect(r.opens, 1, reason: 'nothing changed, so a retry is a guess');
     });
 
-    test('a registry that cannot answer is not read as a held guard',
-        () async {
+    test('a registry that cannot answer is not read as a held guard', () async {
       // Fail closed in BOTH directions: an unanswerable query must not trigger
       // the destructive call either.
       final r = await run(
@@ -2741,6 +2785,23 @@ void _orphanedGuardRecoveryTests() {
       expect(r.forceReleases, 0);
       expect(r.opens, 1);
     });
+  });
+
+  test('an open that failed for any other cause starts no recovery: nobody '
+      'is asked to let go, and nothing is released', () async {
+    for (final failure in OpenFailureKindFfi.values) {
+      if (failure == OpenFailureKindFfi.sessionHeld) continue;
+      for (final handover in [
+        HandoverOutcome.released,
+        HandoverOutcome.timedOut,
+      ]) {
+        final r = await run(handover: handover, failure: failure);
+        expect(r.handovers, 0, reason: failure.name);
+        expect(r.guardReads, 0, reason: failure.name);
+        expect(r.forceReleases, 0, reason: failure.name);
+        expect(r.opens, 1, reason: failure.name);
+      }
+    }
   });
 
   group('the handover already settled it', () {
@@ -2766,12 +2827,14 @@ void _orphanedGuardRecoveryTests() {
       expect(r.opens, 1);
     });
 
-    test('a failed stop leaves the service state unknown, so nothing fires',
-        () async {
-      final r = await run(handover: HandoverOutcome.stopFailed);
-      expect(r.forceReleases, 0);
-      expect(r.opens, 1);
-    });
+    test(
+      'a failed stop leaves the service state unknown, so nothing fires',
+      () async {
+        final r = await run(handover: HandoverOutcome.stopFailed);
+        expect(r.forceReleases, 0);
+        expect(r.opens, 1);
+      },
+    );
 
     test('a notHeld handover never force-releases', () async {
       // `notHeld` IS the handover reporting a free guard. Every realizable
@@ -2784,7 +2847,8 @@ void _orphanedGuardRecoveryTests() {
       expect(
         r.guardReads,
         0,
-        reason: 'a verdict that is not eligible must not even reach the '
+        reason:
+            'a verdict that is not eligible must not even reach the '
             're-read, let alone the lever',
       );
       expect(r.opens, 1, reason: 'the original failure is surfaced');
@@ -2816,7 +2880,6 @@ void _orphanedGuardRecoveryTests() {
   });
 }
 
-
 /// The rejoin consent and the disbanded leave, at the FFI boundary: classified
 /// by typed fields only, and failing with fixed text (Rules 8 and 15).
 void _rejoinAndDisbandTests() {
@@ -2839,7 +2902,11 @@ void _rejoinAndDisbandTests() {
     test("an offer is shown with the held circle's own name, and its token "
         'is handed back unchanged', () async {
       final manager = _RejoinManager()
-        ..offers = RejoinOffersOutcomeFfi(offers: [offerFfi(const [3, 3])])
+        ..offers = RejoinOffersOutcomeFfi(
+          offers: [
+            offerFfi(const [3, 3]),
+          ],
+        )
         ..confirm = AcceptInvitationOutcomeFfi(
           joined: _circleWithRelays(groupId, const ['wss://c.example']),
         );
@@ -2856,24 +2923,27 @@ void _rejoinAndDisbandTests() {
       expect(manager.askedWrap, wrapId);
     });
 
-    test('a circle the engine reports disbanded is read as disbanded',
-        () async {
-      final manager = _RejoinManager()
-        ..visible = [
-          CircleWithMembersFfi(
-            circle: _circleWithRelays(groupId, const ['wss://c.example'])
-                .circle,
-            membershipStatus: 'accepted',
-            members: const [],
-            engineState: CircleEngineStateFfi.disbanded,
-          ),
-        ];
+    test(
+      'a circle the engine reports disbanded is read as disbanded',
+      () async {
+        final manager = _RejoinManager()
+          ..visible = [
+            CircleWithMembersFfi(
+              circle: _circleWithRelays(groupId, const [
+                'wss://c.example',
+              ]).circle,
+              membershipStatus: 'accepted',
+              members: const [],
+              engineState: CircleEngineStateFfi.disbanded,
+            ),
+          ];
 
-      final circles = await serviceOver(manager).getVisibleCircles();
+        final circles = await serviceOver(manager).getVisibleCircles();
 
-      expect(circles.single.isDisbanded, isTrue);
-      expect(circles.single.isQuarantined, isFalse);
-    });
+        expect(circles.single.isDisbanded, isTrue);
+        expect(circles.single.isQuarantined, isFalse);
+      },
+    );
 
     test('every engine state the core reports is read as itself', () async {
       // MDK's halt is persisted and read on every circle read: the circle
@@ -2882,8 +2952,9 @@ void _rejoinAndDisbandTests() {
         final manager = _RejoinManager()
           ..visible = [
             CircleWithMembersFfi(
-              circle: _circleWithRelays(groupId, const ['wss://c.example'])
-                  .circle,
+              circle: _circleWithRelays(groupId, const [
+                'wss://c.example',
+              ]).circle,
               membershipStatus: 'accepted',
               members: const [],
               engineState: state,
@@ -2933,16 +3004,12 @@ void _rejoinAndDisbandTests() {
       );
     });
 
-    test('a decline declines through the core, and the disbanded leave '
-        "deletes this device's copy through the core", () async {
+    test('a decline declines through the core', () async {
       final manager = _RejoinManager();
       final service = serviceOver(manager);
 
       await service.declineGroupRejoin(wrapId);
       expect(manager.declinedWrap, wrapId);
-
-      await service.leaveDisbandedCircle(mlsGroupId: groupId);
-      expect(manager.completedLeave, groupId);
     });
 
     test('an engine error on any of them fails with fixed text, and no log '
@@ -2974,10 +3041,6 @@ void _rejoinAndDisbandTests() {
       await expectLater(
         service.declineGroupRejoin(wrapId),
         fixed('Failed to decline invitation'),
-      );
-      await expectLater(
-        service.leaveDisbandedCircle(mlsGroupId: groupId),
-        fixed('Failed to leave circle'),
       );
       capture.assertNoNeedles([
         _hexOf(groupId),
@@ -3099,7 +3162,6 @@ class _RejoinManager implements CircleManagerFfi {
   List<int>? askedWrap;
   List<int>? confirmedToken;
   List<int>? declinedWrap;
-  List<int>? completedLeave;
 
   static final planted = StateError(
     'group ${'09' * 3} welcomer ${'ab' * 32} at wss://planted.example',
@@ -3143,12 +3205,6 @@ class _RejoinManager implements CircleManagerFfi {
   Future<void> declineGroupRejoin({required List<int> giftWrapId}) async {
     if (throws) throw planted;
     declinedWrap = giftWrapId.toList();
-  }
-
-  @override
-  Future<void> completeLeave({required List<int> mlsGroupId}) async {
-    if (throws) throw planted;
-    completedLeave = mlsGroupId.toList();
   }
 
   @override

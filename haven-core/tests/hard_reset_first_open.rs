@@ -15,6 +15,7 @@
 mod helpers;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use haven_core::avatar::{process_own_avatar, StagedPicture};
 use haven_core::circle::{CircleManager, CircleStorage, CIRCLES_DB_FILENAME};
@@ -25,7 +26,8 @@ use haven_core::storage_reset::{
     storage_reset_acknowledged, storage_reset_prefs_cleared, storage_reset_prefs_owed,
     STORAGE_RESET_NOTICE_MARKER, STORAGE_RESET_PREFS_MARKER,
 };
-use nostr::{Keys, Metadata};
+use nostr::prelude::{Keys, Kind, Metadata, RelayUrl, Tag};
+use nostr_sdk::authenticator::Authenticator as _;
 use tempfile::TempDir;
 
 use helpers::{assert_no_needles, capture_haven_log, capture_haven_log_here, haven_core_lines};
@@ -121,7 +123,7 @@ async fn the_migrated_build_never_opens_a_pre_migration_store() {
     let keys = Keys::generate();
 
     // Garbage in every old file: an opener that touched one would fail here.
-    let manager = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX))
+    let manager = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX), Arc::default())
         .expect("the first open of a migrated install succeeds on fresh stores");
 
     assert!(
@@ -144,11 +146,7 @@ async fn the_migrated_build_never_opens_a_pre_migration_store() {
         "the fresh MLS store is keyed under the new keyring id"
     );
     assert!(
-        manager
-            .get_circles()
-            .await
-            .expect("read circles")
-            .is_empty(),
+        manager.get_circles().expect("read circles").is_empty(),
         "a fresh schema: nothing survives the reset"
     );
     assert!(
@@ -160,13 +158,14 @@ async fn the_migrated_build_never_opens_a_pre_migration_store() {
     // The second open finds nothing old: it deletes nothing, keeps the notice
     // owed until the user acknowledges it, and reopens the SAME fresh stores.
     drop(manager);
-    let reopened = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX))
+    let reopened = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX), Arc::default())
         .expect("a second open reuses the fresh stores");
     assert!(!reopened.storage_reset_acknowledged());
     acknowledge_storage_reset(dir.path()).expect("acknowledge");
     assert!(reopened.storage_reset_acknowledged());
     drop(reopened);
-    CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX)).expect("third open");
+    CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX), Arc::default())
+        .expect("third open");
     assert!(
         storage_reset_acknowledged(dir.path()),
         "an open after the acknowledgement finds nothing to reset and owes no notice"
@@ -174,7 +173,8 @@ async fn the_migrated_build_never_opens_a_pre_migration_store() {
 }
 
 /// The production open hands out a NIP-42 signer under the identity it was
-/// opened with, and that signer signs the answer to a challenge and nothing
+/// opened with. Its one act is the answer to a challenge, and whatever text a
+/// relay sends as the challenge, what is signed is that answer and nothing
 /// else.
 #[tokio::test]
 async fn the_production_open_holds_a_nip42_signer_for_its_own_identity() {
@@ -182,23 +182,38 @@ async fn the_production_open_holds_a_nip42_signer_for_its_own_identity() {
     install_fake_keyring();
     let dir = TempDir::new().expect("temp dir");
     let keys = Keys::generate();
-    let manager = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX)).expect("open");
+    let manager =
+        CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX), Arc::default()).expect("open");
     let signer = manager.nip42_signer();
 
-    assert_eq!(signer.public_key(), keys.public_key());
-    let relay = nostr::RelayUrl::parse("wss://relay.example.com").expect("a relay url");
-    let answer = nostr::EventBuilder::auth("challenge", relay)
-        .sign(&*signer)
-        .await
-        .expect("the answer signs");
-    assert!(answer.verify().is_ok() && answer.pubkey == keys.public_key());
     assert!(
-        nostr::EventBuilder::text_note("not an answer")
-            .sign(&*signer)
-            .await
-            .is_err(),
-        "the identity's NIP-42 signer signed something else"
+        signer.public_key() == keys.public_key(),
+        "the signer is not the account's"
     );
+    let relay = RelayUrl::parse("wss://relay.example.com").expect("a relay url");
+    for challenge in [
+        "challenge",
+        r#"{"kind":1,"content":"sign this note","tags":[]}"#,
+    ] {
+        let answer = signer
+            .make_auth_event(&relay, challenge)
+            .await
+            .expect("the answer signs");
+        assert!(
+            answer.verify().is_ok() && answer.pubkey == keys.public_key(),
+            "the answer is not signed by the account"
+        );
+        let tags: Vec<&[String]> = answer.tags.iter().map(Tag::as_slice).collect();
+        let names: Vec<&str> = tags.iter().map(|tag| tag[0].as_str()).collect();
+        assert!(
+            answer.kind == Kind::Authentication
+                && answer.content.is_empty()
+                && names.len() == 2
+                && names.contains(&"relay")
+                && names.contains(&"challenge"),
+            "the identity's NIP-42 signer signed something else"
+        );
+    }
 }
 
 #[tokio::test]
@@ -211,7 +226,13 @@ async fn a_fresh_install_owes_no_reset_notice() {
         !reset_pre_v2_storage(dir.path()),
         "nothing was deleted, so no notice is owed"
     );
-    CircleManager::new(dir.path(), &Keys::generate(), Some(CIRCLES_KEY_HEX)).expect("open");
+    CircleManager::new(
+        dir.path(),
+        &Keys::generate(),
+        Some(CIRCLES_KEY_HEX),
+        Arc::default(),
+    )
+    .expect("open");
     assert!(storage_reset_acknowledged(dir.path()));
     assert!(!dir.path().join(STORAGE_RESET_NOTICE_MARKER).exists());
 }
@@ -507,8 +528,13 @@ async fn the_deletions_run_once_per_process_for_a_data_directory() {
             reset_pre_v2_storage(dir.path()),
             "a pass that deletes nothing still answers"
         );
-        CircleManager::new(dir.path(), &Keys::generate(), Some(CIRCLES_KEY_HEX))
-            .expect("another store opener");
+        CircleManager::new(
+            dir.path(),
+            &Keys::generate(),
+            Some(CIRCLES_KEY_HEX),
+            Arc::default(),
+        )
+        .expect("another store opener");
         assert!(reset_pre_v2_storage(dir.path()));
     })
     .await;
@@ -740,7 +766,7 @@ async fn a_profile_edit_staged_before_the_update_does_not_survive_the_reset() {
         );
     }
 
-    let manager = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX))
+    let manager = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX), Arc::default())
         .expect("the first open after the update");
 
     assert!(
@@ -757,12 +783,11 @@ async fn a_profile_edit_staged_before_the_update_does_not_survive_the_reset() {
     );
 }
 
-/// Before Haven verified relay events itself, a relay could plant a forged
-/// profile dated far in the future, and the cache keeps the newer of two — so
-/// that row would have outranked every genuine profile for good. The same
-/// store held the picture bytes downloaded for it and the sync cursors a
-/// forged group message could have moved. The reset deletes that store, so on
-/// an updated install each of them is first written from verified events.
+/// The profile cache keeps the newer of two copies, so a row dated far in the
+/// future would outrank every later one. The reset deletes the store that
+/// holds the cached profiles, their pictures and the sync cursors, so on an
+/// updated install each of them is first written from events this build
+/// verified.
 #[tokio::test]
 async fn nothing_a_relay_planted_before_the_update_outlives_the_reset() {
     let _keyring = KEYRING.lock().await;
@@ -801,7 +826,7 @@ async fn nothing_a_relay_planted_before_the_update_outlives_the_reset() {
         );
     }
 
-    let manager = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX))
+    let manager = CircleManager::new(dir.path(), &keys, Some(CIRCLES_KEY_HEX), Arc::default())
         .expect("the first open after the update");
 
     assert!(

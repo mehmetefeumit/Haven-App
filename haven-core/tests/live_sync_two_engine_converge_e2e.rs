@@ -28,9 +28,9 @@ use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
 use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore};
 use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::{Event, Keys};
-use nostr_relay_builder::MockRelay;
-use nostr_sdk::Client;
+use nostr::prelude::{Event, Keys};
+use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::prelude::Client;
 use tempfile::TempDir;
 
 /// A genuine two-member circle (Alice admin + Bob co-member), each with their own
@@ -168,7 +168,7 @@ async fn two_engines_converge_over_one_relay_via_the_engine_loop() {
         .await
         .expect("bob engine starts");
     // The relay registers a REQ before it sends that REQ's EOSE.
-    let relay_url = nostr::RelayUrl::parse(&url).expect("a relay url");
+    let relay_url = nostr::prelude::RelayUrl::parse(&url).expect("a relay url");
     for engine in [&alice_engine, &bob_engine] {
         tokio::time::timeout(
             Duration::from_secs(10),

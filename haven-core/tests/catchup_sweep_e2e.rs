@@ -1,25 +1,24 @@
-//! The cursor-anchored catch-up sweep (M7), end-to-end over an in-process relay.
+//! The cursor-anchored catch-up sweep (M7), end-to-end over in-process relays.
 //!
-//! `run_catchup_all_circles` is what a background wake and a foreground resume
-//! run: fetch whatever a circle's relays hold since the persisted cursor, feed it
-//! to the engine, persist any decrypted peer location, re-broadcast any auto-
-//! commit, and advance the cursor to the fetch window's own open time (held back
-//! at anything the window could not apply). Until this file the
-//! only thing under test was the pure cursor arithmetic
-//! (`cursor_advance_ms` / `hold_backs`); the sweep itself — the
-//! fetch, the ingest, the persistence, and the cursor WRITE — ran nowhere.
+//! The sweep is what a background wake (`run_catchup_in_background`) and a
+//! foreground resume (`run_catchup_in_foreground`) run: fetch whatever a
+//! circle's relays hold since the persisted cursor, feed it to the engine,
+//! persist any decrypted peer location, and advance the cursor to the fetch
+//! window's own open time (held back at anything the window could not apply).
+//! What a hold of the sweep's may send is its caller's: a wake with no
+//! permission stages nothing, a sweep in front of the user sends what it
+//! stages.
 //!
 //! # What these tests assert against, and why not the counters
 //!
 //! [`CatchupOutcome`] is a presence-only tally, and one of its fields cannot
 //! carry the weight an assertion would put on it: `cursors_advanced` counts a
-//! cursor WRITE that returned `Ok`, and the write is
-//! `update_sync_cursor_max` — an `INSERT … ON CONFLICT DO UPDATE … WHERE
-//! excluded.last_synced_ms > sync_cursors.last_synced_ms`, which returns `Ok`
-//! while changing nothing when the new value would move the cursor backwards.
-//! So the tests below read the cursor back with `read_sync_cursor` and assert
-//! its VALUE. The counters are asserted only where they are the thing being
-//! described (a relay that did not respond, a deadline that was hit).
+//! cursor WRITE that returned `Ok`, and the write is monotonic, so it returns
+//! `Ok` while changing nothing when the new value would move the cursor
+//! backwards. So the tests below read the cursor back with `read_sync_cursor`
+//! and assert its VALUE. The counters are asserted only where they are the
+//! thing being described (a relay that did not respond, a deadline that was
+//! hit).
 //!
 //! # What a cursor VALUE may be asserted against, and what it may never be
 //!
@@ -35,54 +34,76 @@
 //!
 //! So an "it advanced" assertion here brackets the sweep with two readings of
 //! the SAME clock the sweep uses (`haven_core::util::unix_now_secs()`, whole
-//! seconds) and asserts the cursor lands in that closed interval. That pins the
-//! value's PROVENANCE rather than its arithmetic, and it is strictly stronger
-//! than an equality against the applied event: an implementation that read the
-//! event's timestamp could not satisfy it, because [`wait_until_after`] puts a
-//! whole second between the publish and the sweep. A "it held" assertion bounds
-//! the cursor from ABOVE by the held event instead, which is the only direction
-//! a remote timestamp is allowed to appear in.
+//! seconds) and asserts the cursor lands in that closed interval. An
+//! implementation that read the event's timestamp could not satisfy it, because
+//! every event a relay holds here is [`dated`] well before the sweep. A "it
+//! held" assertion bounds the cursor from ABOVE by the held event instead, which
+//! is the only direction a remote timestamp is allowed to appear in.
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod catchup_world;
 mod helpers;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
+use catchup_world::{
+    circle_of, dated, owes_again, resolve, strand, sweep, sweep_over, Admits, Answer, OnlyLoopback,
+    Relay, SeededRelay, AMPLE_SECS, MAY_NOT_SEND,
+};
+use cgka_traits::app_components::{
+    encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
+};
+use cgka_traits::storage::{GroupStorage as _, MessageStorage as _};
+use haven_core::circle::{CircleConfig, DriveHold, LastKnownLocation};
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{
-    EpochState, FanoutMls, FanoutProbe, FanoutTargetStatus, GroupId,
-};
+use haven_core::nostr::mls::types::{AppComponentData, GroupId, SendIntent};
+use haven_core::nostr::mls::MAX_REFUSED_IDS_PER_GROUP;
 use haven_core::relay::catchup::{
-    run_catchup_all_circles, run_catchup_driving, run_catchup_in_foreground,
+    run_catchup_in_background, run_catchup_in_foreground, run_refused_refetch, CatchupOutcome,
+    CATCHUP_MAX_EVENTS_PER_PAGE as PAGE_LIMIT,
 };
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::UnrecordedPublisher;
-use haven_core::relay::fanout::{
-    DriveMode, EvolutionStatus, FanoutClock, FanoutSend, Publishing, BUSY_RETRY_MS,
+use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, ResumeOutcome, LEAVE_BOUND_MS};
+use haven_core::relay::live_sync::{group_cursor_stream, CircleSpec, Claim, LiveSyncCore};
+use haven_core::relay::negentropy::NEG_SET_LIMIT;
+use haven_core::relay::retick::RECEIVE_RETICK_HORIZON;
+use haven_core::relay::runtime_transport::BackgroundSends;
+use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
+use haven_core::relay::{RelayError, RelayFetchOutcome, RelayManager};
+use haven_core::test_seams::{FanoutRead, FanoutStanding, SILENT_RESEND_BASE};
+use helpers::drive::{
+    epoch, eviction_due_in, finishes, group_messages, make_a_departure_due, ngid, roster,
+    sealed_by, staged, stored_fix, takes_in,
 };
-use haven_core::relay::live_sync::group_cursor_stream;
-use haven_core::relay::maintenance::build_kp_maintenance_events;
-use haven_core::relay::{allow_ws_loopback_for_test, RelayError, RelayManager};
-use nostr::{Event, EventBuilder, JsonUtil as _, Keys, Kind, Tag, Timestamp};
-use nostr_relay_builder::prelude::{
-    BoxedFuture, MemoryDatabase, MemoryDatabaseOptions, NostrDatabase, PolicyResult, QueryPolicy,
+use helpers::neg_wire::{Dir, NegPolicy, NegWire};
+use helpers::signals::within;
+use helpers::stranded::mls_db;
+use helpers::{invitable, joins, CircleFixture, CircleMember};
+use nostr::prelude::{
+    Event, EventBuilder, EventId, Filter, FinalizeEvent as _, Keys, Kind, RelayUrl,
+    SingleLetterTag, Tag, Timestamp,
 };
-use nostr_relay_builder::{LocalRelay, MockRelay, RelayBuilder};
-use tempfile::TempDir;
+use storage_sqlite::{TransportReconciliationItem, TransportReconciliationRoute};
+use tokio::sync::watch;
+
+/// A wake whose own time is spent when the sweep ends: its closing hold
+/// advances nothing, so what moved a circle is the sweep.
+const WINDOW_SPENT: BackgroundSends = BackgroundSends {
+    window: Some(Duration::ZERO),
+    ..MAY_NOT_SEND
+};
 
 /// Alice (admin) + Bob as real co-members, each with their own MLS store, with
 /// the circle's stored relays pointed wherever the test needs them — that relay
-/// set is what the sweep fetches from and publishes to.
+/// set is what the sweep fetches from. Both members' convergence windows end by
+/// themselves, as a device's do: a sweep waits them out.
 struct TwoMemberCircle {
-    alice: Arc<CircleManager>,
-    alice_keys: Keys,
-    bob: Arc<CircleManager>,
-    bob_keys: Keys,
-    mls_group_id: GroupId,
+    alice: CircleMember,
+    bob: CircleMember,
+    group: GroupId,
     nostr_group_id: [u8; 32],
-    _dirs: Vec<TempDir>,
+    _loopback: OnlyLoopback,
 }
 
 impl TwoMemberCircle {
@@ -90,123 +111,95 @@ impl TwoMemberCircle {
         group_cursor_stream(&hex::encode(self.nostr_group_id))
     }
 
-    /// Alice's persisted cursor for this circle, or `None` while unseeded.
-    fn alice_cursor(&self) -> Option<i64> {
-        self.alice
+    /// `member`'s persisted cursor for this circle, or `None` while unseeded.
+    fn cursor_of(&self, member: &CircleMember) -> Option<i64> {
+        member
+            .circle
             .read_sync_cursor(&self.cursor_stream())
             .expect("cursor read")
+    }
+
+    fn alice_cursor(&self) -> Option<i64> {
+        self.cursor_of(&self.alice)
+    }
+
+    fn bob_cursor(&self) -> Option<i64> {
+        self.cursor_of(&self.bob)
     }
 
     /// Where Alice's catch-up chase has to resume, or `None` when no sweep has
     /// run out of budget on this circle.
     fn alice_floor(&self) -> Option<i64> {
         self.alice
+            .circle
             .read_backfill_floor(&self.cursor_stream())
             .expect("floor read")
     }
 
     /// The peer locations Alice has actually decrypted and stored for this
     /// circle — the only end-to-end evidence that a given event was REACHED.
-    fn alice_peer_locations(&self) -> Vec<haven_core::circle::LastKnownLocation> {
+    fn alice_peer_locations(&self) -> Vec<LastKnownLocation> {
         self.alice
-            .snapshot_last_known_for_circle(&self.nostr_group_id, haven_core::util::unix_now_secs())
+            .circle
+            .snapshot_last_known_for_circle(&self.nostr_group_id, now_secs())
             .expect("snapshot")
     }
+
+    /// Alice's next commit: one that keeps the circle where it is, as she
+    /// would have sent it at `at`.
+    async fn commit_at(&self, at: i64) -> Event {
+        let here = self
+            .alice
+            .circle
+            .get_circle(&self.group)
+            .expect("the circle store is read")
+            .expect("the circle exists")
+            .circle
+            .relays;
+        let commit = self
+            .alice
+            .circle
+            .update_relays_for_test(&self.group, &here)
+            .await
+            .expect("alice makes a relay-list commit");
+        dated(&commit, stamp(at))
+    }
 }
 
-async fn mint_member(relays: &[String]) -> (Arc<CircleManager>, Keys, MemberKeyPackage, TempDir) {
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let mgr = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-    let kp_event = build_kp_maintenance_events(
-        mgr.session(),
-        &keys,
-        &["wss://kp.example.com".to_string()],
-        None,
-        None,
+fn now_secs() -> i64 {
+    haven_core::util::unix_now_secs()
+}
+
+fn stamp(secs: i64) -> Timestamp {
+    Timestamp::from(u64::try_from(secs).expect("a date after 1970"))
+}
+
+async fn build_two_member_circle(relays: Vec<String>) -> TwoMemberCircle {
+    let relays: Vec<&str> = relays.iter().map(String::as_str).collect();
+    let CircleFixture { members, group } = circle_of(
+        vec![CircleMember::running(), CircleMember::running()],
+        &relays,
     )
-    .await
-    .expect("member key package")
-    .event;
-    let member = MemberKeyPackage {
-        key_package_event: kp_event,
-        inbox_relays: relays.to_vec(),
-        nip65_relays: vec![],
-        nip65_write_relays: vec![],
-    };
-    (Arc::new(mgr), keys, member, dir)
-}
-
-async fn build_two_member_circle(group_relays: Vec<String>) -> TwoMemberCircle {
-    let (bob, bob_keys, bob_member, bob_dir) =
-        mint_member(&["wss://member-inbox.example.com".to_string()]).await;
-
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
-    let config = CircleConfig::new("Catch-up Sweep Circle").with_relays(group_relays.clone());
-    let result = alice
-        .create_circle(&alice_keys, vec![bob_member], &config)
-        .await
-        .expect("create circle");
-    // As the app's driven create leaves it: the founding Welcome sent from
-    // its record and acknowledged, so no later drive sends it.
-    let _ = alice.land_staged_for_test().await;
-    let mls_group_id = result.circle.mls_group_id.clone();
-    let nostr_group_id = result.circle.nostr_group_id;
-
-    let welcome = result
-        .welcome_events
-        .iter()
-        .find(|w| w.recipient_pubkey == bob_keys.public_key().to_hex())
-        .expect("welcome for bob");
-    bob.process_gift_wrapped_invitation(&bob_keys, &welcome.event)
-        .await
-        .expect("process welcome");
-    bob.accept_invitation(&welcome.event.id)
-        .await
-        .expect("accept");
-
+    .await;
+    let [alice, bob] =
+        <[CircleMember; 2]>::try_from(members).unwrap_or_else(|_| panic!("two members"));
     TwoMemberCircle {
+        nostr_group_id: ngid(&alice, &group),
         alice,
-        alice_keys,
         bob,
-        bob_keys,
-        mls_group_id,
-        nostr_group_id,
-        _dirs: vec![alice_dir, bob_dir],
+        group,
+        _loopback: OnlyLoopback,
     }
 }
 
-/// Blocks until the local wall clock has ticked strictly PAST `secs`, read from
-/// the same clock and at the same whole-second precision the sweep's anchor uses
-/// (`haven_core::util::unix_now_secs()`).
-///
-/// The sweep's advance is the fetch window's open time; the pre-fix rule used
-/// the applied event's `created_at` instead. Those two values are only
-/// DISTINGUISHABLE once a whole second separates them, so a test that means to
-/// pin the advance's provenance has to put one there. Without it the test passes
-/// under either rule whenever the publish and the sweep fall in the same second
-/// — which is most of the time, making the assertion silently vacuous and, if
-/// stated as an equality against the event, flaky at every second boundary.
-///
-/// Waiting for the tick rather than sleeping a fixed 1.5 s makes the separation
-/// a guarantee instead of a probability, and costs half a second on average.
-/// It is also the real shape of a catch-up: the backlog is always older than the
-/// sweep that fetches it.
-async fn wait_until_after(secs: i64) {
-    while haven_core::util::unix_now_secs() <= secs {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-/// A running in-process relay plus a `RelayManager` pointed at it — the same
-/// pair the background wake hands to the sweep.
-async fn relay_under_test() -> (MockRelay, String, RelayManager) {
-    let _ = allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
-    (relay, url, RelayManager::new())
+/// A location `sender` seals at this place, as it would have sent it at `at`.
+async fn fix_at(fx: &TwoMemberCircle, sender: &CircleMember, lat: f64, lon: f64, at: i64) -> Event {
+    let (sealed, _, _) = sender
+        .circle
+        .seal_location_for_test(&fx.group, &LocationMessage::new(lat, lon))
+        .await
+        .expect("the member seals a location");
+    dated(&sealed, stamp(at))
 }
 
 /// The sweep's whole job on the receive side: fetch a peer's `kind:445`, apply
@@ -214,8 +207,9 @@ async fn relay_under_test() -> (MockRelay, String, RelayManager) {
 /// WINDOW's own open time — never to the event's remotely-chosen `created_at`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
+    let relay = SeededRelay::run().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
     assert_eq!(
         fx.alice_cursor(),
@@ -224,40 +218,18 @@ async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
          doing and not a leftover"
     );
 
-    let (loc_event, _, _) = fx
-        .bob
-        .seal_location_for_test(
-            &fx.mls_group_id,
-            &LocationMessage::new(52.370_216, 4.895_168),
-        )
-        .await
-        .expect("bob encrypts a location");
-    relay_mgr
-        .publish_event(&loc_event, std::slice::from_ref(&url))
-        .await
-        .expect("bob's location reaches the relay");
-
-    // Put a whole second between the event and the window that fetches it, so
-    // the event's `created_at` and the window's open time are distinguishable
-    // values rather than the same one (see `wait_until_after`).
-    let created_secs = i64::try_from(loc_event.created_at.as_secs()).expect("created_at fits i64");
-    wait_until_after(created_secs).await;
+    let created_secs = now_secs() - 60;
+    relay
+        .hold_only(&[fix_at(&fx, &fx.bob, 52.370_216, 4.895_168, created_secs).await])
+        .await;
 
     // The bracket. Both readings come from the SAME clock and the SAME
     // precision as the sweep's own anchor and clamp
     // (`haven_core::util::unix_now_secs()`), so the interval below is exact and
     // carries no rounding slack in either direction.
-    let swept_from = haven_core::util::unix_now_secs();
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
-    let swept_to = haven_core::util::unix_now_secs();
-
-    assert!(
-        swept_from > created_secs,
-        "precondition: the window must open strictly AFTER the event was \
-         published ({created_secs} s), or an advance read off the event would \
-         land inside the interval asserted below and the whole gate would be \
-         vacuous"
-    );
+    let swept_from = now_secs();
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+    let swept_to = now_secs();
 
     assert_eq!(out.circles_swept, 1);
     assert_eq!(
@@ -273,7 +245,7 @@ async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
     // Persisted, and attributed to Bob rather than to whoever swept.
     let rows = fx.alice_peer_locations();
     assert_eq!(rows.len(), 1, "exactly one peer row");
-    assert_eq!(rows[0].sender_pubkey, fx.bob_keys.public_key().to_hex());
+    assert!(rows[0].sender_pubkey == fx.bob.pubkey_hex(), "bob's");
     assert!((rows[0].latitude - 52.370_216).abs() < 1e-9);
     assert!((rows[0].longitude - 4.895_168).abs() < 1e-9);
     assert!(
@@ -282,28 +254,20 @@ async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
          sweep passes in — a 0 would make the row read as already purged"
     );
 
-    // The cursor VALUE, not the counter (see this file's header).
-    //
-    // PROVENANCE, not equality: the advance is the fetch window's own open time,
-    // a local clock reading no remote party can write, so it must fall inside
-    // the bracket taken around the call. This is a strictly stronger statement
-    // than "the cursor equals the applied event's created_at" was — that
-    // equality pinned an arithmetic coincidence, this pins where the value comes
-    // from, and the precondition above makes it unsatisfiable by any
-    // implementation that reads the event's timestamp.
+    // The cursor VALUE, not the counter (see this file's header): the fetch
+    // window's own open time, a local clock reading no remote party can write.
     let cursor = fx.alice_cursor().expect("the sweep wrote a cursor");
     assert!(
         cursor >= swept_from * 1000 && cursor <= swept_to * 1000,
-        "the cursor must land on the fetch window's own open time (between \
-         {swept_from} s and {swept_to} s), so the next sweep resumes from where \
-         this one asked rather than re-ingesting or skipping ahead; got {cursor} ms"
+        "the cursor must land on the fetch window's own open time, so the next \
+         sweep resumes from where this one asked rather than re-ingesting or \
+         skipping ahead"
     );
     assert!(
         cursor > created_secs * 1000,
-        "and strictly ABOVE the applied event's created_at ({created_secs} s) — \
-         which is what proves the advance is not being read off the event, whose \
-         outer envelope is signed by a throwaway key and bound to nothing the \
-         engine authenticates; got {cursor} ms"
+        "and strictly ABOVE the applied event's created_at — which is what proves \
+         the advance is not being read off the event, whose outer envelope is \
+         signed by a throwaway key and bound to nothing the engine authenticates"
     );
 
     // Monotonic-max and the clamp, at this call site rather than only in the
@@ -313,20 +277,17 @@ async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
     // here would re-open a window the device had already closed. Nor may
     // repeated sweeps ever park the cursor above the local wall clock, where
     // `since_for_stream` pins every subsequent REQ floor at `now`.
-    let again_from = haven_core::util::unix_now_secs();
-    let _ = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
-    let again_to = haven_core::util::unix_now_secs();
+    let _ = sweep_over(&fx.alice, &relay_mgr).await;
+    let again_to = now_secs();
     let cursor_again = fx.alice_cursor().expect("the cursor is still readable");
     assert!(
         cursor_again >= cursor,
-        "monotonic-max: a re-sweep must never LOWER the persisted cursor \
-         ({cursor} ms → {cursor_again} ms)"
+        "monotonic-max: a re-sweep must never LOWER the persisted cursor"
     );
     assert!(
         cursor_again <= again_to * 1000,
         "and the clamp holds across sweeps: no advance may park the cursor above \
-         the local clock ({again_to} s); got {cursor_again} ms, for a window \
-         opened at or after {again_from} s"
+         the local clock"
     );
 }
 
@@ -335,25 +296,25 @@ async fn a_peer_location_is_applied_persisted_and_moves_the_cursor() {
 /// position.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_own_echo_is_never_persisted_as_a_peer_row() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
+    let relay = SeededRelay::run().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
-    let (own_event, _, _) = fx
-        .alice
-        .seal_location_for_test(&fx.mls_group_id, &LocationMessage::new(1.0, 2.0))
-        .await
-        .expect("alice encrypts her own location");
-    relay_mgr
-        .publish_event(&own_event, std::slice::from_ref(&url))
-        .await
-        .expect("alice's own location reaches the relay");
-
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
-
-    assert_eq!(out.circles_swept, 1);
-    let rows = fx.alice_peer_locations();
+    // Hers goes out to the circle's relay, which serves it back to her.
+    let own = sealed_by(&fx.alice, &fx.group, 1.0).await;
     assert!(
-        rows.is_empty(),
+        relay.group_messages().await == [own],
+        "premise: alice's own location reached the relay, and nothing else did"
+    );
+
+    let out = sweep(&fx.alice).await;
+
+    assert_eq!(
+        (out.circles_swept, out.relay_errors, out.windows_truncated),
+        (1, 0, 0),
+        "premise: the window that holds it was read whole"
+    );
+    assert!(
+        fx.alice_peer_locations().is_empty(),
         "the sweeper's own echo must never become a last-known row"
     );
 }
@@ -363,16 +324,9 @@ async fn an_own_echo_is_never_persisted_as_a_peer_row() {
 /// fetched would skip that backlog permanently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreachable_relay_is_tallied_and_holds_the_cursor() {
-    // Port 1 refuses immediately, so this needs no network and cannot hang on a
-    // connect timeout. A loopback relay through the debug-only opt-in, so it
-    // passes URL validation and genuinely exercises the fetch path rather than
-    // the reject path.
-    let _ = allow_ws_loopback_for_test();
-    let dead = "ws://127.0.0.1:1".to_string();
-    let fx = build_two_member_circle(vec![dead]).await;
-    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![DEAD.to_string()]).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
+    let out = sweep(&fx.alice).await;
 
     assert_eq!(out.circles_swept, 1, "the circle was attempted");
     assert!(
@@ -387,27 +341,28 @@ async fn an_unreachable_relay_is_tallied_and_holds_the_cursor() {
     );
 }
 
+/// A loopback address that refuses at once: it passes URL validation, so the
+/// fetch path is what runs, and it cannot hang on a connect timeout.
+const DEAD: &str = "ws://127.0.0.1:1";
+
 /// A sweep whose top-down pass a relay answered to the end leaves its circle
 /// caught up in this session; one no relay answered does not, and forgets
 /// an earlier mark.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_answered_to_the_end_leaves_its_circle_caught_up() {
-    let _ = allow_ws_loopback_for_test();
-    let dead = build_two_member_circle(vec!["ws://127.0.0.1:1".to_string()]).await;
+    let dead = build_two_member_circle(vec![DEAD.to_string()]).await;
     // Caught up once, earlier: a sweep's own pass is what says so now.
-    dead.alice
-        .session()
-        .mark_caught_up_for_test(&dead.mls_group_id);
-    let _ = run_catchup_all_circles(&dead.alice, &RelayManager::new(), 20).await;
+    dead.alice.host().mark_caught_up(&dead.group);
+    let _ = sweep(&dead.alice).await;
     assert!(
-        !dead.alice.session().caught_up_for_test(&dead.mls_group_id),
+        !dead.alice.host().is_caught_up(&dead.group),
         "a circle no relay answered was taken as caught up, or kept an earlier mark",
     );
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url]).await;
-    let _ = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
+    let relay = SeededRelay::run().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let _ = sweep(&fx.alice).await;
     assert!(
-        fx.alice.session().caught_up_for_test(&fx.mls_group_id),
+        fx.alice.host().is_caught_up(&fx.group),
         "a circle whose sweep a relay answered to the end was not taken as caught up",
     );
 }
@@ -417,30 +372,49 @@ async fn a_sweep_answered_to_the_end_leaves_its_circle_caught_up() {
 /// does not leave its circle caught up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_that_held_an_event_back_leaves_its_circle_not_caught_up() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let _pending = fx
+    let (relay, beside) = (Relay::start().await, Relay::start().await);
+    relay.behind.serve_kept();
+    let fx = build_two_member_circle(vec![relay.url().to_owned()]).await;
+    relay.answers(Answer::Busy);
+    let _ = fx
         .alice
-        .session()
-        .send(haven_core::nostr::mls::types::SendIntent::SelfUpdate {
-            group_id: fx.mls_group_id.clone(),
-        })
+        .circle
+        .update_circle_relays_driven(
+            &fx.group,
+            &[relay.url().to_owned(), beside.url().to_owned()],
+        )
         .await
-        .expect("alice stages a commit and leaves it pending");
-    let (fix, _, _) = fx
-        .bob
-        .seal_location_for_test(&fx.mls_group_id, &LocationMessage::new(52.37, 4.89))
-        .await
-        .expect("bob seals a fix");
-    relay_mgr
-        .publish_event(&fix, std::slice::from_ref(&url))
-        .await
-        .expect("the fix reaches the relay");
-    let _ = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
+        .expect("alice asks for a change, and no relay settles it");
+    let _ = sealed_by(&fx.bob, &fx.group, 52.37).await;
+
+    let out = sweep(&fx.alice).await;
+
     assert!(
-        !fx.alice.session().caught_up_for_test(&fx.mls_group_id),
+        out.events_deferred == 1 && staged(&fx.alice, &fx.group).await.is_some(),
+        "premise: bob's fix was fetched and is held behind the pending commit",
+    );
+    assert!(
+        !fx.alice.host().is_caught_up(&fx.group),
         "a sweep that held back what it fetched left its circle caught up",
     );
+}
+
+/// The one circle a live plane of `member`'s carries.
+fn spec_of(member: &CircleMember, group: &GroupId, relay: &str) -> CircleSpec {
+    CircleSpec {
+        group_id_hex: hex::encode(ngid(member, group)),
+        relays: vec![relay.to_owned()],
+    }
+}
+
+/// Resolves once an end of stored events has left `group` caught up: the wait
+/// is on the mark the relay's answer makes, never on a clock.
+async fn until_caught_up(core: &LiveSyncCore, member: &CircleMember, group: &GroupId) {
+    within(
+        "the circle's end of stored events",
+        core.settles_until_for_test(|| member.host().is_caught_up(group)),
+    )
+    .await;
 }
 
 /// Every relay of the live plane's subscription sending its end of stored
@@ -448,51 +422,33 @@ async fn a_sweep_that_held_an_event_back_leaves_its_circle_not_caught_up() {
 /// stops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_live_planes_end_of_stored_events_leaves_its_circle_caught_up() {
-    let (_relay, url, _relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let spec = haven_core::relay::live_sync::CircleSpec {
-        group_id_hex: hex::encode(fx.nostr_group_id),
-        relays: vec![url],
-    };
-    let core = haven_core::relay::live_sync::LiveSyncCore::new_local(
-        Arc::clone(&fx.alice),
-        Arc::new(RelayManager::new()),
-    );
+    let relay = SeededRelay::run().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let core = LiveSyncCore::new_local(Arc::clone(&fx.alice.circle));
+    let caught_up = || fx.alice.host().is_caught_up(&fx.group);
     assert!(
-        !fx.alice.session().caught_up_for_test(&fx.mls_group_id),
-        "premise: not caught up before the subscription",
+        !caught_up(),
+        "premise: not caught up before the subscription"
     );
-    core.start(std::slice::from_ref(&spec), &[])
+    core.start(&[spec_of(&fx.alice, &fx.group, &relay.url)], &[])
         .await
         .expect("the session starts");
-    // The end of stored events arrives when the relay sends it: the wait is
-    // on the mark it makes, never on a clock.
-    fx.alice
-        .session()
-        .until_caught_up_for_test(&fx.mls_group_id)
-        .await;
-    assert!(
-        fx.alice.session().caught_up_for_test(&fx.mls_group_id),
-        "the live plane's end of stored events did not leave its circle caught up",
-    );
+    until_caught_up(&core, &fx.alice, &fx.group).await;
     // A plane that pauses hears nothing more: what it established goes.
     core.pause_subscriptions()
         .await
         .expect("the subscriptions pause");
     assert!(
-        !fx.alice.session().caught_up_for_test(&fx.mls_group_id),
+        !caught_up(),
         "a circle stayed caught up after the live plane that caught it up paused",
     );
-    core.resume_after_background(haven_core::relay::live_sync::Claim::Foreground)
+    core.resume_after_background(Claim::Foreground)
         .await
         .expect("the plane resumes");
-    fx.alice
-        .session()
-        .until_caught_up_for_test(&fx.mls_group_id)
-        .await;
+    until_caught_up(&core, &fx.alice, &fx.group).await;
     let _ = core.stop().await;
     assert!(
-        !fx.alice.session().caught_up_for_test(&fx.mls_group_id),
+        !caught_up(),
         "a circle stayed caught up after the live plane that caught it up stopped",
     );
 }
@@ -502,32 +458,21 @@ async fn the_live_planes_end_of_stored_events_leaves_its_circle_caught_up() {
 /// of stored events: here the relay sends none, and the mark stays gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_req_issued_again_forgets_the_mark_until_its_own_end_of_stored_events() {
-    let relay = haven_core::relay::scripted_relay::ScriptedRelay::start();
-    let url = relay.url().to_owned();
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let spec = haven_core::relay::live_sync::CircleSpec {
-        group_id_hex: hex::encode(fx.nostr_group_id),
-        relays: vec![url],
-    };
-    let core = haven_core::relay::live_sync::LiveSyncCore::new_local(
-        Arc::clone(&fx.alice),
-        Arc::new(RelayManager::new()),
-    );
-    core.start(std::slice::from_ref(&spec), &[])
+    let relay = ScriptedRelay::start();
+    let fx = build_two_member_circle(vec![relay.url().to_owned()]).await;
+    let core = LiveSyncCore::new_local(Arc::clone(&fx.alice.circle));
+    core.start(&[spec_of(&fx.alice, &fx.group, relay.url())], &[])
         .await
         .expect("the session starts");
-    fx.alice
-        .session()
-        .until_caught_up_for_test(&fx.mls_group_id)
-        .await;
+    until_caught_up(&core, &fx.alice, &fx.group).await;
     // From now on the relay answers every REQ with nothing, not even an end
     // of stored events.
     relay.answer(|_| true, Vec::new());
-    core.resume_after_background(haven_core::relay::live_sync::Claim::Foreground)
+    core.resume_after_background(Claim::Foreground)
         .await
         .expect("the plane re-anchors");
     assert!(
-        !fx.alice.session().caught_up_for_test(&fx.mls_group_id),
+        !fx.alice.host().is_caught_up(&fx.group),
         "a circle stayed caught up across a REQ issued for it again that no relay has answered",
     );
     let _ = core.stop().await;
@@ -538,10 +483,11 @@ async fn a_req_issued_again_forgets_the_mark_until_its_own_end_of_stored_events(
 /// less", never to "claimed to have caught up".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_deadline_sweeps_nothing_and_reports_it() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url]).await;
+    let relay = SeededRelay::run().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 0).await;
+    let out =
+        run_catchup_in_background(&fx.alice.circle, &RelayManager::new(), 0, MAY_NOT_SEND).await;
 
     assert!(out.deadline_hit, "a zero budget is an immediate deadline");
     assert_eq!(out.circles_swept, 0);
@@ -558,144 +504,124 @@ async fn an_expired_deadline_sweeps_nothing_and_reports_it() {
 /// than an error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_circles_is_a_clean_no_op() {
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let mgr = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
+    let _ = catchup_world::world();
+    let fresh = CircleMember::running();
 
-    let out = run_catchup_all_circles(&mgr, &RelayManager::new(), 20).await;
+    assert_eq!(sweep(&fresh).await, CatchupOutcome::default());
+}
 
-    assert_eq!(out, haven_core::relay::CatchupOutcome::default());
+/// The sweep the app in front of `member`'s user makes.
+async fn foreground(member: &CircleMember) -> CatchupOutcome {
+    run_catchup_in_foreground(&member.circle, &RelayManager::new(), AMPLE_SECS).await
+}
+
+/// The app in front of `member`'s user: its catch-up sweep, then its drive,
+/// which is what carries a leave on.
+async fn in_front(member: &CircleMember) -> ResumeOutcome {
+    let _ = foreground(member).await;
+    drives(member).await
+}
+
+/// The drive the app in front makes, at the user's own time.
+async fn drives(member: &CircleMember) -> ResumeOutcome {
+    let now_ms = u64::try_from(now_secs()).expect("a date after 1970") * 1_000;
+    let drive = member
+        .circle
+        .drive_foreground(now_ms)
+        .await
+        .expect("a hold");
+    assert!(!drive.resumed.errored, "the drive erred");
+    drive.resumed
+}
+
+/// Bob's leave proposal, as the circle's relay would hold it a minute later.
+async fn bob_leaves(fx: &TwoMemberCircle) -> Event {
+    let proposal = fx
+        .bob
+        .circle
+        .propose_leave(&fx.group)
+        .await
+        .expect("bob proposes leave")
+        .expect("a first leave in this epoch proposes");
+    // His circle's own route again, for what he sends from here.
+    let _ = drives(&fx.bob).await;
+    dated(&proposal, stamp(now_secs() - 60))
+}
+
+/// The sweep `member`'s app makes in front, with a departure on the relay.
+///
+/// MDK draws how long an eviction waits from ids no test chooses, and a sweep
+/// waits in place only for a deadline within [`RECEIVE_RETICK_HORIZON`]: one
+/// left further off is brought within it, and the app's next sweep meets it.
+async fn foreground_through_a_departure(member: &CircleMember, group: &GroupId) -> CatchupOutcome {
+    let out = foreground(member).await;
+    let Some(due) = eviction_due_in(member, group).await else {
+        return out;
+    };
+    let due = Duration::from_millis(due);
+    member
+        .clocks
+        .step_the_window(due.saturating_sub(RECEIVE_RETICK_HORIZON / 2));
+    foreground(member).await
 }
 
 /// Rule 13 on the foreground sweep: it does not merely READ. Ingesting a
 /// peer's `SelfRemove` proposal leaves a jitter-delayed eviction due, which the
-/// sweep run in front of the user makes under a record; the driver sends it
-/// to the circle's relays once the relay the sweep's fetch held is free, and
-/// it is applied only on an ack — so the rest of the group receives the
+/// sweep run in front of the user makes under a record, sends to the circle's
+/// relays and applies only on an ack — so the rest of the group receives the
 /// eviction instead of the sweeper forking. (The wake sweep
 /// makes no commit: `the_wake_sweep_leaves_the_leave_for_the_first_full_advance`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_leave_is_committed_and_re_broadcast_by_the_foreground_sweep() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let bob_hex = fx.bob_keys.public_key().to_hex();
-    let epoch_before = fx
-        .alice
-        .session()
-        .epoch(&fx.mls_group_id)
-        .await
-        .expect("epoch");
+    let relay = SeededRelay::run().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let epoch_before = epoch(&fx.alice, &fx.group);
+    let proposal = bob_leaves(&fx).await;
+    relay.hold_only(std::slice::from_ref(&proposal)).await;
 
-    let proposal = fx
-        .bob
-        .propose_leave(&fx.mls_group_id)
-        .await
-        .expect("bob proposes leave")
-        .expect("a first leave in this epoch proposes");
-    relay_mgr
-        .publish_event(&proposal, std::slice::from_ref(&url))
-        .await
-        .expect("the leave proposal reaches the relay");
+    let out = foreground_through_a_departure(&fx.alice, &fx.group).await;
 
-    // A tick, so the tally below is about the PROPOSAL and not about this
-    // sweep's own doing. A window whose oldest event is dated in the sweep's own
-    // opening second is re-asked once (see `Pager::bound_secs`), and the eviction
-    // commit this sweep publishes mid-ingest is dated in that same second — so
-    // without the separation the repeat sometimes hands our own re-broadcast
-    // back, for one extra terminal ingest that moves nothing. Separating them
-    // costs half a second and makes the count a fact rather than a coin flip.
-    wait_until_after(i64::try_from(proposal.created_at.as_secs()).expect("created_at fits")).await;
-
-    let out = run_catchup_in_foreground(&fx.alice, &relay_mgr, 20).await;
-    assert_eq!(out.events_applied, 1, "the proposal itself is applied");
-    // The eviction is staged under its record while the sweep's own fetch
-    // holds the relay, so the sweep asks to be resumed once the relay is
-    // free; the driver's resume then sends it and applies it on the ack.
-    let after = out
-        .retry_after_ms
-        .expect("the sweep asks to be resumed for the eviction it recorded");
-    let transport = relay_mgr.fanout_transport();
-    let resumed = Publishing {
-        fanout: &transport,
-        publisher: &relay_mgr,
-        clock: &haven_core::relay::fanout::scripted::FixedClock(
-            haven_core::relay::fanout::WallClock.now_ms() + after,
-        ),
-        deadline_ms: None,
-        mode: &DriveMode::Full,
-    }
-    .resume(&fx.alice)
-    .await;
-    assert!(!resumed.errored, "the resume that sends the eviction erred");
-
+    assert!(out.events_applied >= 1, "the proposal itself is applied");
+    assert!(!out.drive_errored, "the drive of the sweep erred");
     assert!(
-        !fx.alice
-            .session()
-            .member_pubkeys(&fx.mls_group_id)
-            .await
-            .expect("roster")
-            .contains(&bob_hex),
+        !roster(&fx.alice, &fx.group).contains(&fx.bob.pubkey_hex()),
         "the sweep must drive the eviction to completion, not leave the leaver \
          in the roster until the app is next opened"
     );
     assert_eq!(
-        fx.alice
-            .session()
-            .epoch(&fx.mls_group_id)
-            .await
-            .expect("epoch"),
+        epoch(&fx.alice, &fx.group),
         epoch_before + 1,
         "the epoch advances exactly once, on the confirmed eviction commit"
     );
 
-    // The commit really went out: a fresh reader of the relay finds a 445 that
-    // is not the proposal Bob published. Without the publish half, Alice would
-    // have evicted Bob locally and nobody else would ever know (the fork).
-    let fetched = relay_mgr
-        .fetch_events_per_relay(
-            haven_core::relay::live_sync::planes::group::group_filter(
-                std::slice::from_ref(&hex::encode(fx.nostr_group_id)),
-                0,
-            ),
-            std::slice::from_ref(&url),
-        )
-        .await
-        .expect("relay read-back");
-    let ids: Vec<_> = fetched
-        .iter()
-        .flat_map(|fo| fo.events.iter().map(|e| e.id))
-        .collect();
+    // The commit really went out: the relay holds one 445 that is not the
+    // proposal Bob published. Without the publish half, Alice would have
+    // evicted Bob locally and nobody else would ever know (the fork).
+    let held = relay.group_messages().await;
     assert!(
-        ids.iter().any(|id| *id != proposal.id),
+        held.len() == 2 && held.contains(&proposal),
         "the eviction commit must have been PUBLISHED to the circle's relays, \
          not just applied locally (Rule 13 / the roster fork)"
     );
 
     // Idempotence: a second sweep over the same relay contents must not
     // re-apply anything or move the epoch again.
-    let epoch_after = fx
-        .alice
-        .session()
-        .epoch(&fx.mls_group_id)
-        .await
-        .expect("epoch");
-    let again = run_catchup_in_foreground(&fx.alice, &relay_mgr, 20).await;
+    let again = foreground(&fx.alice).await;
     assert_eq!(again.events_deferred, 0, "nothing should be left pending");
     assert_eq!(
-        fx.alice
-            .session()
-            .epoch(&fx.mls_group_id)
-            .await
-            .expect("epoch"),
-        epoch_after,
+        (
+            epoch(&fx.alice, &fx.group),
+            relay.group_messages().await.len()
+        ),
+        (epoch_before + 1, 2),
         "re-sweeping already-seen events must be inert"
     );
 }
 
 /// One envelope no group key can open must not pin the circle's cursor.
 ///
-/// MDK v0.10.4 reports it `TransportDeferred` and keeps it for its own re-peel
-/// (the per-group deferred-peel store), so relay redelivery is not its way back
+/// MDK reports it `TransportDeferred` and keeps it for its own re-peel (the
+/// per-group deferred-peel store), so relay redelivery is not its way back
 /// and Rule 12 is met by the engine. Holding the cursor for it instead would let
 /// one hostile or confused relay freeze a circle's catch-up for good, the same
 /// garbage re-fetched on every wake. An object the engine could NOT keep still
@@ -705,29 +631,28 @@ async fn a_peer_leave_is_committed_and_re_broadcast_by_the_foreground_sweep() {
 /// keeps, so a cursor held at it and one that moved past it cannot coincide.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let hex_gid = hex::encode(fx.nostr_group_id);
+    let relay = SeededRelay::run().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
     // A well-formed, correctly-addressed `kind:445` that no group key can open:
     // exactly what a hostile or confused relay can inject into the window.
-    let junk_secs = haven_core::util::unix_now_secs() - 3600;
-    let junk = nostr::EventBuilder::new(nostr::Kind::Custom(445), "opaque-ciphertext")
-        .tags([nostr::Tag::custom(
-            nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H)),
-            [hex_gid],
-        )])
-        .custom_created_at(Timestamp::from(u64::try_from(junk_secs).unwrap()))
-        .sign_with_keys(&Keys::generate())
-        .expect("sign junk 445");
-    relay_mgr
-        .publish_event(&junk, std::slice::from_ref(&url))
-        .await
-        .expect("the junk event reaches the relay");
+    let junk_secs = now_secs() - 3600;
+    let like = sealed_by(&fx.bob, &fx.group, 1.0).await;
+    let junk = helpers::stranded::unopenable_at(&like, 0, stamp(junk_secs));
+    relay.hold_only(std::slice::from_ref(&junk)).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
-    assert_eq!(out.circles_swept, 1);
+    assert_eq!(
+        (
+            out.circles_swept,
+            out.events_applied,
+            out.events_rejected_pre_auth
+        ),
+        (1, 1, 0),
+        "premise: the engine was handed the envelope"
+    );
     assert_eq!(
         out.events_deferred, 0,
         "an envelope the engine kept for its own re-peel is not a deferral"
@@ -735,11 +660,10 @@ async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
     let cursor = fx.alice_cursor().expect("the window advanced");
     assert!(
         cursor > junk_secs * 1000,
-        "the cursor must move past an envelope the engine retained; got {cursor} ms \
-         for an event dated {junk_secs} s",
+        "the cursor must move past an envelope the engine retained",
     );
 
-    let again = run_catchup_all_circles(&fx.alice, &relay_mgr, 20).await;
+    let again = sweep_over(&fx.alice, &relay_mgr).await;
     assert_eq!(again.events_deferred, 0, "nor may it hold a later sweep");
 }
 
@@ -752,7 +676,7 @@ async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
 // backwards, bounded above by the oldest event it has been served, until every
 // responding relay answers short.
 //
-// These drive the real `run_catchup_all_circles` against relays holding more
+// These drive the real `sweep` against relays holding more
 // than one page: the happy path (everything retrieved, cursor advances), a
 // poisoned paging boundary (must not curtail an honest relay's chase), a relay
 // that CLAMPS our `limit` the way every strfry deployment does (the truncation
@@ -765,98 +689,6 @@ async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
 // window (must terminate, and must NOT claim to have caught up), and a chase
 // that spends the whole wake budget (must still apply what it fetched).
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// The sweep's per-page fetch limit, mirrored from the private
-/// `catchup::CATCHUP_MAX_EVENTS_PER_PAGE`.
-///
-/// A window larger than one page is the whole premise here, so the number has to
-/// be named. It is deliberately the ONLY thing these tests take from the
-/// implementation: nothing below asserts a page count, a request shape, or a
-/// boundary value — only which events came back and where the cursor landed.
-const PAGE_LIMIT: usize = 500;
-
-/// A relay whose store the test seeds DIRECTLY, bypassing the socket.
-///
-/// Publishing a window larger than `PAGE_LIMIT` over the wire is not merely slow
-/// — `MockRelay` rate-limits writes to 60 events per minute, so it is
-/// impossible. Writing into the relay's own `MemoryDatabase` (shared with the
-/// running relay by `Arc`) stages the same relay CONTENTS deterministically and
-/// in milliseconds, and every read still goes through a real socket, a real REQ,
-/// and the relay's real NIP-01 `limit` / `until` handling — which is the part
-/// under test.
-struct SeededRelay {
-    _relay: LocalRelay,
-    url: String,
-    db: MemoryDatabase,
-    /// The endpoint that declines NIP-77 in front of the relay, when
-    /// [`SeededRelay::without_negentropy`] put one there.
-    _declines: Option<helpers::neg_wire::NegWire>,
-}
-
-impl SeededRelay {
-    async fn run() -> Self {
-        Self::with_cap(None).await
-    }
-
-    /// `cap` is the relay's NIP-11 `limitation.max_limit`: a REQ asking for more
-    /// is CLAMPED to it, never rejected (`nostr-relay-builder`'s
-    /// `max_filter_limit`, which is strfry's `maxFilterLimit` behaviour).
-    async fn with_cap(cap: Option<usize>) -> Self {
-        let mut builder = RelayBuilder::default();
-        if let Some(cap) = cap {
-            builder = builder.max_filter_limit(cap);
-        }
-        Self::from_builder(builder).await
-    }
-
-    async fn from_builder(builder: RelayBuilder) -> Self {
-        let _ = allow_ws_loopback_for_test();
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        let relay = LocalRelay::new(builder.database(db.clone()));
-        relay.run().await.expect("seeded relay");
-        let url = relay.url().await.to_string();
-        Self {
-            _relay: relay,
-            url,
-            db,
-            _declines: None,
-        }
-    }
-
-    /// This relay as one that does not speak NIP-77, reached through an
-    /// endpoint that answers every session with strfry's refusal: where the
-    /// pager is a circle's only catch-up, which is what the tests that use
-    /// it grade. On a relay that speaks NIP-77 a window the pager cannot
-    /// finish completes by reconciliation instead
-    /// (`same_second_events_across_a_page_boundary_are_all_recovered`).
-    async fn without_negentropy(self) -> Self {
-        let declines = helpers::neg_wire::NegWire::in_front_of(
-            &self.url,
-            helpers::neg_wire::NegPolicy::Notice("ERROR: bad msg: unknown cmd".into()),
-        )
-        .await;
-        Self {
-            url: declines.url.clone(),
-            _declines: Some(declines),
-            ..self
-        }
-    }
-
-    /// Stores `events` verbatim. A rejected save would silently shrink the
-    /// window under test, so each one is asserted.
-    async fn seed(&self, events: &[Event]) {
-        for ev in events {
-            assert!(
-                self.db.save_event(ev).await.expect("seed").is_success(),
-                "the relay must really hold every seeded event, or the window \
-                 under test is smaller than the test believes"
-            );
-        }
-    }
-}
 
 /// A TCP endpoint in front of a running relay that REFUSES its first connection
 /// and proxies every later one — one relay, reached on the second attempt.
@@ -909,7 +741,7 @@ async fn proxy_endpoint(relay_url: &str, what: &str) -> (String, tokio::net::Tcp
 }
 
 /// What [`TamperedRelay`] does to the relay's side of the wire.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Tamper {
     /// Forward everything unchanged. What a one-shot tamper becomes once it has
     /// fired.
@@ -955,18 +787,21 @@ enum Tamper {
     /// a conformant relay — one whose choice must not survive into what a caller
     /// reads.
     ReverseEveryPage,
-    /// Once [`INJECT`] holds an event, answer the next page with it as one
+    /// Once [`Injected`] holds an event, answer the next page with it as one
     /// more `EVENT`, filed under the page's own subscription, just before its
     /// `EOSE`. A hostile relay is not bound by the REQ's filter.
-    InjectBeforeEose,
+    InjectBeforeEose(Injected),
 }
 
-/// The event JSON [`Tamper::InjectBeforeEose`] slips in.
-static INJECT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// The event JSON [`Tamper::InjectBeforeEose`] slips in, until it has.
+type Injected = Arc<Mutex<Option<String>>>;
 
-/// How many events [`Tamper::InjectBeforeEose`] slipped in, for the test's
-/// anti-vacuity check.
-static INJECTED: AtomicUsize = AtomicUsize::new(0);
+/// A frame of the client's, as far as a test reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    Req,
+    Close,
+}
 
 /// A TCP endpoint in front of a running relay that forwards every WebSocket
 /// frame verbatim except where [`Tamper`] says otherwise.
@@ -986,17 +821,16 @@ static INJECTED: AtomicUsize = AtomicUsize::new(0);
 /// needs no unmasking.
 struct TamperedRelay {
     url: String,
-    /// NIP-01 `CLOSE`s this endpoint has seen the CLIENT send, over every
-    /// connection. Read by the test that asserts a read which gave up early
-    /// closes its own REQ.
-    closes: Arc<AtomicUsize>,
+    /// What the CLIENT said, in the order it reached this endpoint. Read by
+    /// the test that asserts a read which gave up early closes its own REQ.
+    said: Arc<Mutex<Vec<Said>>>,
 }
 
 impl TamperedRelay {
     async fn in_front_of(relay_url: &str, tamper: Tamper) -> Self {
         let (url, listener, target) = proxy_endpoint(relay_url, "the tampering endpoint").await;
-        let closes = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&closes);
+        let said = Arc::default();
+        let hears = Arc::clone(&said);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 let Ok(outbound) = tokio::net::TcpStream::connect(&target).await else {
@@ -1005,41 +839,28 @@ impl TamperedRelay {
                 tokio::spawn(pipe_tampered(
                     inbound,
                     outbound,
-                    tamper,
-                    Arc::clone(&counter),
+                    tamper.clone(),
+                    Arc::clone(&hears),
                 ));
             }
         });
-        Self { url, closes }
-    }
-
-    /// Blocks until the client has sent at least `n` `CLOSE`s, or fails.
-    ///
-    /// The bound is well under the SDK's own 10-second subscription timeout, so
-    /// a `CLOSE` seen inside it cannot be the auto-closing handler's: it is the
-    /// read's own.
-    async fn await_closes(&self, n: usize) -> usize {
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while self.closes.load(Ordering::Relaxed) < n && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        self.closes.load(Ordering::Relaxed)
+        Self { url, said }
     }
 }
 
 /// Pipes one client connection to `relay`, applying `tamper` to the relay's
-/// frames on the way back and counting the client's `CLOSE`s on the way out.
+/// frames on the way back and noting what the client says on the way out.
 async fn pipe_tampered(
     client: tokio::net::TcpStream,
     relay: tokio::net::TcpStream,
     mut tamper: Tamper,
-    closes: Arc<AtomicUsize>,
+    said: Arc<Mutex<Vec<Said>>>,
 ) {
     use tokio::io::AsyncWriteExt;
 
     let (from_client, mut to_client) = client.into_split();
     let (mut from_relay, to_relay) = relay.into_split();
-    tokio::spawn(count_client_closes(from_client, to_relay, closes));
+    tokio::spawn(note_client_frames(from_client, to_relay, said));
 
     // The HTTP 101 upgrade is not framed, so it is forwarded verbatim; framing
     // starts immediately after the blank line that ends it.
@@ -1085,25 +906,21 @@ async fn pipe_tampered(
                 held.push(frame);
                 continue;
             }
-            Tamper::InjectBeforeEose if payload.starts_with(br#"["EOSE""#) => {
-                let Some(json) = INJECT.lock().unwrap().take() else {
-                    if to_client.write_all(&frame).await.is_err() {
+            Tamper::InjectBeforeEose(slipped) if payload.starts_with(br#"["EOSE""#) => {
+                let json = slipped.lock().expect("the injected event").take();
+                if let Some(json) = json {
+                    let (_, subscription): (String, String) =
+                        serde_json::from_slice(payload).expect("an EOSE names its subscription");
+                    let subscription = serde_json::json!(subscription);
+                    let injected = format!(r#"["EVENT",{subscription},{json}]"#);
+                    if to_client
+                        .write_all(&long_text_frame(injected.as_bytes()))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
-                    continue;
-                };
-                let subscription: (String, String) =
-                    serde_json::from_slice(payload).expect("an EOSE names its subscription");
-                let injected = format!(r#"["EVENT",{},{json}]"#, serde_json::json!(subscription.1));
-                tamper = Tamper::Verbatim;
-                if to_client
-                    .write_all(&long_text_frame(injected.as_bytes()))
-                    .await
-                    .is_err()
-                {
-                    return;
                 }
-                INJECTED.fetch_add(1, Ordering::Relaxed);
             }
             Tamper::ReverseEveryPage if payload.starts_with(br#"["EOSE""#) => {
                 for buffered in std::mem::take(&mut held).into_iter().rev() {
@@ -1120,15 +937,16 @@ async fn pipe_tampered(
     }
 }
 
-/// Forwards the client's frames verbatim, tallying every NIP-01 `CLOSE`.
+/// Forwards the client's frames verbatim, noting every NIP-01 `REQ` and
+/// `CLOSE` before it goes on.
 ///
 /// Client→server frames ARE masked (RFC 6455 §5.1), so the payload is unmasked
 /// into a scratch copy to be read and the ORIGINAL bytes are what gets
 /// forwarded.
-async fn count_client_closes(
+async fn note_client_frames(
     mut from_client: tokio::net::tcp::OwnedReadHalf,
     mut to_relay: tokio::net::tcp::OwnedWriteHalf,
-    closes: Arc<AtomicUsize>,
+    said: Arc<Mutex<Vec<Said>>>,
 ) {
     use tokio::io::AsyncWriteExt;
 
@@ -1145,9 +963,14 @@ async fn count_client_closes(
             .enumerate()
             .map(|(i, byte)| byte ^ mask[i % 4])
             .collect();
-        if payload.starts_with(br#"["CLOSE""#) {
-            closes.fetch_add(1, Ordering::Relaxed);
-        }
+        let heard = if payload.starts_with(br#"["REQ""#) {
+            Some(Said::Req)
+        } else if payload.starts_with(br#"["CLOSE""#) {
+            Some(Said::Close)
+        } else {
+            None
+        };
+        said.lock().expect("what was said").extend(heard);
         if to_relay.write_all(&frame).await.is_err() {
             return;
         }
@@ -1287,13 +1110,13 @@ fn unparseable_window(h: &str, count: usize, newest_secs: i64) -> Vec<Event> {
         .map(|i| {
             let age = i64::try_from(count - 1 - i).expect("window size fits i64");
             let secs = newest_secs - age;
-            EventBuilder::new(Kind::Custom(445), format!("b3BhcXVl-{i}"))
+            EventBuilder::new(Kind::MlsGroupMessage, format!("b3BhcXVl-{i}"))
                 .tags(vec![
                     Tag::parse(["h", h]).unwrap(),
                     Tag::parse(["h", &hex::encode([0x11u8; 32])]).unwrap(),
                 ])
-                .custom_created_at(Timestamp::from(u64::try_from(secs).unwrap()))
-                .sign_with_keys(&signer)
+                .custom_created_at(stamp(secs))
+                .finalize(&signer)
                 .unwrap()
         })
         .collect()
@@ -1324,14 +1147,14 @@ async fn a_window_larger_than_one_page_is_retrieved_whole_and_then_advances() {
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
     let backlog = PAGE_LIMIT + 88;
-    let newest_secs = haven_core::util::unix_now_secs() - 60;
+    let newest_secs = now_secs() - 60;
     let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, newest_secs);
     let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
     relay.seed(&window).await;
 
-    let swept_from = haven_core::util::unix_now_secs();
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
-    let swept_to = haven_core::util::unix_now_secs();
+    let swept_from = now_secs();
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+    let swept_to = now_secs();
 
     assert!(
         swept_from > newest_secs,
@@ -1393,7 +1216,7 @@ async fn an_ancient_paging_boundary_cannot_curtail_another_relays_backlog() {
     let fx = build_two_member_circle(vec![poisoned.url.clone(), honest.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let now = haven_core::util::unix_now_secs();
+    let now = now_secs();
     // The honest relay: more than one page of recent events, so its own page
     // comes back truncated with a RECENT bottom.
     let honest_backlog = PAGE_LIMIT + 88;
@@ -1412,7 +1235,7 @@ async fn an_ancient_paging_boundary_cannot_curtail_another_relays_backlog() {
     assert_eq!(poisoned_window.len(), PAGE_LIMIT);
     poisoned.seed(&poisoned_window).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth,
@@ -1456,20 +1279,16 @@ async fn an_ancient_paging_boundary_cannot_curtail_another_relays_backlog() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_that_clamps_our_limit_still_gets_fully_drained() {
     // Exactly the strfry default, and exactly `tooling/e2e/strfry.conf`.
-    let relay = SeededRelay::with_cap(Some(500)).await;
+    let relay = SeededRelay::with_cap(500).await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
     let backlog = PAGE_LIMIT + 100;
-    let window = unparseable_window(
-        &hex::encode(fx.nostr_group_id),
-        backlog,
-        haven_core::util::unix_now_secs() - 60,
-    );
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, now_secs() - 60);
     let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
     relay.seed(&window).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth, backlog,
@@ -1499,42 +1318,24 @@ async fn a_relay_that_clamps_our_limit_still_gets_fully_drained() {
 /// next sweep's floor sits only `GROUP_RESUBSCRIBE_BUFFER_SECS` below the
 /// cursor — a stranded COMMIT there breaks the epoch chain for good.
 ///
-/// A `QueryPolicy` that refuses every bounded-below REQ stages exactly that: the
+/// A relay that refuses every bounded-below REQ stages exactly that: the
 /// first page (which asks only for `until = window open`) is served in full, and
 /// the chase's second page (`until = boundary`, strictly older) is closed
 /// unanswered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chase_page_that_is_never_served_holds_the_cursor() {
-    /// Refuses any REQ whose `until` is older than `serve_above`, i.e. every
-    /// page of a backward chase but not the first.
-    #[derive(Debug)]
-    struct RefuseChasePages {
-        serve_above: Timestamp,
-    }
-
-    impl QueryPolicy for RefuseChasePages {
-        fn admit_query<'a>(
-            &'a self,
-            query: &'a nostr::Filter,
-            _addr: &'a std::net::SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
-            Box::pin(async move {
-                match query.until {
-                    Some(until) if until < self.serve_above => {
-                        PolicyResult::Reject("chase page withheld".to_string())
-                    }
-                    _ => PolicyResult::Accept,
-                }
-            })
-        }
-    }
-
-    let now = haven_core::util::unix_now_secs();
+    let now = now_secs();
     let newest_secs = now - 60;
-    let relay = SeededRelay::from_builder(RelayBuilder::default().query_policy(RefuseChasePages {
-        // Above every seeded event, so only the un-chased first page passes.
-        serve_above: Timestamp::from(u64::try_from(newest_secs).unwrap()),
-    }))
+    // Refuses any REQ whose `until` is older than every seeded event, i.e. every
+    // page of a backward chase but not the first.
+    let serve_above = stamp(newest_secs);
+    let relay = SeededRelay::judging(move |query| {
+        if query.until.is_some_and(|until| until < serve_above) {
+            Admits::Refuse
+        } else {
+            Admits::Serve
+        }
+    })
     .await
     .without_negentropy()
     .await;
@@ -1545,7 +1346,7 @@ async fn a_chase_page_that_is_never_served_holds_the_cursor() {
     let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, newest_secs);
     relay.seed(&window).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth, PAGE_LIMIT,
@@ -1583,7 +1384,7 @@ async fn a_flood_of_future_dated_events_cannot_freeze_the_cursor() {
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let now = haven_core::util::unix_now_secs();
+    let now = now_secs();
     // A full page of forgeries dated an hour ahead, plus three genuine events in
     // the window that must still be delivered and applied.
     relay
@@ -1591,9 +1392,9 @@ async fn a_flood_of_future_dated_events_cannot_freeze_the_cursor() {
         .await;
     relay.seed(&unparseable_window(&h, 3, now - 120)).await;
 
-    let swept_from = haven_core::util::unix_now_secs();
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
-    let swept_to = haven_core::util::unix_now_secs();
+    let swept_from = now_secs();
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+    let swept_to = now_secs();
 
     assert_eq!(
         out.events_rejected_pre_auth, 3,
@@ -1630,14 +1431,14 @@ async fn a_window_the_pager_cannot_finish_holds_the_cursor_and_says_so() {
 
     // One second, more than one page of events in it.
     let pileup = PAGE_LIMIT + 88;
-    let at_secs = haven_core::util::unix_now_secs() - 300;
+    let at_secs = now_secs() - 300;
     let window = unparseable_window(&hex::encode(fx.nostr_group_id), pileup, at_secs)
         .into_iter()
         .map(|ev| {
             EventBuilder::new(ev.kind, ev.content.clone())
                 .tags(ev.tags.to_vec())
-                .custom_created_at(Timestamp::from(u64::try_from(at_secs).unwrap()))
-                .sign_with_keys(&Keys::generate())
+                .custom_created_at(stamp(at_secs))
+                .finalize(&Keys::generate())
                 .unwrap()
         })
         .collect::<Vec<_>>();
@@ -1652,7 +1453,7 @@ async fn a_window_the_pager_cannot_finish_holds_the_cursor_and_says_so() {
 
     // Terminating at all is half the property: an `until` chain that trusted the
     // relay to descend would re-request this same second forever.
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.windows_truncated, 1,
@@ -1692,20 +1493,16 @@ async fn a_window_the_pager_cannot_finish_holds_the_cursor_and_says_so() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_that_caps_below_our_page_size_still_gets_fully_drained() {
     // Well under `PAGE_LIMIT`, so no page can ever reach our own limit.
-    let relay = SeededRelay::with_cap(Some(100)).await;
+    let relay = SeededRelay::with_cap(100).await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
     let backlog = 250;
-    let window = unparseable_window(
-        &hex::encode(fx.nostr_group_id),
-        backlog,
-        haven_core::util::unix_now_secs() - 60,
-    );
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, now_secs() - 60);
     let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
     relay.seed(&window).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth, backlog,
@@ -1758,7 +1555,7 @@ async fn a_fetch_cut_off_by_its_own_timeout_is_not_read_as_a_complete_window() {
     // Disjoint stores at the SAME timestamps: read in full, this window is
     // complete, which is what makes the hold below the cut-off's doing.
     let each = 3;
-    let newest_secs = haven_core::util::unix_now_secs() - 60;
+    let newest_secs = now_secs() - 60;
     honest
         .seed(&unparseable_window(&h, each, newest_secs))
         .await;
@@ -1766,7 +1563,7 @@ async fn a_fetch_cut_off_by_its_own_timeout_is_not_read_as_a_complete_window() {
         .seed(&unparseable_window(&h, each, newest_secs))
         .await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth,
@@ -1808,12 +1605,12 @@ async fn a_short_page_is_only_drained_when_the_relay_said_so() {
     let relay = SeededRelay::run().await;
     let cut = TamperedRelay::in_front_of(&relay.url, Tamper::CutAtEose { forward_first: 0 }).await;
     let h = hex::encode([0x7Au8; 32]);
-    let window = unparseable_window(&h, 4, haven_core::util::unix_now_secs() - 60);
+    let window = unparseable_window(&h, 4, now_secs() - 60);
     relay.seed(&window).await;
 
-    let filter = nostr::Filter::new()
-        .kind(Kind::Custom(445))
-        .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
         .limit(500);
     let relay_mgr = RelayManager::new();
 
@@ -1826,7 +1623,7 @@ async fn a_short_page_is_only_drained_when_the_relay_said_so() {
         .await
         .expect("the per-relay fetch never fails as a whole");
 
-    let ids = |outcomes: &[haven_core::relay::RelayFetchOutcome]| {
+    let ids = |outcomes: &[RelayFetchOutcome]| {
         let mut ids: Vec<_> = outcomes
             .iter()
             .flat_map(|o| o.events.iter().map(|e| e.id))
@@ -1886,17 +1683,13 @@ async fn a_relay_that_overruns_the_req_limit_is_capped_and_not_called_finished()
     let doubled = TamperedRelay::in_front_of(&relay.url, Tamper::DoubleEveryEvent).await;
     let h = hex::encode([0x6Cu8; 32]);
     relay
-        .seed(&unparseable_window(
-            &h,
-            6,
-            haven_core::util::unix_now_secs() - 60,
-        ))
+        .seed(&unparseable_window(&h, 6, now_secs() - 60))
         .await;
 
     let asked_for = 4;
-    let filter = nostr::Filter::new()
-        .kind(Kind::Custom(445))
-        .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
         .limit(asked_for);
     let relay_mgr = RelayManager::new();
     let overrun = relay_mgr
@@ -1948,12 +1741,12 @@ async fn an_eose_for_another_subscription_does_not_finish_this_read() {
     let confusing =
         TamperedRelay::in_front_of(&relay.url, Tamper::EoseForAnotherSubscription).await;
     let h = hex::encode([0x4Eu8; 32]);
-    let window = unparseable_window(&h, 4, haven_core::util::unix_now_secs() - 60);
+    let window = unparseable_window(&h, 4, now_secs() - 60);
     relay.seed(&window).await;
 
-    let filter = nostr::Filter::new()
-        .kind(Kind::Custom(445))
-        .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
         .limit(500);
     let outcome = RelayManager::new()
         .fetch_events_per_relay(filter, std::slice::from_ref(&confusing.url))
@@ -1990,16 +1783,12 @@ async fn a_page_is_ordered_by_this_device_and_not_by_the_relay() {
     let backwards = TamperedRelay::in_front_of(&relay.url, Tamper::ReverseEveryPage).await;
     let h = hex::encode([0x5Du8; 32]);
     relay
-        .seed(&unparseable_window(
-            &h,
-            5,
-            haven_core::util::unix_now_secs() - 60,
-        ))
+        .seed(&unparseable_window(&h, 5, now_secs() - 60))
         .await;
 
-    let filter = nostr::Filter::new()
-        .kind(Kind::Custom(445))
-        .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
         .limit(500);
     let relay_mgr = RelayManager::new();
     let straight = relay_mgr
@@ -2013,7 +1802,7 @@ async fn a_page_is_ordered_by_this_device_and_not_by_the_relay() {
         .expect("the per-relay fetch never fails as a whole")
         .remove(0);
 
-    let order = |o: &haven_core::relay::RelayFetchOutcome| {
+    let order = |o: &RelayFetchOutcome| {
         o.events
             .iter()
             .map(|e| (e.created_at.as_secs(), e.id))
@@ -2053,35 +1842,35 @@ async fn a_read_that_gives_up_early_closes_its_own_req() {
     let doubled = TamperedRelay::in_front_of(&relay.url, Tamper::FloodWithoutFinishing).await;
     let h = hex::encode([0x3Fu8; 32]);
     relay
-        .seed(&unparseable_window(
-            &h,
-            6,
-            haven_core::util::unix_now_secs() - 60,
-        ))
+        .seed(&unparseable_window(&h, 6, now_secs() - 60))
         .await;
 
-    let filter = nostr::Filter::new()
-        .kind(Kind::Custom(445))
-        .custom_tag(nostr::SingleLetterTag::lowercase(nostr::Alphabet::H), h)
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
         .limit(4);
-    // Bound to a variable on purpose: dropping the manager tears the pool down,
-    // and a `CLOSE` still queued on the writer would go with it.
+    // One manager, so both reads are made on its one connection.
     let relay_mgr = RelayManager::new();
-    let capped = relay_mgr
-        .fetch_events_per_relay(filter, std::slice::from_ref(&doubled.url))
-        .await
-        .expect("the per-relay fetch never fails as a whole")
-        .remove(0);
-    assert!(
-        !capped.drained,
-        "precondition: this read really did give up before the relay finished"
-    );
+    for _ in 1..=2 {
+        let capped = relay_mgr
+            .fetch_events_per_relay(filter.clone(), std::slice::from_ref(&doubled.url))
+            .await
+            .expect("the per-relay fetch never fails as a whole")
+            .remove(0);
+        assert!(
+            !capped.drained && !capped.events.is_empty(),
+            "precondition: this read really did give up before the relay finished"
+        );
+    }
 
-    assert!(
-        doubled.await_closes(1).await >= 1,
-        "a REQ this device stopped reading must be closed by this device: \
-         nothing else will until the subscription's own timeout, and the relay \
-         streams into a channel nobody is draining for as long as it is open"
+    // The second read got events, so its REQ has been heard: the first read's
+    // CLOSE comes before it, or this device left that REQ open when it stopped
+    // reading it.
+    let said = doubled.said.lock().expect("what was said").clone();
+    assert_eq!(
+        said.get(..3),
+        Some(&[Said::Req, Said::Close, Said::Req][..]),
+        "a read this device gave up on was not closed before the next one"
     );
 }
 
@@ -2110,14 +1899,14 @@ async fn a_confirming_page_cut_off_before_the_relay_finished_holds_the_cursor() 
     let severed_fx = build_two_member_circle(vec![cut.url.clone()]).await;
     let whole_fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let backlog = 4;
-    let newest = haven_core::util::unix_now_secs() - 60;
+    let newest = now_secs() - 60;
     for ngid in [severed_fx.nostr_group_id, whole_fx.nostr_group_id] {
         relay
             .seed(&unparseable_window(&hex::encode(ngid), backlog, newest))
             .await;
     }
 
-    let severed = run_catchup_all_circles(&severed_fx.alice, &relay_mgr, 60).await;
+    let severed = sweep_over(&severed_fx.alice, &relay_mgr).await;
     assert_eq!(
         severed.events_rejected_pre_auth, backlog,
         "precondition: the whole window really was retrieved, so the cut landed \
@@ -2137,9 +1926,9 @@ async fn a_confirming_page_cut_off_before_the_relay_finished_holds_the_cursor() 
 
     // The control, without which the assertions above would pass just as well
     // for an implementation that never advances anything.
-    let opened_at = haven_core::util::unix_now_secs();
-    let whole = run_catchup_all_circles(&whole_fx.alice, &relay_mgr, 60).await;
-    let closed_at = haven_core::util::unix_now_secs();
+    let opened_at = now_secs();
+    let whole = sweep_over(&whole_fx.alice, &relay_mgr).await;
+    let closed_at = now_secs();
     assert_eq!(
         whole.events_rejected_pre_auth, backlog,
         "the same window, over an uncut connection"
@@ -2174,12 +1963,12 @@ async fn a_relay_that_finished_cannot_vouch_for_one_that_was_cut_off() {
     // same second and the chase's confirming round asks both of them the same
     // question. Read in full, that round completes the window; that is what
     // makes the hold below attributable to the cut and to nothing else.
-    let newest = haven_core::util::unix_now_secs() - 60;
+    let newest = now_secs() - 60;
     let each = 3;
     honest.seed(&unparseable_window(&h, each, newest)).await;
     flaky.seed(&unparseable_window(&h, each, newest)).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth,
@@ -2231,7 +2020,7 @@ async fn a_relay_cut_off_on_every_sweep_holds_the_cursor_but_not_for_ever() {
     // than of the calendar. Deep enough that DOUBLING the page overruns a
     // 500-event REQ; if that page limit ever grows, the first assertion below
     // fails loudly rather than quietly staging nothing.
-    let newest = haven_core::util::unix_now_secs() - 5;
+    let newest = now_secs() - 5;
     honest.seed(&unparseable_window(&h, 3, newest)).await;
     backing.seed(&stacked_window(&h, 5, 51, newest)).await;
 
@@ -2241,7 +2030,7 @@ async fn a_relay_cut_off_on_every_sweep_holds_the_cursor_but_not_for_ever() {
     let mut advanced_on: Option<usize> = None;
     let mut still_unfinished = false;
     for sweep in 1..=6 {
-        let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 25).await;
+        let out = sweep_over(&fx.alice, &relay_mgr).await;
         if sweep == 1 {
             assert_eq!(
                 fx.alice_cursor(),
@@ -2291,36 +2080,20 @@ async fn a_relay_cut_off_on_every_sweep_holds_the_cursor_but_not_for_ever() {
 /// relay slow to answer the first REQ is enough.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_that_answers_only_a_later_page_cannot_complete_the_window() {
-    /// Refuses any REQ whose `until` is at or above `serve_below`: the window's
-    /// unbounded-looking FIRST page, and nothing beneath it.
-    #[derive(Debug)]
-    struct RefuseTheFirstPage {
-        serve_below: Timestamp,
-    }
-
-    impl QueryPolicy for RefuseTheFirstPage {
-        fn admit_query<'a>(
-            &'a self,
-            query: &'a nostr::Filter,
-            _addr: &'a std::net::SocketAddr,
-        ) -> BoxedFuture<'a, PolicyResult> {
-            Box::pin(async move {
-                match query.until {
-                    Some(until) if until < self.serve_below => PolicyResult::Accept,
-                    _ => PolicyResult::Reject("first page withheld".to_string()),
-                }
-            })
-        }
-    }
-
-    let now = haven_core::util::unix_now_secs();
+    let now = now_secs();
     let honest = SeededRelay::run().await;
     // Serves anything the chase asks for, nothing the opening page does.
-    let late =
-        SeededRelay::from_builder(RelayBuilder::default().query_policy(RefuseTheFirstPage {
-            serve_below: Timestamp::from(u64::try_from(now - 30).unwrap()),
-        }))
-        .await;
+    // (Refuses a REQ whose `until` is at or above this: the window's
+    // unbounded-looking FIRST page, and nothing beneath it.)
+    let serve_below = stamp(now - 30);
+    let late = SeededRelay::judging(move |query| {
+        if query.until.is_some_and(|until| until < serve_below) {
+            Admits::Serve
+        } else {
+            Admits::Refuse
+        }
+    })
+    .await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![honest.url.clone(), late.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
@@ -2344,7 +2117,7 @@ async fn a_relay_that_answers_only_a_later_page_cannot_complete_the_window() {
     late.seed(&below).await;
     late.seed(&above).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth,
@@ -2367,48 +2140,6 @@ async fn a_relay_that_answers_only_a_later_page_cannot_complete_the_window() {
     );
 }
 
-/// Alice (the circle's admin) authors a chain of two commits — add a member,
-/// then remove them — and publishes both to `relay_url`. Returns the removed
-/// member's pubkey and the SECOND commit's `created_at`, which is a whole second
-/// above the first's so that which one a relay serves first is a fact about
-/// their timestamps rather than a tie-break.
-async fn alice_adds_then_removes(
-    fx: &TwoMemberCircle,
-    relay_mgr: &RelayManager,
-    relay_url: &str,
-) -> (String, i64) {
-    let relays = [relay_url.to_string()];
-    let (_charlie, charlie_keys, charlie_member, _charlie_dir) =
-        mint_member(&["wss://charlie-inbox.example.com".to_string()]).await;
-    let charlie_hex = charlie_keys.public_key().to_hex();
-
-    let (add, _) = fx
-        .alice
-        .add_members_for_test(&fx.mls_group_id, &[charlie_member])
-        .await
-        .expect("alice adds charlie");
-    relay_mgr
-        .publish_event(&add, &relays)
-        .await
-        .expect("the add commit reaches the relay");
-    wait_until_after(i64::try_from(add.created_at.as_secs()).expect("fits")).await;
-
-    let remove = fx
-        .alice
-        .remove_members_for_test(&fx.mls_group_id, std::slice::from_ref(&charlie_hex))
-        .await
-        .expect("alice removes charlie");
-    relay_mgr
-        .publish_event(&remove, &relays)
-        .await
-        .expect("the remove commit reaches the relay");
-
-    (
-        charlie_hex,
-        i64::try_from(remove.created_at.as_secs()).expect("created_at fits"),
-    )
-}
-
 /// Two DEPENDENT commits split across pages: the later one arrives FIRST, and
 /// what the sweep does with it.
 ///
@@ -2418,44 +2149,64 @@ async fn alice_adds_then_removes(
 /// uses envelopes the pre-engine parse refuses, which can have no predecessor at
 /// all.
 ///
-/// What actually happens is not buffering. A `kind:445`'s OUTER layer is keyed
-/// by the MLS exporter of the epoch it was SENT in, so a commit authored one
-/// epoch ahead of the receiver does not reach the inner MLS layer to be buffered
-/// there — it fails to peel, which the engine reports as `Stale` and the sweep
-/// therefore does NOT hold the cursor at (the module's "What is deliberately NOT
-/// held back": the engine keeps it as a retryable row, and holding would freeze
-/// every client temporarily unable to decrypt).
+/// A `kind:445`'s OUTER layer is keyed by the MLS exporter of the epoch it was
+/// SENT in, so a commit authored one epoch ahead of the receiver does not reach
+/// the inner MLS layer: it fails to peel, and the engine retains it
+/// (`TransportDeferred`). The sweep therefore does NOT hold the cursor at it —
+/// holding would freeze every client temporarily unable to decrypt.
 ///
-/// MDK v0.9.4 retries that row only inside an advance and schedules none for it,
+/// MDK retries that row only inside an advance and schedules none for it,
 /// so the predecessor landing a page later is what has to re-drive it: its epoch
 /// change owes the group an advance, and the pair converges inside the sweep
-/// that fetched it (C7, `docs/MDK_UPSTREAM_TRACKER.md`). Before that edge it
-/// waited for a later sweep's re-fetch — a recovery a device whose window had
-/// moved past the pair never got.
+/// that fetched it (C7, `docs/MDK_UPSTREAM_TRACKER.md`). The wake's own time is
+/// spent when the sweep ends, so no advance of its closing hold can be what
+/// converges them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_dependent_commits_split_across_pages_converge_in_the_sweep_that_fetched_them() {
     // Two events per page, so the two commits land in pages of their own below
     // two filler events.
-    let relay = SeededRelay::with_cap(Some(2)).await;
+    let relay = SeededRelay::with_cap(2).await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let cursor_stream = group_cursor_stream(&hex::encode(fx.nostr_group_id));
-    let bob_epoch_before = fx.bob.group_epoch(&fx.mls_group_id).await.expect("epoch");
-    let (charlie_hex, second_secs) = alice_adds_then_removes(&fx, &relay_mgr, &relay.url).await;
+    let bob_epoch_before = epoch(&fx.bob, &fx.group);
 
+    // Alice adds Charlie and then removes him: a chain of two, dated seconds
+    // apart so that which one the relay serves first is a fact about their
+    // dates rather than a tie-break.
+    let charlie = CircleMember::new();
+    let (add, _) = fx
+        .alice
+        .circle
+        .add_members_for_test(&fx.group, &[invitable(&charlie).await])
+        .await
+        .expect("alice adds charlie");
+    relay.hold_only(&[]).await;
+    let removed = fx
+        .alice
+        .circle
+        .remove_members_driven(&fx.group, &[charlie.pubkey_hex()])
+        .await
+        .expect("alice removes charlie");
+    assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+    let remove = relay.group_messages().await.remove(0);
+    let second_secs = now_secs() - 40;
     // Two filler events above both commits, so page 1 is spent on them, page 2
     // delivers the SECOND commit alone and page 3 its predecessor.
-    let newest_filler = second_secs + 2;
+    relay
+        .hold_only(&[
+            dated(&add, stamp(second_secs - 1)),
+            dated(&remove, stamp(second_secs)),
+        ])
+        .await;
     relay
         .seed(&unparseable_window(
             &hex::encode(fx.nostr_group_id),
             2,
-            newest_filler,
+            second_secs + 2,
         ))
         .await;
-    wait_until_after(newest_filler).await;
 
-    let out = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
+    let out = run_catchup_in_background(&fx.bob.circle, &relay_mgr, AMPLE_SECS, WINDOW_SPENT).await;
 
     assert_eq!(out.circles_swept, 1);
     assert_eq!(
@@ -2468,26 +2219,20 @@ async fn two_dependent_commits_split_across_pages_converge_in_the_sweep_that_fet
         "precondition: both commits reached the engine and got a verdict from it"
     );
     assert_eq!(
-        fx.bob.group_epoch(&fx.mls_group_id).await.expect("epoch"),
+        epoch(&fx.bob, &fx.group),
         bob_epoch_before + 2,
         "the later commit cannot peel on arrival — its outer layer is keyed by \
          an epoch Bob had not reached — so the predecessor's epoch change a page \
          later must re-drive it inside this sweep"
     );
     assert!(
-        !fx.bob
-            .session()
-            .member_pubkeys(&fx.mls_group_id)
-            .await
-            .expect("roster")
-            .contains(&charlie_hex),
+        !roster(&fx.bob, &fx.group).contains(&charlie.pubkey_hex()),
         "which is visible in the roster: the removal has taken effect"
     );
     assert_eq!(
         out.events_deferred, 0,
-        "and it is NOT a deferral: an unpeelable event is `Stale`, which the \
-         sweep deliberately does not hold the cursor at — holding would freeze \
-         the cursor of any client temporarily unable to decrypt"
+        "and it is NOT a deferral: the sweep deliberately does not hold the \
+         cursor at an envelope the engine retains"
     );
     assert_eq!(
         out.windows_truncated, 0,
@@ -2495,12 +2240,8 @@ async fn two_dependent_commits_split_across_pages_converge_in_the_sweep_that_fet
          nothing"
     );
     assert!(
-        fx.bob
-            .read_sync_cursor(&cursor_stream)
-            .expect("cursor read")
-            .is_some_and(|ms| ms > second_secs * 1000),
-        "so the cursor passes both commits, both of them applied; got {:?}",
-        fx.bob.read_sync_cursor(&cursor_stream),
+        fx.bob_cursor().is_some_and(|ms| ms > second_secs * 1000),
+        "so the cursor passes both commits, both of them applied",
     );
 }
 
@@ -2539,11 +2280,11 @@ async fn a_relay_unreachable_for_the_first_page_does_not_freeze_the_window() {
     // window whose whole content sits in the sweep's opening second cannot be
     // completed by any relay (see the module docs' paging section), which would
     // make the assertions below unreachable for a reason this test is not about.
-    let newest_secs = haven_core::util::unix_now_secs() - 60;
+    let newest_secs = now_secs() - 60;
     let window = unparseable_window(&hex::encode(fx.nostr_group_id), 3, newest_secs);
     relay.seed(&window).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.relay_errors, 1,
@@ -2573,31 +2314,6 @@ async fn a_relay_unreachable_for_the_first_page_does_not_freeze_the_window() {
     );
 }
 
-/// Answers every REQ, a fixed `delay` later.
-///
-/// It is what lets the two tests below place the deadline where they need it BY
-/// CONSTRUCTION instead of by racing the machine: a delay smaller than the
-/// budget spends part of it per round, a delay larger than the budget spends all
-/// of it on the opening fetch. A slow or loaded runner only ever moves the fetch
-/// later, which is the direction both tests already assume.
-#[derive(Debug)]
-struct DelayEveryQuery {
-    delay: Duration,
-}
-
-impl QueryPolicy for DelayEveryQuery {
-    fn admit_query<'a>(
-        &'a self,
-        _query: &'a nostr::Filter,
-        _addr: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
-        Box::pin(async move {
-            tokio::time::sleep(self.delay).await;
-            PolicyResult::Accept
-        })
-    }
-}
-
 /// A chase that spends the whole wake budget must still APPLY the pages it
 /// managed to fetch.
 ///
@@ -2608,26 +2324,30 @@ impl QueryPolicy for DelayEveryQuery {
 /// every fetched event without touching one of them, and the next wake — with
 /// the cursor untouched and the same backlog waiting — repeats it. The circle
 /// never converges, so a stranded commit stays stranded however many wakes go by.
+///
+/// The relay serves the first page and never answers the second, so the
+/// budget runs out mid-chase on any machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chase_that_spends_the_wake_budget_still_applies_what_it_fetched() {
-    let relay = SeededRelay::from_builder(RelayBuilder::default().query_policy(DelayEveryQuery {
-        delay: Duration::from_secs(1),
-    }))
+    let newest_secs = now_secs() - 60;
+    let (_never, unanswered) = watch::channel(false);
+    let serve_above = stamp(newest_secs);
+    let relay = SeededRelay::judging(move |query| {
+        if query.until.is_some_and(|until| until < serve_above) {
+            Admits::Once(unanswered.clone())
+        } else {
+            Admits::Serve
+        }
+    })
     .await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
-    // Five pages of backlog against a three-second budget: the chase cannot
-    // finish, and the first page is fetched with seconds of budget to spare.
     let backlog = 5 * PAGE_LIMIT;
-    let window = unparseable_window(
-        &hex::encode(fx.nostr_group_id),
-        backlog,
-        haven_core::util::unix_now_secs() - 60,
-    );
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, newest_secs);
     relay.seed(&window).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 3).await;
+    let out = run_catchup_in_background(&fx.alice.circle, &relay_mgr, 3, MAY_NOT_SEND).await;
 
     assert!(
         out.deadline_hit,
@@ -2635,11 +2355,9 @@ async fn a_chase_that_spends_the_wake_budget_still_applies_what_it_fetched() {
     );
     // Deliberately "> 0" and not a page count. What the livelock was is
     // "applied NOTHING", and this counter can only be reached by an event that
-    // really went through the engine, so any non-zero value refutes it. A floor
-    // of one whole page would instead be asserting that this machine can ingest
-    // 500 events inside the budget the fetch left over — a property of the
-    // machine, not of the sweep, and the kind of assertion that is green until
-    // it is flaky on a loaded runner.
+    // really went through the sweep's ingest. A floor of one whole page would
+    // instead be asserting that this machine can ingest 500 events inside the
+    // budget the fetch left over.
     assert!(
         out.events_rejected_pre_auth > 0,
         "a sweep that spent its budget fetching must still have ingested what it \
@@ -2662,51 +2380,45 @@ async fn a_chase_that_spends_the_wake_budget_still_applies_what_it_fetched() {
 /// A sweep whose OPENING fetch outlives the entire wake budget still applies one
 /// event.
 ///
-/// The test above places the deadline mid-chase and then relies on some budget
-/// having survived the first fetch, which is a property of the machine: starve
-/// it — a loaded runner, an instrumented build, a slow relay — and the fetch
-/// alone spends the whole wake. The ingest loop then reaches its very first
-/// event already out of time, defers the page it just paid for, and leaves the
-/// cursor exactly where the next wake will start. That wake re-fetches the same
-/// page and repeats it, so the circle never converges however many wakes pass —
-/// the livelock the module header promises is gone ("pages are applied as they
-/// arrive").
+/// The test above places the deadline mid-chase. Starve the budget further — a
+/// loaded phone, a slow relay — and the opening fetch alone spends the whole
+/// wake. The ingest loop then reaches its very first event already out of time;
+/// were it to defer the page it just paid for, the next wake would re-fetch the
+/// same page and repeat it, so the circle would never converge however many
+/// wakes pass.
 ///
-/// So this pins the guarantee where it is decided rather than where it usually
-/// holds. A 2 s query delay against a 1 s budget puts the deadline BEHIND the
-/// opening fetch by construction, and load can only widen that gap, never close
-/// it: there is no machine fast enough to make this test green by luck.
+/// The relay answers the page only once the budget, counted from its own
+/// receipt of the REQ, is over: the sweep's deadline was set before it sent
+/// that REQ, so it has passed on any machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fetch_that_outlives_the_whole_budget_still_applies_one_event() {
-    let relay = SeededRelay::from_builder(RelayBuilder::default().query_policy(DelayEveryQuery {
-        delay: Duration::from_secs(2),
-    }))
-    .await;
+    const BUDGET_SECS: u64 = 1;
+    let relay = SeededRelay::judging(|_| Admits::OnceIn(Duration::from_secs(BUDGET_SECS))).await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
 
     let backlog = 4;
-    let window = unparseable_window(
-        &hex::encode(fx.nostr_group_id),
-        backlog,
-        haven_core::util::unix_now_secs() - 60,
-    );
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, now_secs() - 60);
     relay.seed(&window).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 1).await;
+    let out =
+        run_catchup_in_background(&fx.alice.circle, &relay_mgr, BUDGET_SECS, MAY_NOT_SEND).await;
 
     assert!(
         out.deadline_hit,
-        "precondition: a 1 s budget must really have expired during a 2 s fetch"
+        "precondition: the budget must really have expired during the fetch"
     );
     assert_eq!(
         out.events_rejected_pre_auth, 1,
-        "the sweep spent its whole budget fetching this page, so it must apply          one of it — applying none leaves the next wake starting exactly here,          re-fetching exactly this, forever"
+        "the sweep spent its whole budget fetching this page, so it must apply \
+         one of it — applying none leaves the next wake starting exactly here, \
+         re-fetching exactly this, forever"
     );
     assert_eq!(
         out.events_deferred,
         backlog - 1,
-        "and exactly one: the floor redeems the fetch, it does not license          ingesting the rest of the page past the deadline"
+        "and exactly one: the floor redeems the fetch, it does not license \
+         ingesting the rest of the page past the deadline"
     );
     assert_eq!(
         fx.alice_cursor(),
@@ -2731,28 +2443,17 @@ async fn a_fetch_that_outlives_the_whole_budget_still_applies_one_event() {
 async fn a_genuine_location_in_a_later_page_is_still_applied_and_persisted() {
     // Two events per page, so four events make a four-round chase — no
     // 500-event seeding needed to reach one.
-    let relay = SeededRelay::with_cap(Some(2)).await;
-    let relay_mgr = RelayManager::new();
+    let relay = SeededRelay::with_cap(2).await;
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-
-    let (loc_event, _, _) = fx
-        .bob
-        .seal_location_for_test(
-            &fx.mls_group_id,
-            &LocationMessage::new(48.858_37, 2.294_481),
-        )
-        .await
-        .expect("bob encrypts a location");
-    relay_mgr
-        .publish_event(&loc_event, std::slice::from_ref(&relay.url))
-        .await
-        .expect("bob's location reaches the relay");
-    let loc_secs = i64::try_from(loc_event.created_at.as_secs()).expect("created_at fits");
 
     // Three unparseable events, one per second, all NEWER than the location, so
     // the location is the OLDEST thing in the window and the chase reaches it
     // only on its third page.
+    let loc_secs = now_secs() - 60;
     let newest_junk = loc_secs + 3;
+    relay
+        .hold_only(&[fix_at(&fx, &fx.bob, 48.858_37, 2.294_481, loc_secs).await])
+        .await;
     relay
         .seed(&unparseable_window(
             &hex::encode(fx.nostr_group_id),
@@ -2760,9 +2461,8 @@ async fn a_genuine_location_in_a_later_page_is_still_applied_and_persisted() {
             newest_junk,
         ))
         .await;
-    wait_until_after(newest_junk).await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep(&fx.alice).await;
 
     assert_eq!(
         out.events_applied, 1,
@@ -2783,15 +2483,14 @@ async fn a_genuine_location_in_a_later_page_is_still_applied_and_persisted() {
 
     let rows = fx.alice_peer_locations();
     assert_eq!(rows.len(), 1, "exactly one peer row");
-    assert_eq!(rows[0].sender_pubkey, fx.bob_keys.public_key().to_hex());
+    assert!(rows[0].sender_pubkey == fx.bob.pubkey_hex(), "bob's");
     assert!((rows[0].latitude - 48.858_37).abs() < 1e-9);
     assert!((rows[0].longitude - 2.294_481).abs() < 1e-9);
 
     assert!(
         fx.alice_cursor()
             .is_some_and(|cursor| cursor > newest_junk * 1000),
-        "and the completed window advances past everything it retrieved; got {:?}",
-        fx.alice_cursor(),
+        "and the completed window advances past everything it retrieved",
     );
 }
 
@@ -2805,7 +2504,7 @@ async fn a_genuine_location_in_a_later_page_is_still_applied_and_persisted() {
 // converging. A halted chase therefore persists the `until` it stopped at, and
 // the next sweep spends a SECOND pass resuming there.
 //
-// These drive the real `run_catchup_all_circles` over successive sweeps: the
+// These drive the real `sweep` over successive sweeps: the
 // backlog is walked down to its oldest event, the same backlog with the floor
 // thrown away never is, and a relay serving forged timestamps cannot move the
 // floor out of the band this device asked in.
@@ -2818,11 +2517,8 @@ const MAX_SWEEPS: usize = 8;
 /// A backlog `span` seconds deep holding TWO events per second, all strictly
 /// newer than `oldest_secs` and none of them newer than `oldest_secs + span`.
 ///
-/// Two per second rather than one because the chase descends by SECONDS, not by
-/// events: a backlog deep enough to outlast a sweep's page budget therefore
-/// costs a test the wall-clock seconds it spans, waiting for the sweep's own
-/// anchor to rise above it. Packing the events makes the same budget bind over
-/// half the span.
+/// Two per second rather than one: the chase descends by SECONDS, not by
+/// events, so the same page budget binds over half the span.
 fn packed_window(h: &str, span: usize, oldest_secs: i64) -> Vec<Event> {
     stacked_window(
         h,
@@ -2838,7 +2534,7 @@ fn packed_window(h: &str, span: usize, oldest_secs: i64) -> Vec<Event> {
 /// "Reached" is then not a counter: it is the peer's decrypted coordinates
 /// appearing in Alice's store, which can only happen once a sweep has paged all
 /// the way down to it. The relay clamps every `limit` to four, so the budget
-/// binds over a span a test can afford to wait out.
+/// binds over a few seconds of history.
 struct BackloggedCircle {
     _relay: SeededRelay,
     relay_mgr: RelayManager,
@@ -2849,29 +2545,13 @@ struct BackloggedCircle {
 
 impl BackloggedCircle {
     async fn build() -> Self {
-        let relay = SeededRelay::with_cap(Some(4))
-            .await
-            .without_negentropy()
-            .await;
-        let relay_mgr = RelayManager::new();
+        let relay = SeededRelay::with_cap(4).await.without_negentropy().await;
         let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-
-        let (loc_event, _, _) = fx
-            .bob
-            .seal_location_for_test(
-                &fx.mls_group_id,
-                &LocationMessage::new(-33.856_78, 151.215_28),
-            )
-            .await
-            .expect("bob encrypts a location");
-        relay_mgr
-            .publish_event(&loc_event, std::slice::from_ref(&relay.url))
-            .await
-            .expect("bob's location reaches the relay");
-        let loc_secs = i64::try_from(loc_event.created_at.as_secs()).expect("created_at fits");
-
+        let loc_secs = now_secs() - 60;
         let span = 15;
-        let newest_secs = loc_secs + i64::try_from(span).expect("span fits i64");
+        relay
+            .hold_only(&[fix_at(&fx, &fx.bob, -33.856_78, 151.215_28, loc_secs).await])
+            .await;
         relay
             .seed(&packed_window(
                 &hex::encode(fx.nostr_group_id),
@@ -2879,13 +2559,11 @@ impl BackloggedCircle {
                 loc_secs,
             ))
             .await;
-        wait_until_after(newest_secs).await;
-
         Self {
             _relay: relay,
-            relay_mgr,
+            relay_mgr: RelayManager::new(),
             fx,
-            newest_secs,
+            newest_secs: loc_secs + i64::try_from(span).expect("span fits i64"),
         }
     }
 }
@@ -2917,7 +2595,7 @@ async fn a_backlog_bigger_than_one_sweep_is_walked_down_to_its_oldest_event() {
     let mut finished_at: Option<i64> = None;
     for sweep in 1..=MAX_SWEEPS {
         let resumed_at = fx.alice_floor();
-        run_catchup_all_circles(&fx.alice, relay_mgr, 60).await;
+        sweep_over(&fx.alice, relay_mgr).await;
         if reached_on.is_none() && !fx.alice_peer_locations().is_empty() {
             reached_on = Some(sweep);
         }
@@ -2951,7 +2629,7 @@ async fn a_backlog_bigger_than_one_sweep_is_walked_down_to_its_oldest_event() {
 
     let rows = fx.alice_peer_locations();
     assert_eq!(rows.len(), 1, "exactly one peer row");
-    assert_eq!(rows[0].sender_pubkey, fx.bob_keys.public_key().to_hex());
+    assert!(rows[0].sender_pubkey == fx.bob.pubkey_hex(), "bob's");
     assert!((rows[0].latitude - -33.856_78).abs() < 1e-9);
     assert!((rows[0].longitude - 151.215_28).abs() < 1e-9);
 
@@ -2998,7 +2676,7 @@ async fn a_backlog_bigger_than_one_sweep_is_walked_down_to_its_oldest_event() {
     );
     let mut caught_up = false;
     for _ in 1..=MAX_SWEEPS {
-        run_catchup_all_circles(&fx.alice, relay_mgr, 60).await;
+        sweep_over(&fx.alice, relay_mgr).await;
         if fx.alice_cursor().is_some_and(|ms| ms > newest_secs * 1000) {
             caught_up = true;
             break;
@@ -3026,8 +2704,9 @@ async fn the_same_backlog_is_never_reached_when_the_resume_point_is_discarded() 
     let (fx, relay_mgr) = (&backlogged.fx, &backlogged.relay_mgr);
 
     for _ in 0..MAX_SWEEPS {
-        run_catchup_all_circles(&fx.alice, relay_mgr, 60).await;
+        sweep_over(&fx.alice, relay_mgr).await;
         fx.alice
+            .circle
             .clear_backfill_floor(&fx.cursor_stream())
             .expect("discard the resume point");
     }
@@ -3068,19 +2747,13 @@ async fn the_same_backlog_is_never_reached_when_the_resume_point_is_discarded() 
 /// handed us.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forged_timestamp_cannot_drag_the_backfill_floor_out_of_our_own_band() {
-    let poisoned = SeededRelay::with_cap(Some(2))
-        .await
-        .without_negentropy()
-        .await;
-    let honest = SeededRelay::with_cap(Some(2))
-        .await
-        .without_negentropy()
-        .await;
+    let poisoned = SeededRelay::with_cap(2).await.without_negentropy().await;
+    let honest = SeededRelay::with_cap(2).await.without_negentropy().await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![poisoned.url.clone(), honest.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let now = haven_core::util::unix_now_secs();
+    let now = now_secs();
     let newest_secs = now - 60;
     honest.seed(&unparseable_window(&h, 21, newest_secs)).await;
 
@@ -3094,7 +2767,7 @@ async fn a_forged_timestamp_cannot_drag_the_backfill_floor_out_of_our_own_band()
         .seed(&unparseable_window(&h, 1, now + 86_400))
         .await;
 
-    let first = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let first = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         first.events_rejected_pre_auth, 10,
@@ -3126,7 +2799,7 @@ async fn a_forged_timestamp_cannot_drag_the_backfill_floor_out_of_our_own_band()
 
     // The second sweep resumes, and the forged bottom is no more able to pull the
     // floor down on a resumed pass than on the first one.
-    run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    sweep_over(&fx.alice, &relay_mgr).await;
     let resumed = fx
         .alice_floor()
         .expect("the descent is still unfinished, so it still has a resume point");
@@ -3157,10 +2830,7 @@ async fn a_forged_timestamp_cannot_drag_the_backfill_floor_out_of_our_own_band()
 /// never resume a descent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resume_point_the_cursor_has_passed_is_refused_and_repaired() {
-    let relay = SeededRelay::with_cap(Some(4))
-        .await
-        .without_negentropy()
-        .await;
+    let relay = SeededRelay::with_cap(4).await.without_negentropy().await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
@@ -3169,7 +2839,7 @@ async fn a_resume_point_the_cursor_has_passed_is_refused_and_repaired() {
     // A backlog no single pass can drain, so the sweep below really does halt
     // and really does have a resume point to record.
     let span = 20;
-    let newest_secs = haven_core::util::unix_now_secs() - 5;
+    let newest_secs = now_secs() - 5;
     relay
         .seed(&packed_window(
             &h,
@@ -3184,13 +2854,15 @@ async fn a_resume_point_the_cursor_has_passed_is_refused_and_repaired() {
     let cursor_secs = newest_secs - 300;
     let stale_floor = cursor_secs - 400;
     fx.alice
+        .circle
         .advance_sync_cursor(&stream, cursor_secs * 1000)
         .expect("seed a cursor a live session could have written");
     fx.alice
+        .circle
         .lower_backfill_floor(&stream, stale_floor)
         .expect("a resume point from an earlier, lower cursor");
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.windows_truncated, 1,
@@ -3212,7 +2884,7 @@ async fn a_resume_point_the_cursor_has_passed_is_refused_and_repaired() {
     // The repair is what the next sweep needs: it resumes into the fresh point
     // and drives the descent below it, which is the behaviour the stale floor
     // had been blocking.
-    run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    sweep_over(&fx.alice, &relay_mgr).await;
     let descended = fx.alice_floor();
     assert!(
         descended.is_none_or(|f| f < repaired),
@@ -3240,15 +2912,12 @@ async fn a_resume_point_the_cursor_has_passed_is_refused_and_repaired() {
 /// issued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clamped_pile_up_at_the_boundary_cannot_hide_the_backlog_under_it() {
-    let relay = SeededRelay::with_cap(Some(2))
-        .await
-        .without_negentropy()
-        .await;
+    let relay = SeededRelay::with_cap(2).await.without_negentropy().await;
     let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let h = hex::encode(fx.nostr_group_id);
 
-    let boundary_secs = haven_core::util::unix_now_secs() - 60;
+    let boundary_secs = now_secs() - 60;
     let beneath = 6;
     // Exactly the relay's cap, sharing one second: the page it serves for
     // `until = boundary` is the page it already served, to the byte.
@@ -3258,7 +2927,7 @@ async fn a_clamped_pile_up_at_the_boundary_cannot_hide_the_backlog_under_it() {
         .seed(&unparseable_window(&h, beneath, boundary_secs - 1))
         .await;
 
-    let out = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
 
     assert_eq!(
         out.events_rejected_pre_auth,
@@ -3279,7 +2948,7 @@ async fn a_clamped_pile_up_at_the_boundary_cannot_hide_the_backlog_under_it() {
     // The second sweep resumes below where this one ran out of budget and
     // finishes the band, which is what turns the hold above into a delay rather
     // than a stall.
-    let again = run_catchup_all_circles(&fx.alice, &relay_mgr, 60).await;
+    let again = sweep_over(&fx.alice, &relay_mgr).await;
     assert_eq!(again.windows_truncated, 0, "the resumed descent finished");
     assert!(
         fx.alice_cursor().is_some(),
@@ -3291,71 +2960,51 @@ async fn a_clamped_pile_up_at_the_boundary_cannot_hide_the_backlog_under_it() {
 // C7 — a chained commit backlog (`docs/MDK_UPSTREAM_TRACKER.md` row C7)
 // ============================================================================
 
-/// One CONFIRMED admin relay-list commit from Alice (Rule 13).
-async fn alice_confirmed_commit(fx: &TwoMemberCircle, relays: &[&str]) -> Event {
-    let relays: Vec<String> = relays.iter().map(|r| (*r).to_string()).collect();
-    fx.alice
-        .update_relays_for_test(&fx.mls_group_id, &relays)
-        .await
-        .expect("alice makes a relay-list commit")
-}
-
-async fn group_epoch(manager: &CircleManager, gid: &GroupId) -> u64 {
-    manager.group_epoch(gid).await.expect("epoch")
-}
-
-/// Leaves Bob holding the newer of two chained commits unapplied with the
-/// older one applied and nothing advanced since, and returns the epoch he
-/// started at.
+/// Bob stranded half way through a chain of two commits of Alice's
+/// ([`strand`]) and his process started again, over a relay that holds
+/// nothing. The epoch he began at.
 ///
-/// Through the bare engine seam: the newer commit cannot peel at Bob's epoch,
-/// and the older one is held for its convergence window (MDK's pinned policy
-/// v1). Exactly one advance, at the older commit's cutoff, applies it; the
-/// newer one, peelable only now, opens a second window that nothing serves.
-/// Every Haven plane serves that too, so only a process killed between the two
-/// advances leaves this state behind.
-async fn strand_bob(fx: &TwoMemberCircle, relay_url: &str) -> u64 {
-    let n = group_epoch(&fx.bob, &fx.mls_group_id).await;
-    let older = alice_confirmed_commit(fx, &[relay_url, "wss://group-b.example.com"]).await;
-    let newer = alice_confirmed_commit(fx, &[relay_url]).await;
-    for commit in [&newer, &older] {
-        fx.bob
-            .session()
-            .process_event(commit)
-            .await
-            .expect("bob's engine takes the commit");
+/// Every sweep below is a wake's whose own time is spent when it ends, so an
+/// advance is the sweep's, never one of its closing hold's.
+async fn strand_bob_across_a_restart(
+    fx: TwoMemberCircle,
+    home: &SeededRelay,
+    beside: &SeededRelay,
+) -> (TwoMemberCircle, u64) {
+    let mut chain = Vec::new();
+    for relays in [
+        vec![home.url.clone(), beside.url.clone()],
+        vec![home.url.clone()],
+    ] {
+        chain.push(
+            fx.alice
+                .circle
+                .update_relays_for_test(&fx.group, &relays)
+                .await
+                .expect("alice makes a relay-list commit"),
+        );
     }
-    let cutoff = fx
-        .bob
-        .session()
-        .receive_retick_after(&fx.mls_group_id)
-        .await
-        .expect("the older commit owes a convergence cutoff");
-    tokio::time::sleep(cutoff).await;
-    fx.bob
-        .session()
-        .advance_for_receive(&fx.mls_group_id)
-        .await
-        .expect("bob serves the older commit's cutoff");
+    let chain = <[Event; 2]>::try_from(chain).expect("two commits");
+    let n = strand(&fx.bob, &fx.group, &chain).await;
+    home.hold_only(&[]).await;
+    beside.hold_only(&[]).await;
+    let bob = fx.bob.reopen();
     assert_eq!(
-        group_epoch(&fx.bob, &fx.mls_group_id).await,
+        epoch(&bob, &fx.group),
         n + 1,
-        "precondition: the older commit applied and the newer one did not"
+        "precondition: opening the session drains nothing by itself"
     );
-    n
+    (TwoMemberCircle { bob, ..fx }, n)
 }
 
-/// Bob's session reopened over the same store, as a restart leaves it.
-fn reopen_bob(fx: TwoMemberCircle) -> (CircleManager, Vec<TempDir>) {
-    let TwoMemberCircle {
-        bob,
-        bob_keys,
-        _dirs: dirs,
-        ..
-    } = fx;
-    drop(bob);
-    let bob = CircleManager::new_unencrypted(dirs[1].path(), &bob_keys).expect("reopen bob");
-    (bob, dirs)
+async fn sweep_out_of_window(member: &CircleMember, budget_secs: u64) -> CatchupOutcome {
+    run_catchup_in_background(
+        &member.circle,
+        &RelayManager::new(),
+        budget_secs,
+        WINDOW_SPENT,
+    )
+    .await
 }
 
 /// The first sweep of a freshly opened session drains a row an earlier process
@@ -3363,19 +3012,11 @@ fn reopen_bob(fx: TwoMemberCircle) -> (CircleManager, Vec<TempDir>) {
 /// `two_dependent_commits_split_across_pages_converge_in_the_sweep_that_fetched_them`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_sweep_of_a_session_drains_a_backlog_an_earlier_process_retained() {
-    let relay = SeededRelay::run().await;
-    let relay_mgr = RelayManager::new();
+    let (relay, beside) = (SeededRelay::run().await, SeededRelay::run().await);
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let gid = fx.mls_group_id.clone();
-    let n = strand_bob(&fx, &relay.url).await;
-    let (bob, _dirs) = reopen_bob(fx);
-    assert_eq!(
-        group_epoch(&bob, &gid).await,
-        n + 1,
-        "precondition: opening the session drains nothing by itself"
-    );
+    let (fx, n) = strand_bob_across_a_restart(fx, &relay, &beside).await;
 
-    let out = run_catchup_all_circles(&bob, &relay_mgr, 20).await;
+    let out = sweep_out_of_window(&fx.bob, AMPLE_SECS).await;
 
     assert_eq!(
         (out.events_applied, out.events_deferred),
@@ -3383,9 +3024,9 @@ async fn the_first_sweep_of_a_session_drains_a_backlog_an_earlier_process_retain
         "precondition: the relay holds nothing, so no inbound event moved Bob"
     );
     assert_eq!(
-        group_epoch(&bob, &gid).await,
+        epoch(&fx.bob, &fx.group),
         n + 2,
-        "the session's first sweep must advance every circle once"
+        "the session's first sweep must advance every circle the engine named"
     );
 }
 
@@ -3394,24 +3035,21 @@ async fn the_first_sweep_of_a_session_drains_a_backlog_an_earlier_process_retain
 /// and hands the advance back, so the next sweep in the session still owes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_out_of_budget_hands_the_open_advance_back() {
-    let relay = SeededRelay::run().await;
-    let relay_mgr = RelayManager::new();
+    let (relay, beside) = (SeededRelay::run().await, SeededRelay::run().await);
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let gid = fx.mls_group_id.clone();
-    let n = strand_bob(&fx, &relay.url).await;
-    let (bob, _dirs) = reopen_bob(fx);
+    let (fx, n) = strand_bob_across_a_restart(fx, &relay, &beside).await;
 
-    let spent = run_catchup_all_circles(&bob, &relay_mgr, 0).await;
+    let spent = sweep_out_of_window(&fx.bob, 0).await;
     assert!(spent.deadline_hit, "precondition: the budget was spent");
     assert_eq!(
-        group_epoch(&bob, &gid).await,
+        epoch(&fx.bob, &fx.group),
         n + 1,
         "a sweep with no budget left must not advance anything"
     );
 
-    let _ = run_catchup_all_circles(&bob, &relay_mgr, 20).await;
+    let _ = sweep_out_of_window(&fx.bob, AMPLE_SECS).await;
     assert_eq!(
-        group_epoch(&bob, &gid).await,
+        epoch(&fx.bob, &fx.group),
         n + 2,
         "and the next sweep must still owe, and run, the open-time advance"
     );
@@ -3420,86 +3058,100 @@ async fn a_sweep_out_of_budget_hands_the_open_advance_back() {
 /// An advance is owed once per naming: a sweep drains what the engine named,
 /// and the sweep after it advances nothing nobody has named since — which is
 /// what keeps a quiet circle's cost to nothing per sweep.
+///
+/// An advance of the second sweep would show: Bob is given a commit whose
+/// window has passed, which the next advance, whoever makes it, applies.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_open_advance_runs_once_per_session() {
-    let relay = SeededRelay::run().await;
-    let relay_mgr = RelayManager::new();
+    let (relay, beside) = (SeededRelay::run().await, SeededRelay::run().await);
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
-    let n = strand_bob(&fx, &relay.url).await;
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
-    let (epoch, advances) = (
-        group_epoch(&fx.bob, &fx.mls_group_id).await,
-        fx.bob.session().advances_for_test(&fx.mls_group_id),
+    let (fx, n) = strand_bob_across_a_restart(fx, &relay, &beside).await;
+    let _ = sweep_out_of_window(&fx.bob, AMPLE_SECS).await;
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        n + 2,
+        "premise: the first sweep drained what the engine named"
     );
-    assert!(
-        epoch > n,
-        "premise: bob's circle advanced past the stranding"
-    );
+    let bait = fx.commit_at(now_secs()).await;
+    let _ = fx
+        .bob
+        .circle
+        .ingest_for_test(&bait)
+        .await
+        .expect("the engine takes the commit");
+    fx.bob.clocks.pass_the_window();
+    let _ = fx.bob.circle.receive_state().take_owed_advance();
 
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
+    let _ = sweep_out_of_window(&fx.bob, AMPLE_SECS).await;
 
     assert_eq!(
-        (
-            group_epoch(&fx.bob, &fx.mls_group_id).await,
-            fx.bob.session().advances_for_test(&fx.mls_group_id),
-        ),
-        (epoch, advances),
+        epoch(&fx.bob, &fx.group),
+        n + 2,
         "a sweep advanced a circle nobody had named since the last one drained it",
+    );
+    resolve(&fx.bob, &fx.group).await;
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        n + 3,
+        "premise: an advance would have shown"
     );
 }
 
-/// The sweep a wake runs applies the commit and proposes nothing: it makes no
-/// commit, wherever it runs. The engine mints the leave again in its
-/// maintenance, once for an epoch, so the sweep's advance runs none; the
-/// first full advance mints it, under a record.
+/// The sweep a wake runs applies the commit and sends nothing of its own: a
+/// proposal no relay was sent waits for a hold that may send one. The leave is
+/// not lost by it: the first full drive once the send the wake declined is due
+/// again sends the leave for the epoch the circle is at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_wake_sweep_leaves_the_leave_for_the_first_full_advance() {
     let relay = SeededRelay::run().await;
-    let relay_mgr = RelayManager::new();
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let _superseded = fx
-        .bob
-        .propose_leave(&fx.mls_group_id)
-        .await
-        .expect("bob proposes to leave")
-        .expect("a first leave in this epoch proposes");
-    let commit = alice_confirmed_commit(&fx, &[&relay.url, "wss://group-b.example.com"]).await;
-    relay.seed(std::slice::from_ref(&commit)).await;
-    let before = group_epoch(&fx.bob, &fx.mls_group_id).await;
+    let _superseded = bob_leaves(&fx).await;
+    let commit = fx.commit_at(now_secs() - 30).await;
+    relay.hold_only(std::slice::from_ref(&commit)).await;
+    let before = epoch(&fx.bob, &fx.group);
 
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
+    let _ = sweep(&fx.bob).await;
 
-    let stored = relay_mgr
-        .fetch_events(
-            nostr::Filter::new().kind(Kind::Custom(445)),
-            std::slice::from_ref(&relay.url),
-            None,
-        )
-        .await
-        .expect("read the relay back");
     assert_eq!(
-        group_epoch(&fx.bob, &fx.mls_group_id).await,
+        epoch(&fx.bob, &fx.group),
         before + 1,
         "premise: the sweep applied the commit",
     );
     assert!(
-        stored.iter().all(|event| event.id == commit.id),
+        relay.group_messages().await == [commit.clone()],
         "the wake's sweep published something of its own",
     );
 
-    let advanced = fx
-        .bob
-        .session()
-        .advance_for_drive(&fx.mls_group_id, 0)
-        .await
-        .expect("the full advance runs");
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    let mut sent = relay.group_messages().await;
+    sent.retain(|event| event.id != commit.id);
     assert_eq!(
-        advanced.proposals.len(),
+        sent.len(),
         1,
-        "the leave the wake's sweep did not propose was lost: the first full advance \
-         minted none",
+        "the leave the wake's sweep did not send was lost: the first full advance \
+         sent none",
     );
+    assert!(
+        is_bobs_leave(&fx, &sent[0]).await,
+        "what the first full advance sent is not the leave",
+    );
+}
+
+/// Whether Alice's engine reads `event` as a member's leave: it owes that
+/// member's eviction once it has taken it in.
+async fn is_bobs_leave(fx: &TwoMemberCircle, event: &Event) -> bool {
+    assert!(
+        eviction_due_in(&fx.alice, &fx.group).await.is_none(),
+        "premise: no leave has reached alice"
+    );
+    let _ = fx
+        .alice
+        .circle
+        .ingest_for_test(event)
+        .await
+        .expect("alice takes the proposal");
+    eviction_due_in(&fx.alice, &fx.group).await.is_some()
 }
 
 /// A relay can answer a circle's catch-up page with anything: here, a
@@ -3510,400 +3162,258 @@ async fn the_wake_sweep_leaves_the_leave_for_the_first_full_advance() {
 /// nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_welcome_a_relay_slips_into_a_catchup_page_joins_nothing() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let (mallory, mallory_keys, _, _mallory_dir) = mint_member(std::slice::from_ref(&url)).await;
-    let hostile = TamperedRelay::in_front_of(&url, Tamper::InjectBeforeEose).await;
+    let relay = SeededRelay::run().await;
+    let slipped = Injected::default();
+    let hostile =
+        TamperedRelay::in_front_of(&relay.url, Tamper::InjectBeforeEose(Arc::clone(&slipped)))
+            .await;
     let fx = build_two_member_circle(vec![hostile.url.clone()]).await;
 
-    let bobs_package = build_kp_maintenance_events(
-        fx.bob.session(),
-        &fx.bob_keys,
-        &["wss://kp.example.com".to_string()],
-        None,
-        None,
-    )
-    .await
-    .expect("bob's public key package")
-    .event;
+    let mallory = CircleMember::new();
     let lure = mallory
+        .circle
         .create_circle(
-            &mallory_keys,
-            vec![MemberKeyPackage {
-                key_package_event: bobs_package,
-                inbox_relays: vec![url.clone()],
-                nip65_relays: vec![],
-                nip65_write_relays: vec![],
-            }],
-            &CircleConfig::new("Lure").with_relays(vec![url.clone()]),
+            &mallory.keys,
+            vec![invitable(&fx.bob).await],
+            &CircleConfig::new("Lure").with_relays([relay.url.clone()]),
         )
         .await
         .expect("a stranger founds a group with bob in it");
-    *INJECT.lock().unwrap() = Some(lure.welcome_events[0].event.as_json());
-    let before = INJECTED.load(Ordering::Relaxed);
+    *slipped.lock().expect("the injected event") = Some(lure.welcome_events[0].event.as_json());
 
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
+    let _ = sweep(&fx.bob).await;
 
     assert!(
-        INJECTED.load(Ordering::Relaxed) > before,
+        slipped.lock().expect("the injected event").is_none(),
         "anti-vacuity: the Welcome reached bob in a catch-up page"
     );
     let lure_group = &lure.circle.mls_group_id;
     assert!(
-        fx.bob
-            .session()
-            .find_group(lure_group)
-            .await
-            .unwrap()
-            .is_none(),
+        fx.bob.host().view(lure_group).is_none(),
         "the engine never saw the Welcome, so bob joined nothing"
     );
-    assert!(fx.bob.get_circle(lure_group).await.unwrap().is_none());
-    assert_eq!(
-        fx.bob
-            .session()
-            .pending_application_output_count_for_test()
-            .await
-            .unwrap(),
-        0
+    assert!(fx
+        .bob
+        .circle
+        .get_circle(lure_group)
+        .expect("the store is read")
+        .is_none());
+    let bob = fx.bob.closed();
+    assert!(
+        closed_store(&bob)
+            .list_pending_application_events()
+            .expect("the store is read")
+            .is_empty(),
+        "bob's session was left owing something for it"
     );
+}
+
+/// The MLS store of a member whose process ended.
+fn closed_store(member: &helpers::ClosedMember) -> storage_sqlite::SqliteAccountStorage {
+    let (db, key) = mls_db(member.dir.path());
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    storage_sqlite::SqliteAccountStorage::open_encrypted_with_options(
+        db,
+        &key,
+        haven_core::nostr::mls::StorageConfig::test_storage_options(),
+    )
+    .expect("the closed store opens")
 }
 
 // ── The sweep that drives ────────────────────────────────────────────────────
 //
-// `run_catchup_driving` stages what it surfaces under durable fanouts and
-// sends them through the fanout driver. The transport is scripted and the
-// driver's clock is the test's: the relay under test serves the fetches and is
-// never sent a commit.
+// The foreground sweep stages what it surfaces under durable records and the
+// session's own transport sends them, to relays that tell what they were
+// handed. What a relay's wait is measured on is the sweeping member's clock.
 
-/// The driver's clock, set by the test.
-struct DriveClock(std::sync::atomic::AtomicU64);
+/// Longer than any relay's wait after the first few calls that went
+/// unanswered.
+const PAST_THE_WAIT: Duration = Duration::from_mins(5);
 
-impl DriveClock {
-    const ORIGIN: u64 = 1_700_000_000_000;
-
-    const fn at(offset_ms: u64) -> Self {
-        Self(std::sync::atomic::AtomicU64::new(Self::ORIGIN + offset_ms))
-    }
-
-    fn set(&self, offset_ms: u64) {
-        self.0.store(Self::ORIGIN + offset_ms, Ordering::SeqCst);
-    }
-}
-
-impl FanoutClock for DriveClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-/// The publisher of whatever has no record. It acknowledges everything and
-/// keeps what it was handed: a sweep that drives hands it nothing it recorded.
-#[derive(Default)]
-struct Ladder(std::sync::Mutex<Vec<Event>>);
-
-impl Ladder {
-    fn handed(&self) -> Vec<Event> {
-        self.0.lock().expect("ladder").clone()
-    }
-}
-
-impl UnrecordedPublisher for Ladder {
-    fn publish_unrecorded<'a>(
-        &'a self,
-        event: &'a Event,
-        relays: &'a [String],
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Vec<haven_core::relay::fanout::UnrecordedAnswer>>
-                + Send
-                + 'a,
-        >,
-    > {
-        let acked: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> = {
-            Box::pin(async move {
-                self.0.lock().expect("ladder").push(event.clone());
-                true
-            })
-        };
-        Box::pin(
-            async move { haven_core::relay::fanout::UnrecordedAnswer::all(relays, acked.await) },
-        )
-    }
-
-    fn publish_authenticated<'a>(
-        &'a self,
-        _signer: std::sync::Arc<haven_core::relay::nip42::Nip42Signer>,
-        _event: &'a nostr::Event,
-        _relay: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = haven_core::relay::identity::AuthSendOutcome>
-                + Send
-                + 'a,
-        >,
-    > {
-        haven_core::relay::fanout::scripted::not_resent()
-    }
-}
-
-fn driving<'a>(
-    transport: &'a ScriptedFanout,
-    ladder: &'a Ladder,
-    clock: &'a DriveClock,
-) -> Publishing<'a, dyn FanoutSend + 'a> {
-    Publishing {
-        fanout: transport,
-        publisher: ladder,
-        clock,
-        deadline_ms: None,
-        mode: &DriveMode::Full,
-    }
-}
-
-async fn records_of(manager: &CircleManager, group: &GroupId) -> Vec<FanoutProbe> {
-    let mut records = Vec::new();
-    for id in manager
-        .session()
-        .fanout_ids_for_test(group)
+/// The records `member` keeps for the circle of what it still sends.
+async fn records_of(member: &CircleMember, group: &GroupId) -> Vec<FanoutRead> {
+    member
+        .circle
+        .stored_reads_for_test(group, &[])
         .await
         .expect("the store is read")
-    {
-        records.extend(
-            manager
-                .session()
-                .fanout_probe_for_test(&id)
-                .await
-                .expect("the store is read"),
-        );
-    }
-    records
+        .fanouts
 }
 
-async fn roster(manager: &CircleManager, group: &GroupId) -> Vec<String> {
-    manager
-        .session()
-        .member_pubkeys(group)
-        .await
-        .expect("roster")
+/// The circle on one relay that serves what it keeps and answers as told.
+async fn circle_on_a_telling_relay() -> (Relay, TwoMemberCircle) {
+    let relay = Relay::start().await;
+    relay.behind.serve_kept();
+    let fx = build_two_member_circle(vec![relay.url().to_owned()]).await;
+    (relay, fx)
 }
 
-/// Bob's leave proposal, on the relay and a second old.
-async fn bob_leaves(fx: &TwoMemberCircle, relay_mgr: &RelayManager, url: &str) -> Event {
-    let proposal = fx
-        .bob
-        .propose_leave(&fx.mls_group_id)
+/// Has `relay` keep `event`, as if its sender had just published it.
+async fn keeps(relay: &Relay, event: &Event) {
+    relay.answers(Answer::Accepted);
+    RelayManager::new()
+        .publish_event(event, &[relay.url().to_owned()])
         .await
-        .expect("bob proposes leave")
-        .expect("a first leave in this epoch proposes");
-    relay_mgr
-        .publish_event(&proposal, &[url.to_string()])
-        .await
-        .expect("the leave proposal reaches the relay");
-    wait_until_after(i64::try_from(proposal.created_at.as_secs()).expect("created_at fits")).await;
-    proposal
+        .expect("the relay takes it");
+    let _ = relay.taken();
+}
+
+/// The one event `relay` was handed since it was last asked, however often.
+fn the_one_handed(relay: &Relay) -> Event {
+    let handed = relay.taken();
+    let first = handed.first().expect("the relay was handed an event");
+    assert!(
+        handed.iter().all(|event| event == first),
+        "the relay was handed more than one event"
+    );
+    first.clone()
+}
+
+/// Whether the relay layer refuses `event` as one a record owns.
+async fn only_the_record_sends(event: &Event, relay: &Relay) -> bool {
+    matches!(
+        RelayManager::new()
+            .publish_event(event, &[relay.url().to_owned()])
+            .await,
+        Err(RelayError::FanoutOwned)
+    )
 }
 
 /// An owed removal is published from the sweep that surfaces it, and
 /// survives a kill there. The eviction of a member who left is recorded as a
-/// durable fanout in the hold that stages it and sent through the driver: a
+/// durable fanout in the hold that stages it and sent by the runtime: a
 /// relay that never answers leaves it staged and awaiting — never applied,
 /// never rolled back — and the next session's sweep sends the same bytes
-/// again before it fetches anything. While the record stands, no other
-/// publisher of this device will send that event.
+/// again. While the record stands, no other publisher of this device will
+/// send that event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn a_removal_owed_after_a_departure_is_published_promptly_from_catchup() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let bob_hex = fx.bob_keys.public_key().to_hex();
-    let group = fx.mls_group_id.clone();
-    let epoch_before = group_epoch(&fx.alice, &group).await;
-    let proposal = bob_leaves(&fx, &relay_mgr, &url).await;
+    let (relay, fx) = circle_on_a_telling_relay().await;
+    let (bob_hex, group) = (fx.bob.pubkey_hex(), fx.group.clone());
+    let epoch_before = epoch(&fx.alice, &group);
+    let proposal = bob_leaves(&fx).await;
+    keeps(&relay, &proposal).await;
 
-    let transport = ScriptedFanout::default();
-    transport.answer(&url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(0);
-    let out = run_catchup_driving(
-        &fx.alice,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
+    relay.answers(Answer::HangUp);
+    let _ = foreground_through_a_departure(&fx.alice, &fx.group).await;
 
-    let calls = transport.calls();
-    assert_eq!(
-        calls.len(),
-        1,
-        "the eviction was not sent once to its relay"
-    );
-    let eviction = Event::from_json(&calls[0].payload).expect("a signed event");
-    assert!(eviction.kind == Kind::Custom(445) && eviction.id != proposal.id);
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(&fx.alice, &group).await)
-        .unwrap_or_else(|_| panic!("the eviction has exactly one record"));
-    assert_eq!(
-        (record.event_id, record.mls, record.targets.as_slice()),
-        (eviction.id, FanoutMls::Pending, std::slice::from_ref(&url)),
+    let eviction = the_one_handed(&relay);
+    assert!(eviction.id != proposal.id, "premise: it is alice's own");
+    let records = records_of(&fx.alice, &group).await;
+    assert!(
+        records.len() == 1
+            && records[0].event == eviction
+            && records[0].standing == FanoutStanding::Pending
+            && records[0].relays == [(relay.url().to_owned(), false)],
+        "the eviction has exactly one record, for its one relay",
     );
     assert!(
-        ladder.handed().is_empty(),
-        "a recorded eviction was also handed to the publisher of what has no record",
-    );
-    assert!(
-        matches!(
-            fx.alice.session().epoch_state(&group).await,
-            Some(EpochState::PendingPublish(_))
-        ),
+        staged(&fx.alice, &group).await.is_some(),
         "an unanswered eviction was applied or rolled back",
     );
     assert!(
-        out.retry_after_ms.is_some_and(|wait| wait >= BUSY_RETRY_MS) && !out.drive_errored,
-        "the sweep did not say when its record is next due",
+        only_the_record_sends(&eviction, &relay).await && relay.taken().is_empty(),
+        "another publisher of this device sent the recorded eviction",
     );
-    // One sender: the driver.
-    assert!(matches!(
-        relay_mgr
-            .publish_event(&eviction, std::slice::from_ref(&url))
-            .await,
-        Err(RelayError::FanoutOwned)
-    ));
-    assert!(!relay_mgr
-        .publish_unrecorded(&eviction, std::slice::from_ref(&url))
-        .await
-        .contains(&haven_core::relay::fanout::UnrecordedAnswer::Accepted));
-    let Some(EpochState::PendingPublish(staged)) = fx.alice.session().epoch_state(&group).await
-    else {
-        panic!("premise");
-    };
-    assert!(matches!(
-        fx.alice
-            .session()
-            .confirm_published(staged.pending_ref())
-            .await,
-        Err(haven_core::nostr::NostrError::FanoutOwned)
-    ));
-    assert!(matches!(
-        fx.alice
-            .session()
-            .publish_failed(staged.pending_ref())
-            .await,
-        Err(haven_core::nostr::NostrError::FanoutOwned)
-    ));
 
     // Killed before any relay answered. The next session resumes the record.
-    let TwoMemberCircle {
-        alice,
-        alice_keys,
-        _dirs: dirs,
-        ..
-    } = fx;
-    drop(alice);
-    let alice = CircleManager::new_unencrypted(dirs[0].path(), &alice_keys).expect("reopen");
-    transport.answer(&url, [Answer::Accepted]);
-    clock.set(31_000);
-    let out = run_catchup_driving(
-        &alice,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
+    let alice = fx.alice.reopen();
+    alice.clocks.advance(PAST_THE_WAIT);
+    relay.answers(Answer::Accepted);
+    let out = foreground(&alice).await;
 
-    let again = transport.calls();
-    assert_eq!(again.len(), 1);
     assert!(
-        again[0].payload == calls[0].payload && again[0].event_id == calls[0].event_id,
-        "the resumed record did not send the same bytes",
+        relay.taken() == [eviction],
+        "the resumed record did not send the same bytes, once",
     );
-    assert!(!roster(&alice, &group).await.contains(&bob_hex));
-    assert_eq!(group_epoch(&alice, &group).await, epoch_before + 1);
-    assert!(records_of(&alice, &group).await.is_empty() && !out.drive_errored);
-    assert!(ladder.handed().is_empty());
+    assert!(!roster(&alice, &group).contains(&bob_hex));
+    assert_eq!(epoch(&alice, &group), epoch_before + 1);
+    assert!(
+        staged(&alice, &group).await.is_none() && !out.drive_errored,
+        "an eviction its one relay acknowledged left an obligation behind"
+    );
 }
 
-/// The foreground sweep over the app's own transport: nothing scripted. The
-/// eviction it stages is sent by the fanout driver through the publish
-/// client to the circle's relay, applied on that relay's acknowledgement, and
-/// is on the relay afterwards for the rest of the circle to read.
+/// The foreground sweep's eviction is sent through the session's own
+/// transport to the circle's relay, applied on that relay's acknowledgement,
+/// and is on the relay afterwards for the rest of the circle to read: a
+/// member who stayed applies it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_foreground_sweep_sends_an_owed_removal_through_the_apps_own_transport() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let bob_hex = fx.bob_keys.public_key().to_hex();
-    let proposal = bob_leaves(&fx, &relay_mgr, &url).await;
+    let relay = SeededRelay::run().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let carol = CircleMember::running();
+    joins_the_circle(&fx, &carol).await;
+    let proposal = bob_leaves(&fx).await;
+    relay.hold_only(std::slice::from_ref(&proposal)).await;
 
-    // The budget bounds the whole sweep, drives included, and a record is
-    // begun only with a row's longest run still left in it: fifty-three
-    // seconds, the authenticated resend a relay that asks for one is made
-    // inside the call included. Nothing here waits that long; the relay
-    // answers at once.
-    let out = run_catchup_in_foreground(&fx.alice, &relay_mgr, 60).await;
+    let out = foreground_through_a_departure(&fx.alice, &fx.group).await;
 
     assert!(
-        !roster(&fx.alice, &fx.mls_group_id).await.contains(&bob_hex),
+        !roster(&fx.alice, &fx.group).contains(&fx.bob.pubkey_hex()),
         "the member who left is still in the circle after a foreground sweep",
     );
     assert!(
-        records_of(&fx.alice, &fx.mls_group_id).await.is_empty() && !out.drive_errored,
-        "an eviction its one relay acknowledged left a record or an obligation behind",
+        staged(&fx.alice, &fx.group).await.is_none() && !out.drive_errored,
+        "an eviction its one relay acknowledged left an obligation behind",
     );
-    let held = relay_mgr
-        .fetch_events(
-            nostr::Filter::new().kind(Kind::Custom(445)),
-            std::slice::from_ref(&url),
-            None,
-        )
-        .await
-        .expect("read the relay back");
+    let _ = sweep(&carol).await;
     assert!(
-        held.iter().any(|event| event.id != proposal.id),
-        "the eviction was applied and is not on the relay",
+        !roster(&carol, &fx.group).contains(&fx.bob.pubkey_hex()),
+        "the eviction was applied and no member who stayed could read it on the relay",
+    );
+}
+
+/// Alice invites `member`, who joins; Bob follows.
+async fn joins_the_circle(fx: &TwoMemberCircle, member: &CircleMember) {
+    let (commit, welcomes) = fx
+        .alice
+        .circle
+        .add_members_for_test(&fx.group, &[invitable(member).await])
+        .await
+        .expect("alice invites a third member");
+    joins(member, &welcomes[0]).await;
+    let _ = fx
+        .bob
+        .circle
+        .ingest_for_test(&commit)
+        .await
+        .expect("bob takes the commit");
+    resolve(&fx.bob, &fx.group).await;
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        epoch(&fx.alice, &fx.group),
+        "premise: bob followed"
     );
 }
 
 /// Relay respect: the sweep calls a relay for a record only when that relay's
 /// schedule says so. With nothing recorded it makes no call at all; a relay
-/// that did not answer is left alone by a sweep a second later and by one
-/// just short of its wait, and is called once when the wait is over.
+/// that did not answer is left alone by a sweep made at once and by one
+/// inside its wait, and is called once when the wait is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_calls_a_relay_for_a_record_only_when_its_schedule_says_so() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(&url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(0);
-
-    let out = run_catchup_driving(
-        &fx.alice,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
+    let (relay, fx) = circle_on_a_telling_relay().await;
+    let out = foreground(&fx.alice).await;
     assert!(
-        transport.call_count() == 0 && out.retry_after_ms.is_none(),
+        relay.taken().is_empty() && out.retry_after_ms.is_none(),
         "a sweep with nothing recorded called a relay, or asked to be woken",
     );
 
-    bob_leaves(&fx, &relay_mgr, &url).await;
-    for (at_ms, calls) in [(0, 1), (1_000, 1), (29_000, 1), (31_000, 2), (32_000, 2)] {
-        clock.set(at_ms);
-        let out = run_catchup_driving(
-            &fx.alice,
-            &relay_mgr,
-            &driving(&transport, &ladder, &clock),
-            20,
-        )
-        .await;
-        assert_eq!(
-            transport.call_count(),
-            calls,
-            "calls to the relay after the sweep at {at_ms} ms",
+    keeps(&relay, &bob_leaves(&fx).await).await;
+    relay.answers(Answer::HangUp);
+    let _ = foreground_through_a_departure(&fx.alice, &fx.group).await;
+    let eviction = the_one_handed(&relay);
+    // The wait after the first call, and twice that after the second.
+    for (steps, calls) in [(0, 0), (1, 1), (0, 0), (1, 0), (1, 1)] {
+        fx.alice.clocks.advance(SILENT_RESEND_BASE * steps);
+        let out = foreground(&fx.alice).await;
+        assert!(
+            relay.taken() == vec![eviction.clone(); calls],
+            "calls to the relay that the schedule did not ask for, or asked for and not made",
         );
         assert!(
-            out.retry_after_ms.is_some_and(|wait| wait >= BUSY_RETRY_MS),
+            out.retry_after_ms.is_some_and(|wait| wait >= 5_000),
             "a sweep that left a record awaiting its relay gave no time to come back, \
              or one that would have its caller spin",
         );
@@ -3913,175 +3423,67 @@ async fn a_sweep_calls_a_relay_for_a_record_only_when_its_schedule_says_so() {
 /// A leave the engine proposes again rides a record and is redriven. The
 /// proposal is recorded in the hold that mints it, with nothing to confirm;
 /// a relay that does not answer is sent the same bytes again when its wait is
-/// over, and the record ends once the relay holds it. The ladder is handed
-/// nothing, and no other publisher will send the recorded event.
+/// over, and nothing more once the relay holds it. No other publisher will
+/// send the recorded event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_proposed_leave_rides_a_fanout_and_is_redriven() {
-    let _ = allow_ws_loopback_for_test();
-    let relay = SeededRelay::run().await;
-    let relay_mgr = RelayManager::new();
-    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let group = fx.mls_group_id.clone();
-    let superseded = fx
-        .bob
-        .propose_leave(&group)
-        .await
-        .expect("bob proposes to leave")
-        .expect("a first leave in this epoch proposes");
-    // Alice commits without having seen the proposal, which supersedes it.
-    let commit = alice_confirmed_commit(&fx, &[&relay.url]).await;
-    relay.seed(std::slice::from_ref(&commit)).await;
-
-    let transport = ScriptedFanout::default();
-    transport.answer(&relay.url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(0);
-    let _ = run_catchup_driving(
-        &fx.bob,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
-
-    let calls = transport.calls();
-    assert_eq!(calls.len(), 1, "the leave was not sent once to its relay");
-    let leave = Event::from_json(&calls[0].payload).expect("a signed event");
-    assert!(leave.id != superseded.id && leave.id != commit.id);
-    let [record] = <[FanoutProbe; 1]>::try_from(records_of(&fx.bob, &group).await)
-        .unwrap_or_else(|_| panic!("the leave has exactly one record"));
-    assert_eq!(
-        (record.event_id, record.mls, record.required_acks),
-        (leave.id, FanoutMls::NotApplicable, 1),
-    );
-    assert_eq!(record.statuses, [FanoutTargetStatus::PossiblyExposed]);
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+    let records = records_of(&fx.bob, &fx.group).await;
     assert!(
-        ladder.handed().is_empty(),
-        "a recorded proposal was also handed to the ladder"
+        records.len() == 1
+            && records[0].event == leave
+            && records[0].standing == FanoutStanding::NoChange
+            && records[0].relays == [(relay.url().to_owned(), false)],
+        "the leave has exactly one record, for its one relay, and nothing to confirm",
     );
-    assert!(matches!(
-        relay_mgr
-            .publish_event(&leave, std::slice::from_ref(&relay.url))
-            .await,
-        Err(RelayError::FanoutOwned)
-    ));
-    // Alice's engine stages bob's eviction from it: it is the leave.
-    fx.alice
-        .ingest_staging_for_test(&leave)
-        .await
-        .expect("alice takes the proposal");
-    assert_eq!(
-        records_of(&fx.alice, &group).await.len(),
-        1,
-        "alice's engine did not stage bob's eviction from the leave"
+    assert!(
+        only_the_record_sends(&leave, &relay).await && relay.taken().is_empty(),
+        "another publisher of this device sent the recorded leave",
+    );
+    assert!(
+        is_bobs_leave(&fx, &leave).await,
+        "alice's engine does not owe bob's eviction from it: it is not the leave"
     );
 
-    // A second later nothing is due; when the relay's wait is over the same
-    // bytes go again, and the relay's word ends the record.
-    clock.set(1_000);
-    let _ = run_catchup_driving(
-        &fx.bob,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
-    assert_eq!(transport.call_count(), 0);
-    transport.answer(&relay.url, [Answer::Accepted]);
-    clock.set(31_000);
-    let out = run_catchup_driving(
-        &fx.bob,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
-    let again = transport.calls();
-    assert_eq!(again.len(), 1);
-    assert_eq!(again[0].payload, calls[0].payload);
+    // At once nothing is due; when the relay's wait is over the same bytes go
+    // again, and the relay's word ends the calls.
+    let _ = in_front(&fx.bob).await;
+    assert!(relay.taken().is_empty(), "a call inside the relay's wait");
+    relay.answers(Answer::Accepted);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = in_front(&fx.bob).await;
     assert!(
-        records_of(&fx.bob, &group).await.is_empty() && out.retry_after_ms.is_none(),
-        "a proposal its relay holds kept its record",
+        relay.taken() == [leave],
+        "the relay was not sent the same bytes once its wait was over"
     );
-    assert!(ladder.handed().is_empty());
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let out = in_front(&fx.bob).await;
+    assert!(
+        relay.taken().is_empty() && out.retry_after_ms.is_none(),
+        "a proposal its relay holds is still sent, or still asks for a wake",
+    );
 }
 
-/// Bob with a leave recorded for the epoch his circle is at, sent once to a
-/// relay that answered nothing: what a record that is still useful looks
-/// like. Returns the relay, Bob's circle, and the recorded leave.
-async fn a_leave_recorded_and_unanswered() -> (SeededRelay, TwoMemberCircle, Event) {
-    let relay = SeededRelay::run().await;
-    let relay_mgr = RelayManager::new();
-    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    fx.bob
-        .propose_leave(&fx.mls_group_id)
-        .await
-        .expect("bob proposes to leave")
-        .expect("a first leave in this epoch proposes");
-    let commit = alice_confirmed_commit(&fx, &[&relay.url]).await;
-    relay.seed(std::slice::from_ref(&commit)).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(&relay.url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(0);
-    let _ = run_catchup_driving(
-        &fx.bob,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
-    let calls = transport.calls();
-    assert_eq!(calls.len(), 1, "premise: the leave was sent once");
-    let leave = Event::from_json(&calls[0].payload).expect("a signed event");
-    assert_eq!(
-        records_of(&fx.bob, &fx.mls_group_id).await.len(),
-        1,
-        "premise: recorded"
+/// Bob with a leave recorded for the epoch his circle is at, sent to a relay
+/// that answered nothing: what a record that is still useful looks like.
+/// Returns the relay, still answering nothing, the circle, and the leave.
+async fn a_leave_recorded_and_unanswered() -> (Relay, TwoMemberCircle, Event) {
+    let (relay, fx) = circle_on_a_telling_relay().await;
+    // Alice commits without having seen the proposal, which supersedes it.
+    let superseded = bob_leaves(&fx).await;
+    let commit = fx.commit_at(now_secs() - 30).await;
+    keeps(&relay, &commit).await;
+    relay.answers(Answer::HangUp);
+    let before = epoch(&fx.bob, &fx.group);
+    let _ = in_front(&fx.bob).await;
+    let leave = the_one_handed(&relay);
+    assert!(
+        epoch(&fx.bob, &fx.group) == before + 1
+            && leave.content != superseded.content
+            && leave.id != commit.id,
+        "premise: bob took the commit in and proposed his leave again"
     );
     (relay, fx, leave)
-}
-
-/// A leave is an offer made for one epoch. Once its circle has left that
-/// epoch nothing can act on it: its record makes no further call — a relay
-/// that answers nothing is not shown the leaver's address again for a day —
-/// and goes. Here the circle moves on a plane that records nothing, so no
-/// newer record replaces it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_leave_proposed_for_an_epoch_its_circle_has_left_is_not_sent_again() {
-    let _ = allow_ws_loopback_for_test();
-    let (relay, fx, _leave) = a_leave_recorded_and_unanswered().await;
-    let group = fx.mls_group_id.clone();
-    let transport = ScriptedFanout::default();
-    transport.answer(&relay.url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(0);
-
-    // Alice commits again, and Bob takes it on a plane that records nothing.
-    let before = group_epoch(&fx.bob, &group).await;
-    let next = alice_confirmed_commit(&fx, &[&relay.url]).await;
-    fx.bob
-        .session()
-        .process_event_settled_for_test(&next)
-        .await
-        .expect("bob follows alice");
-    assert!(group_epoch(&fx.bob, &group).await > before, "premise");
-    assert_eq!(records_of(&fx.bob, &group).await.len(), 1, "premise");
-
-    // The relay's wait is over: a record still useful would be sent now.
-    clock.set(31_000);
-    let out = driving(&transport, &ladder, &clock).resume(&fx.bob).await;
-    assert!(!out.errored);
-    assert_eq!(
-        transport.call_count(),
-        0,
-        "a leave for an epoch its circle had left was sent again",
-    );
-    assert!(
-        records_of(&fx.bob, &group).await.is_empty(),
-        "the record of a leave nothing can act on was kept",
-    );
-    assert!(ladder.handed().is_empty());
 }
 
 /// A device that has been removed from a circle sends nothing more to it:
@@ -4089,43 +3491,37 @@ async fn a_leave_proposed_for_an_epoch_its_circle_has_left_is_not_sent_again() {
 /// record goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_recorded_for_a_circle_this_device_is_no_longer_in_is_not_sent_again() {
-    let _ = allow_ws_loopback_for_test();
     let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
-    let group = fx.mls_group_id.clone();
-    let transport = ScriptedFanout::default();
-    transport.answer(&relay.url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(0);
 
     // Alice takes the leave and commits the eviction; Bob learns of it.
-    let (_, sent) = fx
-        .alice
-        .ingest_landing_for_test(&leave)
-        .await
-        .expect("alice takes the proposal");
-    let [eviction] = <[_; 1]>::try_from(sent)
-        .unwrap_or_else(|_| panic!("premise: alice commits bob's eviction"));
-    let _ = fx
-        .bob
-        .session()
-        .process_event_settled_for_test(&eviction)
-        .await;
+    make_a_departure_due(&fx.alice, &fx.group, &leave).await;
+    relay.answers(Answer::Accepted);
+    let _ = drives(&fx.alice).await;
+    let eviction = the_one_handed(&relay);
+    relay.answers(Answer::HangUp);
+    let _ = fx.bob.circle.ingest_for_test(&eviction).await;
+    resolve(&fx.bob, &fx.group).await;
     assert!(
-        !fx.bob.session().group_is_live(&group).await,
+        fx.bob
+            .host()
+            .read_groups(|groups| groups.recovery(&fx.group))
+            .is_none_or(|recovery| recovery.removed),
         "premise: bob's copy of the circle is no longer live",
     );
 
-    clock.set(31_000);
-    let out = driving(&transport, &ladder, &clock).resume(&fx.bob).await;
-    assert!(!out.errored);
-    assert_eq!(
-        transport.call_count(),
-        0,
-        "a device that was removed from a circle sent its leave to that circle's relay again",
-    );
+    sends_nothing_once_the_wait_is_over(&relay, &fx.bob).await;
+}
+
+/// `member` is driven past its relay's wait as a wake drives it and as the app
+/// in front does, and `relay` is handed nothing by either.
+async fn sends_nothing_once_the_wait_is_over(relay: &Relay, member: &CircleMember) {
+    member.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(member).await.errored);
+    member.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(member).await;
     assert!(
-        records_of(&fx.bob, &group).await.is_empty(),
-        "the record of a leave for a circle this device is no longer in was kept",
+        relay.taken().is_empty(),
+        "a device that is no longer in a circle sent its leave to that circle's relay again",
     );
 }
 
@@ -4134,292 +3530,467 @@ async fn a_leave_recorded_for_a_circle_this_device_is_no_longer_in_is_not_sent_a
 /// closed store as the engine writes it when a removal is realized.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_recorded_for_a_copy_marked_removed_is_not_sent_again_at_its_own_epoch() {
-    use cgka_traits::storage::GroupStorage as _;
-
-    let _ = allow_ws_loopback_for_test();
-    let (relay, fx, _leave) = a_leave_recorded_and_unanswered().await;
-    let group = fx.mls_group_id.clone();
-    let TwoMemberCircle {
-        bob,
-        bob_keys,
-        _dirs: dirs,
-        ..
-    } = fx;
-    drop(Arc::try_unwrap(bob).unwrap_or_else(|_| panic!("bob's manager is still shared")));
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+    let bob = fx.bob.closed();
     {
-        let config = haven_core::nostr::mls::StorageConfig::new(dirs[1].path());
-        let store = storage_sqlite::SqliteAccountStorage::open_encrypted_with_options(
-            config.database_path(),
-            &haven_core::nostr::mls::StorageConfig::test_sqlcipher_key().expect("test key"),
-            haven_core::nostr::mls::StorageConfig::test_storage_options(),
-        )
-        .expect("the closed store opens");
-        let mut copy = store.get_group(&group).expect("bob's copy");
+        let store = closed_store(&bob);
+        let mut copy = store.get_group(&fx.group).expect("bob's copy");
         copy.removed = true;
-        store.put_group(&copy).expect("marked removed");
+        store
+            .put_group_keeping_roster(&copy)
+            .expect("marked removed");
     }
-    let bob = CircleManager::new_unencrypted(dirs[1].path(), &bob_keys).expect("reopen bob");
-    assert_eq!(records_of(&bob, &group).await.len(), 1, "premise");
-
-    let transport = ScriptedFanout::default();
-    transport.answer(&relay.url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(31_000);
-    let out = driving(&transport, &ladder, &clock).resume(&bob).await;
-    assert!(!out.errored);
-    assert_eq!(
-        transport.call_count(),
-        0,
-        "a copy marked removed sent its leave to the circle's relay again",
+    let bob = bob.opened();
+    assert!(
+        records_of(&bob, &fx.group)
+            .await
+            .iter()
+            .any(|record| record.event.id == leave.id),
+        "premise: the leave is still recorded"
     );
-    assert!(records_of(&bob, &group).await.is_empty());
+
+    sends_nothing_once_the_wait_is_over(&relay, &bob).await;
 }
 
-/// A leave proposed again for a later epoch replaces the earlier one: only
-/// the newer record is sent, and the older goes once that changes no relay's
-/// wait. A new leave does not jump a relay's wait either — any member who
-/// can move the epoch could otherwise have a backing-off relay called once
-/// per epoch.
+/// A leave is proposed for one epoch. Once its circle has left that epoch no
+/// member there can use it, and the leave is proposed again for the epoch the
+/// circle is at: the earlier one's record makes no further call — a relay
+/// that answers nothing is not shown the leaver's address again for it — and
+/// goes, whether a wake that may send nothing new comes first or the app in
+/// front.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_proposed_for_an_epoch_its_circle_has_left_is_not_sent_again() {
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+
+    // Alice commits again, and Bob takes it on a plane that proposes nothing.
+    let before = epoch(&fx.bob, &fx.group);
+    let next = fx.commit_at(now_secs() - 20).await;
+    let _ = takes_in(&fx.bob, &fx.group, std::slice::from_ref(&next)).await;
+    resolve(&fx.bob, &fx.group).await;
+    assert!(
+        epoch(&fx.bob, &fx.group) == before + 1 && relay.taken().is_empty(),
+        "premise: bob followed alice, and sent nothing inside the relay's wait",
+    );
+
+    // The relay's wait is over: a record still useful would be sent now.
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+    assert!(
+        relay.taken().is_empty(),
+        "a leave for an epoch its circle had left was sent again",
+    );
+
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert!(
+        the_one_handed(&relay).id != leave.id,
+        "the app in front sent the leave of an epoch its circle had left",
+    );
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != leave.id),
+        "the record of a leave for an epoch its circle had left was kept",
+    );
+}
+
+/// A leave proposed again for a later epoch replaces the earlier one: the
+/// newer takes its first send at once, only it is sent from then on, by one
+/// call once the relay's wait is over, and the earlier one's record goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leave_proposed_again_replaces_the_record_of_the_earlier_one() {
-    let _ = allow_ws_loopback_for_test();
     let (relay, fx, earlier) = a_leave_recorded_and_unanswered().await;
-    let group = fx.mls_group_id.clone();
-    let relay_mgr = RelayManager::new();
-    let transport = ScriptedFanout::default();
-    transport.answer(&relay.url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(1_000);
 
-    // Alice commits again; the sweep that drives takes it, and the engine
+    // Alice commits again; the sweep in front takes it, and the engine
     // proposes Bob's leave for the new epoch.
-    let next = alice_confirmed_commit(&fx, &[&relay.url]).await;
-    relay.seed(std::slice::from_ref(&next)).await;
-    let _ = run_catchup_driving(
-        &fx.bob,
-        &relay_mgr,
-        &driving(&transport, &ladder, &clock),
-        20,
-    )
-    .await;
-    let records = records_of(&fx.bob, &group).await;
-    assert_eq!(records.len(), 2, "premise: the leave is recorded again");
+    let before = epoch(&fx.bob, &fx.group);
+    keeps(&relay, &fx.commit_at(now_secs() - 20).await).await;
+    relay.answers(Answer::HangUp);
+    let _ = in_front(&fx.bob).await;
     assert_eq!(
-        transport.call_count(),
-        0,
-        "a newly recorded leave was sent to a relay inside its wait",
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "premise: bob followed"
+    );
+    let newer: Vec<Event> = records_of(&fx.bob, &fx.group)
+        .await
+        .into_iter()
+        .map(|record| record.event)
+        .filter(|event| event.id != earlier.id)
+        .collect();
+    assert!(
+        newer.len() == 1 && relay.taken() == newer,
+        "the leave was not recorded again once, or its first send was not the only call",
     );
 
     // The relay's wait is over: one call, and it carries the newer leave.
-    transport.answer(&relay.url, [Answer::Accepted]);
-    clock.set(31_000);
-    let out = driving(&transport, &ladder, &clock).resume(&fx.bob).await;
-    assert!(!out.errored);
-    let calls = transport.calls();
-    assert_eq!(calls.len(), 1, "one call when the relay's wait was over");
-    let sent = Event::from_json(&calls[0].payload).expect("a signed event");
+    relay.answers(Answer::Accepted);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = in_front(&fx.bob).await;
     assert!(
-        sent.id != earlier.id,
-        "the leave for the earlier epoch was sent after a newer one was recorded",
+        relay.taken() == newer,
+        "the relay was not sent the newer leave, once, when its wait was over",
     );
-    // The relay holds the newer one; nothing waits on that relay any more.
-    let _ = driving(&transport, &ladder, &clock).resume(&fx.bob).await;
-    assert_eq!(transport.call_count(), 0);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = in_front(&fx.bob).await;
     assert!(
-        records_of(&fx.bob, &group).await.is_empty(),
-        "a replaced leave's record outlived every wait its going could change",
+        relay.taken().is_empty(),
+        "a relay that holds the newer leave was called again",
+    );
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != earlier.id),
+        "a replaced leave's record was kept",
     );
 }
 
-/// One schedule per relay, whatever is waiting on it — and one circle's
-/// commit never keeps another circle's leave from that relay. A commit of one
+/// Alice commits again on top of the leave Bob recorded, and Bob takes it in
+/// on a plane that proposes nothing.
+async fn the_circle_moves_on(fx: &TwoMemberCircle) {
+    let before = epoch(&fx.bob, &fx.group);
+    let next = fx.commit_at(now_secs() - 20).await;
+    let _ = takes_in(&fx.bob, &fx.group, std::slice::from_ref(&next)).await;
+    resolve(&fx.bob, &fx.group).await;
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "premise: bob followed alice"
+    );
+}
+
+/// A relay that took the leave changes nothing for the one that did not: once
+/// the circle has left the epoch it was proposed for, the other relay is not
+/// sent it — not by a wake that may send again what a relay answered before,
+/// nor by the app in front, which sends the leave for the circle's epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_one_relay_took_is_not_sent_to_the_other_once_its_circle_has_moved_on() {
+    let (takes, silent) = (Relay::start().await, Relay::start().await);
+    takes.behind.serve_kept();
+    let fx = build_two_member_circle(vec![takes.url().to_owned(), silent.url().to_owned()]).await;
+    let _superseded = bob_leaves(&fx).await;
+    keeps(&takes, &fx.commit_at(now_secs() - 30).await).await;
+    for relay in [&takes, &silent] {
+        relay.answers(Answer::HangUp);
+    }
+    let _ = in_front(&fx.bob).await;
+    let leave = the_one_handed(&takes);
+    assert!(
+        the_one_handed(&silent) == leave,
+        "premise: neither answered"
+    );
+    // Shut for this pass, so nothing of it is still under way to that relay.
+    takes.answers(Answer::Accepted);
+    silent.answers(Answer::Unreachable);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = in_front(&fx.bob).await;
+    assert!(
+        takes.taken() == [leave.clone()]
+            && matches!(
+                &records_of(&fx.bob, &fx.group).await[..],
+                [record] if record.event == leave
+                    && record.relays.len() == 2
+                    && record.relays.iter().all(|(at, took)| *took == (at == takes.url()))
+            ),
+        "premise: one relay took the leave, and the other is still owed it",
+    );
+    silent.answers(Answer::HangUp);
+
+    the_circle_moves_on(&fx).await;
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+    assert!(
+        takes.taken().is_empty() && silent.taken().is_empty(),
+        "a wake that may send nothing new sent a leave for an epoch its circle had left",
+    );
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != leave.id),
+        "the record of a leave for an epoch its circle had left was kept",
+    );
+
+    silent.answers(Answer::Accepted);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    let sent: Vec<Event> = [takes.taken(), silent.taken()].concat();
+    let newer = sent.first().expect("the leave was not proposed again");
+    assert!(
+        sent.iter().all(|event| event == newer) && newer.id != leave.id,
+        "the app in front sent the leave of an epoch its circle had left",
+    );
+    assert!(
+        is_bobs_leave(&fx, newer).await,
+        "what was sent is not the leave at the circle's epoch",
+    );
+}
+
+/// Where Bob's leave stands, asked as the app in front asks it at `now_ms`.
+async fn leave_status(fx: &TwoMemberCircle, now_ms: u64) -> LeaveStatus {
+    fx.bob
+        .circle
+        .resume_leave_driven(&fx.group, now_ms, DriveHold::Foreground)
+        .await
+        .expect("the leave is carried on")
+        .status
+}
+
+/// When the user pressed Leave, as the circle's row keeps it.
+fn pressed_at_ms(fx: &TwoMemberCircle) -> u64 {
+    let secs = fx
+        .bob
+        .circle
+        .leave_intent_at(&fx.group)
+        .expect("the row is read")
+        .expect("the leave stands");
+    u64::try_from(secs).expect("a date after 1970") * 1_000
+}
+
+/// The user's leave goes on when the record of its earlier proposal goes, and
+/// ends as any leave does: pending until a relay takes the proposal for the
+/// circle's epoch, proposed from then, and over when a member who stayed
+/// commits it. The instant of the press stands throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_proposed_again_for_a_later_epoch_ends_when_a_member_commits_it() {
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+    let pressed = pressed_at_ms(&fx);
+    assert_eq!(leave_status(&fx, pressed).await, LeaveStatus::Pending);
+    the_circle_moves_on(&fx).await;
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+
+    // No relay has taken the leave for this epoch yet.
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert_eq!(leave_status(&fx, pressed).await, LeaveStatus::Pending);
+    let newer = the_one_handed(&relay);
+    assert!(newer.id != leave.id, "the earlier leave was sent");
+    relay.answers(Answer::Accepted);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert!(the_one_handed(&relay) == newer, "the leave was made again");
+    assert_eq!(leave_status(&fx, pressed).await, LeaveStatus::Proposed);
+    assert_eq!(pressed_at_ms(&fx), pressed, "the press was moved");
+
+    make_a_departure_due(&fx.alice, &fx.group, &newer).await;
+    let _ = drives(&fx.alice).await;
+    let eviction = the_one_handed(&relay);
+    let _ = fx
+        .bob
+        .circle
+        .ingest_for_test(&eviction)
+        .await
+        .expect("bob takes the eviction");
+    resolve(&fx.bob, &fx.group).await;
+    let _ = drives(&fx.bob).await;
+    assert!(
+        fx.bob
+            .circle
+            .get_circle(&fx.group)
+            .expect("the circle store is read")
+            .is_none(),
+        "the leave a member committed did not end",
+    );
+    assert!(!roster(&fx.alice, &fx.group).contains(&fx.bob.pubkey_hex()));
+}
+
+/// The day a leave is bounded to counts from the press, whatever became of
+/// its records: a leave whose earlier record went is neither ended before it
+/// nor held past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_whose_earlier_record_went_still_ends_a_day_after_the_press() {
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+    let bound = pressed_at_ms(&fx) + LEAVE_BOUND_MS;
+    the_circle_moves_on(&fx).await;
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != leave.id),
+        "premise: the earlier leave's record went",
+    );
+
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert_eq!(
+        leave_status(&fx, bound - 1_000).await,
+        LeaveStatus::Pending,
+        "the leave ended before its day was over",
+    );
+    let newer = the_one_handed(&relay);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert_eq!(
+        leave_status(&fx, bound).await,
+        LeaveStatus::Completed,
+        "the leave was held past its day",
+    );
+    assert!(
+        the_one_handed(&relay) == newer && newer.id != leave.id,
+        "the leave ended without its last try, or with the earlier proposal",
+    );
+}
+
+/// One schedule per relay, whatever is waiting on it. A commit of one
 /// circle and a leave proposed in ANOTHER both owe the same relay, which
-/// answers nothing. The leave makes no call of its own inside the relay's
-/// wait. When the wait is over the relay's one call goes to whichever of the
-/// two it was called for least recently: the leave it has never been sent,
-/// then the commit, in turn — so a commit a relay silently drops does not
-/// starve the other circle's leave, which is sent on the schedule. Once the
-/// relay takes one, what it is still owed follows in the same pass.
+/// answers nothing. A new event's first send waits for nothing; from then on
+/// neither makes a call of its own inside the relay's wait, and when a wait is
+/// over the relay gets one call, not one for each. Once the relay takes what
+/// it is sent, it has both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_proposal_and_a_commit_owing_one_relay_share_its_schedule() {
-    let _ = allow_ws_loopback_for_test();
-    let relay = SeededRelay::run().await;
-    let elsewhere = SeededRelay::run().await;
-    let relay_mgr = RelayManager::new();
-    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let group = fx.mls_group_id.clone();
-    let relays = vec![relay.url.clone()];
+    let (relay, fx) = circle_on_a_telling_relay().await;
+    let elsewhere = Relay::start().await;
     let solo = fx
         .bob
+        .circle
         .create_circle(
-            &fx.bob_keys,
+            &fx.bob.keys,
             Vec::new(),
-            &CircleConfig::new("Solo").with_relays(relays.clone()),
+            &CircleConfig::new("Solo").with_relays([relay.url().to_owned()]),
         )
         .await
         .expect("a second circle on the same relay")
         .circle
         .mls_group_id;
 
-    let transport = ScriptedFanout::default();
-    transport.answer(&relay.url, [Answer::Silent]);
-    let ladder = Ladder::default();
-    let clock = DriveClock::at(0);
-    let publishing = driving(&transport, &ladder, &clock);
-    // The commit: a relay change in the second circle, sent to the relay it
-    // leaves and unanswered.
-    let change = publishing
-        .update_relays(&fx.bob, &solo, &[relay.url.clone(), elsewhere.url.clone()])
+    // The leave is superseded by a commit of alice's the relay holds.
+    let _superseded = bob_leaves(&fx).await;
+    keeps(&relay, &fx.commit_at(now_secs() - 30).await).await;
+    // The commit: a relay change in the second circle, unanswered.
+    relay.answers(Answer::HangUp);
+    let change = fx
+        .bob
+        .circle
+        .update_circle_relays_driven(&solo, &[relay.url().to_owned(), elsewhere.url().to_owned()])
         .await
         .expect("accepted");
     assert_eq!(change.status, EvolutionStatus::Unresolved);
-    let commit = <[_; 1]>::try_from(transport.calls())
-        .unwrap_or_else(|_| panic!("premise: the commit was sent once"))[0]
-        .event_id;
+    let commit = the_one_handed(&relay).id;
 
-    // The leave, proposed again by the sweep a second later.
-    fx.bob
-        .propose_leave(&group)
-        .await
-        .expect("bob proposes to leave")
-        .expect("a first leave in this epoch proposes");
-    let moved = alice_confirmed_commit(&fx, &[&relay.url]).await;
-    relay.seed(std::slice::from_ref(&moved)).await;
-    clock.set(1_000);
-    let _ = run_catchup_driving(&fx.bob, &relay_mgr, &publishing, 20).await;
-    assert_eq!(records_of(&fx.bob, &group).await.len(), 1);
-    assert_eq!(
-        transport.call_count(),
-        0,
-        "a newly recorded proposal was sent to a relay inside its wait",
+    // The leave, proposed again once the sweep has taken alice's commit in.
+    let _ = in_front(&fx.bob).await;
+    let [leave] = <[FanoutRead; 1]>::try_from(records_of(&fx.bob, &fx.group).await)
+        .unwrap_or_else(|_| panic!("premise: the leave is recorded"));
+    let leave = leave.event.id;
+    assert!(
+        relay.taken().iter().map(|event| event.id).eq([leave]),
+        "a new event's first send waited for another event's relay, or was not the only call",
     );
 
-    // The relay is left alone for thirty seconds from the commit's call, a
-    // minute from the next and two from the one after: one call per wait,
-    // and each goes to the event the relay was called for least recently.
-    let mut sent_the_commit = Vec::new();
-    for (at_ms, calls) in [
-        (29_000, 0),
-        (30_000, 1),
-        (31_000, 0),
-        (89_000, 0),
-        (90_000, 1),
-        (209_000, 0),
-    ] {
-        clock.set(at_ms);
-        let _ = run_catchup_driving(&fx.bob, &relay_mgr, &publishing, 20).await;
-        let made = transport.calls();
-        assert_eq!(
-            made.len(),
-            calls,
-            "calls to the shared relay in the sweep at {at_ms} ms",
-        );
-        assert!(made.iter().all(|call| call.target == relay.url));
-        sent_the_commit.extend(made.iter().map(|call| call.event_id == commit));
-    }
-    assert_eq!(
-        sent_the_commit,
-        [false, true],
-        "the other circle's leave was not sent on the relay's schedule while a commit the \
-         relay drops waited on it, or took the commit's turn as well as its own",
+    // Two calls unanswered: the relay is left alone for a minute, then for two.
+    // Most of each wait brings no call, for either event.
+    let wait = SILENT_RESEND_BASE * 2;
+    fx.bob.clocks.advance(wait / 4);
+    let _ = in_front(&fx.bob).await;
+    assert!(
+        relay.taken().is_empty(),
+        "a call to the shared relay inside its wait"
+    );
+    fx.bob.clocks.advance(wait);
+    let _ = in_front(&fx.bob).await;
+    assert!(
+        matches!(&relay.taken()[..], [one] if [commit, leave].contains(&one.id)),
+        "a relay whose wait was over was not called once for the two it is owed",
+    );
+    fx.bob.clocks.advance(wait);
+    let _ = in_front(&fx.bob).await;
+    assert!(
+        relay.taken().is_empty(),
+        "a call to the shared relay inside its wait"
     );
 
-    // The relay takes the leave when its turn comes; the commit it is still
-    // owed follows at once.
-    transport.answer(&relay.url, [Answer::Accepted]);
-    clock.set(210_000);
-    let _ = run_catchup_driving(&fx.bob, &relay_mgr, &publishing, 20).await;
-    let last = transport.calls();
-    assert_eq!(
-        last.iter()
-            .map(|call| call.event_id == commit)
-            .collect::<Vec<_>>(),
-        [false, true],
-        "the leave, then the commit the relay was still owed, in one pass",
+    // The relay takes what it is sent: the other follows at once.
+    relay.answers(Answer::Accepted);
+    fx.bob.clocks.advance(wait * 2);
+    let _ = in_front(&fx.bob).await;
+    let taken: Vec<EventId> = relay.taken().iter().map(|event| event.id).collect();
+    assert!(
+        taken == [leave, commit] || taken == [commit, leave],
+        "the relay was not sent both it was owed, each once, in one pass",
     );
-    // The leave's record ended while the commit's own failed calls still
-    // counted against the relay, so it was kept, inert, for that pass; the
-    // relay has since taken the commit, and the next drive lets it go
-    // without a call.
-    let _ = publishing.resume(&fx.bob).await;
-    assert_eq!(transport.call_count(), 0);
-    assert!(records_of(&fx.bob, &group).await.is_empty());
 }
 
+// ── A circle whose routing id another client rotated ─────────────────────────
+
 /// Every filter a relay was asked with, as JSON.
-#[derive(Debug, Clone, Default)]
-struct AskedFilters(Arc<std::sync::Mutex<Vec<String>>>);
+#[derive(Clone, Default)]
+struct AskedFilters(Arc<Mutex<Vec<String>>>);
 
 impl AskedFilters {
+    /// A relay that tells this what it is asked.
+    async fn told_by_a_relay(&self) -> SeededRelay {
+        let asked = self.clone();
+        SeededRelay::judging(move |query| {
+            asked.filters().push(query.as_json());
+            Admits::Serve
+        })
+        .await
+    }
+
+    fn filters(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn any_names(&self, routing_id: &[u8; 32]) -> bool {
         let hex = hex::encode(routing_id);
-        self.0
-            .lock()
-            .expect("the record of requests")
-            .iter()
-            .any(|filter| filter.contains(&hex))
+        self.filters().iter().any(|filter| filter.contains(&hex))
     }
 
     fn forget(&self) {
-        self.0.lock().expect("the record of requests").clear();
-    }
-}
-
-impl QueryPolicy for AskedFilters {
-    fn admit_query<'a>(
-        &'a self,
-        query: &'a nostr::Filter,
-        _addr: &'a std::net::SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
-        self.0
-            .lock()
-            .expect("the record of requests")
-            .push(query.as_json());
-        Box::pin(async { PolicyResult::Accept })
+        self.filters().clear();
     }
 }
 
 /// Alice rotates the circle's routing id to `to` on `relays`, straight on
 /// her engine as another client's admin would — Haven never rotates one
-/// itself — applies it, and returns the commit, sealed under the id it
-/// rotates away from.
-async fn rotate_as_another_client(fx: &TwoMemberCircle, to: [u8; 32], relays: &[String]) -> Event {
-    use cgka_traits::app_components::{
-        encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
-    };
-    use haven_core::nostr::mls::types::{AppComponentData, PublishWork, SendIntent};
-
-    let session = fx.alice.session();
-    let effects = session
-        .send(SendIntent::UpdateAppComponents {
-            group_id: fx.mls_group_id.clone(),
+/// itself — and her circle's relay acknowledges the commit, sealed under the
+/// id it rotates away from.
+async fn rotate_as_another_client(fx: &TwoMemberCircle, to: [u8; 32], relays: &[&str]) {
+    let routing = NostrRoutingV1::new(to, relays.iter().map(ToString::to_string).collect())
+        .expect("a routing state");
+    let before = epoch(&fx.alice, &fx.group);
+    let mut drive = fx.alice.host().drive().await.expect("a hold");
+    let made = drive
+        .send_host_change(SendIntent::UpdateAppComponents {
+            group_id: fx.group.clone(),
             updates: vec![AppComponentData {
                 component_id: NOSTR_ROUTING_COMPONENT_ID,
-                data: encode_nostr_routing_v1(
-                    &NostrRoutingV1::new(to, relays.to_vec()).expect("a routing state"),
-                )
-                .expect("the component encodes"),
+                data: encode_nostr_routing_v1(&routing).expect("the component encodes"),
             }],
         })
-        .await
-        .expect("alice rotates the routing id");
-    let (rotation, pending) = effects
-        .publish
-        .iter()
-        .find_map(|work| match work {
-            PublishWork::GroupEvolution { msg, pending, .. } => Some((msg, *pending)),
-            _ => None,
-        })
-        .expect("the rotation is staged");
-    let rotation = haven_core::nostr::mls::SessionManager::transport_message_to_event(rotation)
-        .expect("a commit event");
-    session
-        .confirm_published(pending)
-        .await
-        .expect("alice applies it");
-    rotation
+        .await;
+    drop(drive);
+    assert!(matches!(made, Ok(Ok(_))), "alice rotates the routing id");
+    resolve(&fx.alice, &fx.group).await;
+    assert_eq!(
+        epoch(&fx.alice, &fx.group),
+        before + 1,
+        "premise: alice applied the rotation"
+    );
 }
+
+/// Bob applies `rotation` as it reached him before.
+async fn bob_applies(fx: &TwoMemberCircle, rotation: &Event, rotated: [u8; 32]) {
+    let _ = fx
+        .bob
+        .circle
+        .ingest_for_test(rotation)
+        .await
+        .expect("bob takes the rotation");
+    resolve(&fx.bob, &fx.group).await;
+    assert!(
+        ngid(&fx.bob, &fx.group) == rotated,
+        "premise: bob's circle follows the rotation"
+    );
+}
+
+/// A day and a second: past the time a prior routing is listened at.
+const PAST_THE_DAY_SECS: i64 = 86_401;
 
 /// Another client's admin rotates the circle's routing id: the sweep takes
 /// the commit in under the prior id, and from then on asks for the circle
@@ -4428,79 +3999,39 @@ async fn rotate_as_another_client(fx: &TwoMemberCircle, to: [u8; 32], relays: &[
 /// delivered, and past the day the prior id is in no request at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rotated_routing_id_is_swept_and_the_prior_one_for_a_day_only() {
-    let _ = allow_ws_loopback_for_test();
     let asked = AskedFilters::default();
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(asked.clone()));
-    relay.run().await.expect("the relay runs");
-    let url = relay.url().await.to_string();
-    let relay_mgr = RelayManager::new();
-    let fx = build_two_member_circle(vec![url.clone()]).await;
+    let relay = asked.told_by_a_relay().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
     let prior = fx.nostr_group_id;
-    let seal = |lat: f64| {
-        let alice = Arc::clone(&fx.alice);
-        let group = fx.mls_group_id.clone();
-        async move {
-            alice
-                .seal_location_for_test(&group, &LocationMessage::new(lat, 1.0))
-                .await
-                .expect("alice seals a fix")
-                .0
-        }
-    };
-    let publish = |event: Event| {
-        let (relay_mgr, url) = (&relay_mgr, url.clone());
-        async move {
-            relay_mgr
-                .publish_event(&event, &[url])
-                .await
-                .expect("the relay takes it");
-        }
-    };
-    let alices_fix = |at: [u8; 32]| {
-        fx.bob
-            .snapshot_last_known_for_circle(&at, haven_core::util::unix_now_secs())
-            .expect("snapshot")
-            .into_iter()
-            .find(|row| row.sender_pubkey == fx.alice_keys.public_key().to_hex())
-            .map(|row| row.latitude)
-    };
-    let within_the_day = seal(10.0).await;
-    let past_the_day = seal(20.0).await;
+    let within_the_day = sealed_by(&fx.alice, &fx.group, 10.0).await;
+    let past_the_day = sealed_by(&fx.alice, &fx.group, 20.0).await;
+    let reached = |latitude| stored_fix(&fx.bob, &fx.group, &fx.alice, latitude);
 
+    relay.hold_only(&[]).await;
     let rotated: [u8; 32] = rand::random();
-    let relays = vec![url.clone()];
-    publish(rotate_as_another_client(&fx, rotated, &relays).await).await;
-
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
-    assert_eq!(
-        fx.bob
-            .get_circle(&fx.mls_group_id)
-            .await
-            .expect("read")
-            .expect("the circle")
-            .circle
-            .nostr_group_id,
-        rotated,
+    rotate_as_another_client(&fx, rotated, &[&relay.url]).await;
+    let _ = sweep(&fx.bob).await;
+    assert!(
+        ngid(&fx.bob, &fx.group) == rotated,
         "premise: the sweep took the rotation in and the row followed",
     );
 
-    publish(within_the_day).await;
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
-    assert_eq!(
-        alices_fix(rotated),
-        Some(10.0),
+    relay.seed(&[within_the_day]).await;
+    let _ = sweep(&fx.bob).await;
+    assert!(
+        reached(10.0),
         "a fix sent under the prior routing id within the day was not delivered",
     );
 
     fx.bob
-        .date_prior_routing_for_test(&fx.mls_group_id, haven_core::util::unix_now_secs() - 86_401);
+        .circle
+        .date_prior_routing_for_test(&fx.group, now_secs() - PAST_THE_DAY_SECS);
     asked.forget();
-    publish(past_the_day).await;
-    publish(seal(30.0).await).await;
-    let out = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
-    assert_eq!(
-        alices_fix(rotated),
-        Some(30.0),
+    relay.seed(&[past_the_day]).await;
+    let _ = sealed_by(&fx.alice, &fx.group, 30.0).await;
+    let out = sweep(&fx.bob).await;
+    assert!(
+        reached(30.0),
         "a fix sent under the new routing id alone was not delivered",
     );
     assert!(
@@ -4519,35 +4050,80 @@ async fn a_rotated_routing_id_is_swept_and_the_prior_one_for_a_day_only() {
 /// taken the rotation in is a branch at the circle's epoch like any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_that_could_not_reach_a_prior_routing_leaves_its_circle_not_caught_up() {
-    let (_relay, url, relay_mgr) = relay_under_test().await;
-    let fx = build_two_member_circle(vec!["ws://127.0.0.1:1".to_string()]).await;
-    let rotation = rotate_as_another_client(&fx, rand::random(), &[url]).await;
-    fx.bob
-        .ingest_for_test(&rotation)
-        .await
-        .expect("bob applies the rotation");
-    let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 20).await;
+    let (left, fresh) = (ScriptedRelay::start(), SeededRelay::run().await);
+    let fx = build_two_member_circle(vec![left.url().to_owned()]).await;
+    let rotated: [u8; 32] = rand::random();
+    rotate_as_another_client(&fx, rotated, &[&fresh.url]).await;
+    bob_applies(&fx, &group_messages(&left)[0], rotated).await;
+    // The relay the circle left is gone for good.
+    drop(left);
+
+    let out = sweep(&fx.bob).await;
+
     assert!(
-        !fx.bob.session().caught_up_for_test(&fx.mls_group_id),
+        out.relay_errors == 1 && out.windows_truncated == 1,
+        "premise: the new routing was swept to its end and the prior one was not"
+    );
+    assert!(
+        !fx.bob.host().is_caught_up(&fx.group),
         "a circle was taken as caught up while its prior routing was not swept to the end",
     );
 }
 
-/// Waits (bounded) until `circle`'s cursor of `stream` stands at or past
-/// `since_ms`: a REQ issued then has ended its stored events.
-async fn cursor_reaches(circle: &CircleManager, stream: &str, since_ms: i64) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while circle
-            .read_sync_cursor(stream)
-            .ok()
-            .flatten()
-            .is_none_or(|ms| ms < since_ms)
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the REQ ends its stored events");
+/// Whether a filter asks for `routing_id`.
+fn asks_for(routing_id: [u8; 32]) -> impl Fn(&Filter) -> bool + Send + Sync + 'static {
+    let hex = hex::encode(routing_id);
+    move |filter| filter.as_json().contains(&hex)
+}
+
+/// Bob's circle, rotated by another client, over a relay that answers no REQ
+/// for the prior routing id, and his live plane not yet started.
+struct RotatedLive {
+    relay: ScriptedRelay,
+    fx: TwoMemberCircle,
+    core: LiveSyncCore,
+}
+
+impl RotatedLive {
+    async fn build() -> Self {
+        let relay = ScriptedRelay::start();
+        let fx = build_two_member_circle(vec![relay.url().to_owned()]).await;
+        let rotated: [u8; 32] = rand::random();
+        rotate_as_another_client(&fx, rotated, &[relay.url()]).await;
+        bob_applies(&fx, &group_messages(&relay)[0], rotated).await;
+        relay.answer(asks_for(fx.nostr_group_id), Vec::new());
+        let core = LiveSyncCore::new_local(Arc::clone(&fx.bob.circle));
+        Self { relay, fx, core }
+    }
+
+    async fn start(&self) {
+        let seen = self.core.follows_for_test();
+        self.core
+            .start(
+                &[spec_of(&self.fx.bob, &self.fx.group, self.relay.url())],
+                &[],
+            )
+            .await
+            .expect("the session starts");
+        within("the start's follow", self.core.follows_ended_for_test(seen)).await;
+        self.until_the_new_id_ended().await;
+    }
+
+    /// Resolves once a REQ of this opening has ended its stored events and
+    /// been anchored: the new routing id's, the only one the relay ends.
+    async fn until_the_new_id_ended(&self) {
+        let relay = RelayUrl::parse(self.relay.url()).expect("the relay's url");
+        within(
+            "the new routing id's end of stored events",
+            self.core
+                .settles_until_for_test(|| self.core.endpoint_settled_for_test(&relay)),
+        )
+        .await;
+    }
+
+    fn caught_up(&self) -> bool {
+        self.fx.bob.host().is_caught_up(&self.fx.group)
+    }
 }
 
 /// The live plane listens for a rotated circle under its prior routing id
@@ -4556,96 +4132,70 @@ async fn cursor_reaches(circle: &CircleManager, stream: &str, since_ms: i64) {
 /// order the two REQs were issued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_circle_listed_under_a_prior_routing_id_is_caught_up_when_both_reqs_end() {
-    let relay = haven_core::relay::scripted_relay::ScriptedRelay::start();
-    let url = relay.url().to_owned();
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let prior = hex::encode(fx.nostr_group_id);
-    let rotated: [u8; 32] = rand::random();
-    let rotation = rotate_as_another_client(&fx, rotated, std::slice::from_ref(&url)).await;
-    fx.bob
-        .ingest_for_test(&rotation)
-        .await
-        .expect("bob applies the rotation");
-    let unanswered = prior.clone();
-    relay.answer(
-        move |filter| filter.as_json().contains(&unanswered),
-        Vec::new(),
-    );
-    let core = haven_core::relay::live_sync::LiveSyncCore::new_local(
-        Arc::clone(&fx.bob),
-        Arc::new(RelayManager::new()),
-    );
-    let opened_ms = haven_core::util::unix_now_secs() * 1000;
-    let seen = core.follows_for_test();
-    core.start(
-        &[haven_core::relay::live_sync::CircleSpec {
-            group_id_hex: hex::encode(rotated),
-            relays: vec![url],
-        }],
-        &[],
-    )
-    .await
-    .expect("the session starts");
-    tokio::time::timeout(Duration::from_secs(30), core.follows_ended_for_test(seen))
-        .await
-        .expect("the start's follow ends");
-    // The new id's end of stored events anchors its cursor at the REQ's
-    // issue: once it has, its mark has been decided.
-    let new_stream = group_cursor_stream(&hex::encode(rotated));
-    cursor_reaches(&fx.bob, &new_stream, opened_ms).await;
+    let live = RotatedLive::build().await;
+    let prior = live.fx.nostr_group_id;
+    live.start().await;
     assert!(
-        !fx.bob.session().caught_up_for_test(&fx.mls_group_id),
+        !live.caught_up(),
         "a circle was taken as caught up while its prior routing id's REQ had not ended",
     );
     // Read before the answer below is scripted, or that answer would end
     // it too, and its late end would be taken for the next REQ's.
-    let unanswered = prior.clone();
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        relay.until_answered(move |filter| filter.as_json().contains(&unanswered), 1),
+    within(
+        "the prior routing id's REQ",
+        live.relay.until_answered(asks_for(prior), 1),
     )
-    .await
-    .expect("the relay reads the prior routing id's REQ");
-    relay.answer(
-        |_| true,
-        vec![haven_core::relay::scripted_relay::Frame::Eose],
-    );
-    core.resume_after_background(haven_core::relay::live_sync::Claim::Foreground)
+    .await;
+    live.relay.answer(|_| true, vec![Frame::Eose]);
+    live.core
+        .resume_after_background(Claim::Foreground)
         .await
         .expect("the plane re-issues both REQs");
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        fx.bob.session().until_caught_up_for_test(&fx.mls_group_id),
-    )
-    .await
-    .expect("once both REQs ended the circle is caught up");
+    until_caught_up(&live.core, &live.fx.bob, &live.fx.group).await;
 
     // Both REQs issued again at once, and only the new id's ended.
-    let unanswered = prior.clone();
-    relay.answer(
-        move |filter| filter.as_json().contains(&unanswered),
-        Vec::new(),
-    );
-    let cursor = fx
-        .bob
-        .read_sync_cursor(&new_stream)
-        .ok()
-        .flatten()
-        .expect("the new routing id's cursor");
-    // A REQ issued in a later second than the cursor's lifts it at its end.
-    while haven_core::util::unix_now_secs() * 1000 <= cursor {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let reissued_ms = haven_core::util::unix_now_secs() * 1000;
-    core.resume_after_background(haven_core::relay::live_sync::Claim::Foreground)
+    live.relay.answer(asks_for(prior), Vec::new());
+    live.core
+        .resume_after_background(Claim::Foreground)
         .await
         .expect("the plane re-issues both REQs");
-    cursor_reaches(&fx.bob, &new_stream, reissued_ms).await;
+    live.until_the_new_id_ended().await;
     assert!(
-        !fx.bob.session().caught_up_for_test(&fx.mls_group_id),
+        !live.caught_up(),
         "re-issued together, the circle was taken as caught up on the new routing id's end alone",
     );
-    let _ = core.stop().await;
+    let _ = live.core.stop().await;
+}
+
+/// A circle that waited on its prior routing id's REQ — which never ended its
+/// stored events — is caught up once that id's day ends and the follow
+/// unlists it: the circle is read again on what is still listed, not left
+/// waiting for its next end of stored events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_circle_waiting_on_a_prior_id_is_caught_up_when_that_id_is_unlisted() {
+    let live = RotatedLive::build().await;
+    live.start().await;
+    assert!(
+        !live.caught_up(),
+        "premise: the circle waits on its prior id's REQ",
+    );
+    let before = live.core.pool_subscription_count().await;
+    live.fx
+        .bob
+        .circle
+        .date_prior_routing_for_test(&live.fx.group, now_secs() - PAST_THE_DAY_SECS);
+    // This follow, or one the session ran by itself since the dating, has
+    // unlisted the prior id by the time it returns: both hold the lock.
+    let _ = live.core.follow_routing().await.expect("followed");
+    assert!(
+        live.core.pool_subscription_count().await < before,
+        "premise: the follow unlisted the prior id",
+    );
+    assert!(
+        live.caught_up(),
+        "a circle stayed not caught up after the id it waited on was unlisted",
+    );
+    let _ = live.core.stop().await;
 }
 
 /// A history range reaching back across a rotation that moved the circle's
@@ -4654,36 +4204,31 @@ async fn a_live_circle_listed_under_a_prior_routing_id_is_caught_up_when_both_re
 /// new relays are asked for the new id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_history_range_never_tells_a_relay_the_circle_left_its_new_id() {
-    use haven_core::nostr::mls::MAX_REFUSED_IDS_PER_GROUP;
-    let _ = allow_ws_loopback_for_test();
     let (left_asked, new_asked) = (AskedFilters::default(), AskedFilters::default());
-    let left = LocalRelay::new(RelayBuilder::default().query_policy(left_asked.clone()));
-    left.run().await.expect("the relay runs");
-    let fresh = LocalRelay::new(RelayBuilder::default().query_policy(new_asked.clone()));
-    fresh.run().await.expect("the relay runs");
-    let (left_url, new_url) = (left.url().await.to_string(), fresh.url().await.to_string());
-    let fx = build_two_member_circle(vec![left_url]).await;
+    let left = left_asked.told_by_a_relay().await;
+    let fresh = new_asked.told_by_a_relay().await;
+    let fx = build_two_member_circle(vec![left.url.clone()]).await;
     let prior = fx.nostr_group_id;
     let rotated: [u8; 32] = rand::random();
-    let rotation = rotate_as_another_client(&fx, rotated, std::slice::from_ref(&new_url)).await;
-    fx.bob
-        .ingest_for_test(&rotation)
-        .await
-        .expect("bob applies the rotation");
+    rotate_as_another_client(&fx, rotated, &[&fresh.url]).await;
+    bob_applies(&fx, &left.group_messages().await[0], rotated).await;
     left_asked.forget();
     new_asked.forget();
-    let refused: Vec<nostr::EventId> = (0..=MAX_REFUSED_IDS_PER_GROUP)
-        .map(|_| nostr::EventId::from_byte_array(rand::random()))
+    let refused: Vec<EventId> = (0..=MAX_REFUSED_IDS_PER_GROUP)
+        .map(|_| EventId::from_byte_array(rand::random()))
         .collect();
-    fx.bob
-        .session()
-        .record_refused_for_test(&fx.mls_group_id, &refused);
+    owes_again(&fx.bob, &fx.group, &refused);
     assert!(
-        fx.bob.session().refused_range(&fx.mls_group_id).is_some(),
+        fx.bob
+            .circle
+            .receive_state()
+            .refused_range(&fx.group)
+            .is_some(),
         "premise: the circle owes a range of its history",
     );
-    let _ =
-        haven_core::relay::catchup::run_refused_refetch(&fx.bob, &RelayManager::new(), 20).await;
+
+    let _ = run_refused_refetch(&fx.bob.circle, &RelayManager::new(), AMPLE_SECS).await;
+
     assert!(
         left_asked.any_names(&prior) && new_asked.any_names(&rotated),
         "premise: each id's range was asked at its own relays",
@@ -4694,105 +4239,19 @@ async fn a_history_range_never_tells_a_relay_the_circle_left_its_new_id() {
     );
 }
 
-/// A circle that waited on its prior routing id's REQ — which never ended its
-/// stored events — is caught up once that id's day ends and the follow
-/// unlists it: the circle is read again on what is still listed, not left
-/// waiting for its next end of stored events.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_circle_waiting_on_a_prior_id_is_caught_up_when_that_id_is_unlisted() {
-    let relay = haven_core::relay::scripted_relay::ScriptedRelay::start();
-    let url = relay.url().to_owned();
-    let fx = build_two_member_circle(vec![url.clone()]).await;
-    let prior = hex::encode(fx.nostr_group_id);
-    let rotated: [u8; 32] = rand::random();
-    let rotation = rotate_as_another_client(&fx, rotated, std::slice::from_ref(&url)).await;
-    fx.bob
-        .ingest_for_test(&rotation)
-        .await
-        .expect("bob applies the rotation");
-    let unanswered = prior.clone();
-    relay.answer(
-        move |filter| filter.as_json().contains(&unanswered),
-        Vec::new(),
-    );
-    let core = haven_core::relay::live_sync::LiveSyncCore::new_local(
-        Arc::clone(&fx.bob),
-        Arc::new(RelayManager::new()),
-    );
-    let opened_ms = haven_core::util::unix_now_secs() * 1000;
-    core.start(
-        &[haven_core::relay::live_sync::CircleSpec {
-            group_id_hex: hex::encode(rotated),
-            relays: vec![url],
-        }],
-        &[],
-    )
-    .await
-    .expect("the session starts");
-    cursor_reaches(
-        &fx.bob,
-        &group_cursor_stream(&hex::encode(rotated)),
-        opened_ms,
-    )
-    .await;
-    assert!(
-        !fx.bob.session().caught_up_for_test(&fx.mls_group_id),
-        "premise: the circle waits on its prior id's REQ",
-    );
-    let before = core.pool_subscription_count().await;
-    fx.bob
-        .date_prior_routing_for_test(&fx.mls_group_id, haven_core::util::unix_now_secs() - 86_401);
-    // This follow, or one the session ran by itself since the dating, has
-    // unlisted the prior id by the time it returns: both hold the lock.
-    let _ = core.follow_routing().await.expect("followed");
-    assert!(
-        core.pool_subscription_count().await < before,
-        "premise: the follow unlisted the prior id",
-    );
-    assert!(
-        fx.bob.session().caught_up_for_test(&fx.mls_group_id),
-        "a circle stayed not caught up after the id it waited on was unlisted",
-    );
-    let _ = core.stop().await;
-}
-
 // ============================================================================
 // NIP-77 — a window the pager cannot finish (`relay::negentropy`)
 // ============================================================================
 
-impl TwoMemberCircle {
-    /// Bob's persisted cursor for this circle, or `None` while unseeded.
-    fn bob_cursor(&self) -> Option<i64> {
-        self.bob
-            .read_sync_cursor(&self.cursor_stream())
-            .expect("cursor read")
-    }
+/// A full page of junk in the second `above`: the pager's first page is all
+/// junk and cannot step below that second (C10).
+fn pile_at(fx: &TwoMemberCircle, above: i64) -> Vec<Event> {
+    stacked_window(&hex::encode(fx.nostr_group_id), 1, PAGE_LIMIT, above)
 }
 
-/// A full page of junk in the second above Alice's commit: the pager's first
-/// page is all junk and cannot step below that second (C10). Returns the
-/// commit, which the caller seeds where it wants it.
-async fn pile_above_a_commit(fx: &TwoMemberCircle, relays: &[&SeededRelay]) -> Event {
-    let urls: Vec<&str> = relays.iter().map(|relay| relay.url.as_str()).collect();
-    let commit = alice_confirmed_commit(fx, &urls).await;
-    let above = i64::try_from(commit.created_at.as_secs()).unwrap() + 1;
-    let pile: Vec<Event> = (0..PAGE_LIMIT)
-        .map(|i| {
-            EventBuilder::new(Kind::Custom(445), format!("cGlsZQ-{i}"))
-                .tags(vec![
-                    Tag::parse(["h", &hex::encode(fx.nostr_group_id)]).unwrap(),
-                    Tag::parse(["h", &hex::encode([0x11u8; 32])]).unwrap(),
-                ])
-                .custom_created_at(Timestamp::from(u64::try_from(above).unwrap()))
-                .sign_with_keys(&Keys::generate())
-                .unwrap()
-        })
-        .collect();
-    for relay in relays {
-        relay.seed(&pile).await;
-    }
-    wait_until_after(above).await;
-    commit
+/// When the commit under each pile is dated; the pile is a second above.
+fn under_the_pile() -> i64 {
+    now_secs() - 60
 }
 
 /// A page of junk dated in one second fills the pager's page, and a genuine
@@ -4803,24 +4262,53 @@ async fn pile_above_a_commit(fx: &TwoMemberCircle, relays: &[&SeededRelay]) -> E
 async fn same_second_events_across_a_page_boundary_are_all_recovered() {
     let relay = SeededRelay::run().await;
     let fx = build_two_member_circle(vec![relay.url.clone()]).await;
-    let commit = pile_above_a_commit(&fx, &[&relay]).await;
-    relay.seed(std::slice::from_ref(&commit)).await;
-    let before = group_epoch(&fx.bob, &fx.mls_group_id).await;
-    let relay_mgr = RelayManager::new();
+    let at = under_the_pile();
+    relay.hold_only(&[fx.commit_at(at).await]).await;
+    relay.seed(&pile_at(&fx, at + 1)).await;
+    let before = epoch(&fx.bob, &fx.group);
 
-    let first = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
+    let first = sweep(&fx.bob).await;
 
     assert_eq!(
-        group_epoch(&fx.bob, &fx.mls_group_id).await,
+        epoch(&fx.bob, &fx.group),
         before + 1,
         "the first sweep applies the commit under the pile"
     );
-    let second = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
+    let second = sweep(&fx.bob).await;
     assert!(
         first.windows_truncated == 0 || second.windows_truncated == 0,
         "the circle's window completes by that sweep or the next"
     );
     assert!(fx.bob_cursor().is_some(), "and its cursor moves");
+}
+
+/// The same pile, on a routing whose second relay answers a NIP-77 session as
+/// `declines` says: what every test of a pass that could not cover the routing
+/// asks. The first relay speaks NIP-77, and it alone holds the commit.
+async fn a_pass_one_relay_of_two_leaves_uncovered(declines: NegPolicy) {
+    let (speaks, other) = (SeededRelay::run().await, SeededRelay::run().await);
+    let declines = NegWire::in_front_of(&other.url, declines).await;
+    let fx = build_two_member_circle(vec![speaks.url.clone(), declines.url.clone()]).await;
+    let at = under_the_pile();
+    let pile = pile_at(&fx, at + 1);
+    speaks.hold_only(&[fx.commit_at(at).await]).await;
+    speaks.seed(&pile).await;
+    other.hold_only(&pile).await;
+    let before = epoch(&fx.bob, &fx.group);
+
+    let out = sweep(&fx.bob).await;
+
+    assert!(
+        !declines.frames_of(Dir::ToRelay, "NEG-OPEN").is_empty(),
+        "premise: the second relay was asked for a session"
+    );
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "the relay that speaks NIP-77 still gives the commit up"
+    );
+    assert_eq!(out.windows_truncated, 1, "and the window stays held");
+    assert_eq!(fx.bob_cursor(), None, "the cursor does not move");
 }
 
 /// The same pile, on a routing with a second relay that does not speak NIP-77:
@@ -4829,37 +4317,18 @@ async fn same_second_events_across_a_page_boundary_are_all_recovered() {
 /// in force (the recorded residual, `T-NIP77-FALLBACK`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_routing_with_a_relay_without_negentropy_keeps_the_frozen_window_held() {
-    let speaks = SeededRelay::run().await;
-    let declines_relay = SeededRelay::run().await;
-    let declines = helpers::neg_wire::NegWire::in_front_of(
-        &declines_relay.url,
-        helpers::neg_wire::NegPolicy::Notice("ERROR: bad msg: unknown cmd".into()),
-    )
+    a_pass_one_relay_of_two_leaves_uncovered(NegPolicy::Notice(
+        "ERROR: bad msg: unknown cmd".into(),
+    ))
     .await;
-    let fx = build_two_member_circle(vec![speaks.url.clone(), declines.url.clone()]).await;
-    let commit = alice_confirmed_commit(&fx, &[&speaks.url, &declines.url]).await;
-    let above = commit.created_at.as_secs() + 1;
-    let pile = stacked_window(
-        &hex::encode(fx.nostr_group_id),
-        1,
-        PAGE_LIMIT,
-        i64::try_from(above).unwrap(),
-    );
-    speaks.seed(&pile).await;
-    declines_relay.seed(&pile).await;
-    speaks.seed(std::slice::from_ref(&commit)).await;
-    wait_until_after(i64::try_from(above).unwrap()).await;
-    let before = group_epoch(&fx.bob, &fx.mls_group_id).await;
+}
 
-    let out = run_catchup_all_circles(&fx.bob, &RelayManager::new(), 60).await;
-
-    assert_eq!(
-        group_epoch(&fx.bob, &fx.mls_group_id).await,
-        before + 1,
-        "the relay that speaks NIP-77 still gives the commit up"
-    );
-    assert_eq!(out.windows_truncated, 1, "and the window stays held");
-    assert_eq!(fx.bob_cursor(), None, "the cursor does not move");
+/// A routing whose second relay never answers its session: the commit is
+/// still recovered from the relay that speaks NIP-77, and the window stays
+/// held — an unanswered session says nothing of what that relay holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_never_answers_its_session_keeps_the_window_held() {
+    a_pass_one_relay_of_two_leaves_uncovered(NegPolicy::Silent).await;
 }
 
 /// A relay that applies the session's `limit` returns the newest ids of a
@@ -4870,20 +4339,13 @@ async fn a_routing_with_a_relay_without_negentropy_keeps_the_frozen_window_held(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_capped_answer_never_completes_the_window() {
     let relay = SeededRelay::run().await;
-    let capped: Vec<[u8; 32]> = (0..haven_core::relay::negentropy::NEG_SET_LIMIT)
-        .map(|_| rand::random())
-        .collect();
-    let wire = helpers::neg_wire::NegWire::in_front_of(
-        &relay.url,
-        helpers::neg_wire::NegPolicy::Answer(capped.clone()),
-    )
-    .await;
+    let capped: Vec<[u8; 32]> = (0..NEG_SET_LIMIT).map(|_| rand::random()).collect();
+    let wire = NegWire::in_front_of(&relay.url, NegPolicy::Answer(capped.clone())).await;
     let fx = build_two_member_circle(vec![wire.url.clone()]).await;
-    let commit = alice_confirmed_commit(&fx, &[&wire.url]).await;
-    relay.seed(std::slice::from_ref(&commit)).await;
+    let base = now_secs() - 60;
+    relay.hold_only(&[fx.commit_at(base).await]).await;
     // Nine seconds of junk above the commit, a page short of full in each, so
     // the pager descends a second a page and needs more than one sweep's pages.
-    let base = i64::try_from(commit.created_at.as_secs()).unwrap();
     for second in 1..=9 {
         relay
             .seed(&stacked_window(
@@ -4894,25 +4356,39 @@ async fn a_capped_answer_never_completes_the_window() {
             ))
             .await;
     }
-    wait_until_after(base + 9).await;
-    let now = u64::try_from(base).unwrap();
-    fx.bob
-        .session()
-        .record_neg_items_for_test(
-            fx.nostr_group_id,
-            &capped
-                .iter()
-                .map(|id| (nostr::EventId::from_byte_array(*id), now))
-                .collect::<Vec<_>>(),
-        )
-        .await;
-    let before = group_epoch(&fx.bob, &fx.mls_group_id).await;
-    let relay_mgr = RelayManager::new();
+    let route = TransportReconciliationRoute::Group(fx.nostr_group_id);
+    let held: Vec<TransportReconciliationItem> = capped
+        .into_iter()
+        .map(|event_id| TransportReconciliationItem {
+            event_id,
+            created_at: u64::try_from(base).expect("a date after 1970"),
+        })
+        .collect();
+    let bob = fx.bob.closed();
+    closed_store(&bob)
+        .app_storage()
+        .record_reconciliation_items(held.iter().map(|item| (&route, item)))
+        .expect("bob holds what the relay names");
+    let fx = TwoMemberCircle {
+        bob: bob.opened(),
+        ..fx
+    };
+    let before = epoch(&fx.bob, &fx.group);
 
-    let first = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
+    let first = sweep(&fx.bob).await;
 
+    assert!(
+        !wire.frames_of(Dir::ToClient, "NEG-MSG").is_empty(),
+        "premise: the capped answer was given"
+    );
+    assert!(
+        wire.frames_of(Dir::ToRelay, "REQ")
+            .iter()
+            .all(|frame| !frame.text.contains("\"ids\"")),
+        "premise: nothing was missing from it"
+    );
     assert_eq!(
-        group_epoch(&fx.bob, &fx.mls_group_id).await,
+        epoch(&fx.bob, &fx.group),
         before,
         "premise: one sweep's pages do not reach the commit"
     );
@@ -4925,56 +4401,17 @@ async fn a_capped_answer_never_completes_the_window() {
         None,
         "the cursor passed a commit it never fetched"
     );
-    let mut applied = false;
     for _ in 0..MAX_SWEEPS {
-        let _ = run_catchup_all_circles(&fx.bob, &relay_mgr, 60).await;
-        if group_epoch(&fx.bob, &fx.mls_group_id).await == before + 1 {
-            applied = true;
+        if epoch(&fx.bob, &fx.group) > before {
             break;
         }
+        let _ = sweep(&fx.bob).await;
     }
-    assert!(applied, "the pager's backfill walks down to the commit");
-}
-
-/// A routing whose second relay never answers its session: the commit is
-/// still recovered from the relay that speaks NIP-77, and the window stays
-/// held — an unanswered session says nothing of what that relay holds.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_relay_that_never_answers_its_session_keeps_the_window_held() {
-    let speaks = SeededRelay::run().await;
-    let silent_relay = SeededRelay::run().await;
-    let silent = helpers::neg_wire::NegWire::in_front_of(
-        &silent_relay.url,
-        helpers::neg_wire::NegPolicy::Silent,
-    )
-    .await;
-    let fx = build_two_member_circle(vec![speaks.url.clone(), silent.url.clone()]).await;
-    let commit = alice_confirmed_commit(&fx, &[&speaks.url, &silent.url]).await;
-    let above = commit.created_at.as_secs() + 1;
-    let pile = stacked_window(
-        &hex::encode(fx.nostr_group_id),
-        1,
-        PAGE_LIMIT,
-        i64::try_from(above).unwrap(),
-    );
-    speaks.seed(&pile).await;
-    silent_relay.seed(&pile).await;
-    speaks.seed(std::slice::from_ref(&commit)).await;
-    wait_until_after(i64::try_from(above).unwrap()).await;
-    let before = group_epoch(&fx.bob, &fx.mls_group_id).await;
-
-    let out = run_catchup_all_circles(&fx.bob, &RelayManager::new(), 60).await;
-
     assert_eq!(
-        group_epoch(&fx.bob, &fx.mls_group_id).await,
+        epoch(&fx.bob, &fx.group),
         before + 1,
-        "premise: the relay that answered gave the commit up"
+        "the pager's backfill walks down to the commit"
     );
-    assert_eq!(
-        out.windows_truncated, 1,
-        "an unanswered session completed the window"
-    );
-    assert_eq!(fx.bob_cursor(), None, "the cursor does not move");
 }
 
 /// A relay whose by-id answer never finishes: what it reported missing was
@@ -4982,28 +4419,18 @@ async fn a_relay_that_never_answers_its_session_keeps_the_window_held() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_by_id_answer_cut_before_its_end_keeps_the_window_held() {
     let relay = SeededRelay::run().await;
-    let wire =
-        helpers::neg_wire::NegWire::in_front_of(&relay.url, helpers::neg_wire::NegPolicy::Forward)
-            .await;
+    let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
     wire.leave_by_id_answers_unfinished();
     let fx = build_two_member_circle(vec![wire.url.clone()]).await;
-    let commit = alice_confirmed_commit(&fx, &[&wire.url]).await;
-    let above = commit.created_at.as_secs() + 1;
-    relay
-        .seed(&stacked_window(
-            &hex::encode(fx.nostr_group_id),
-            1,
-            PAGE_LIMIT,
-            i64::try_from(above).unwrap(),
-        ))
-        .await;
-    relay.seed(std::slice::from_ref(&commit)).await;
-    wait_until_after(i64::try_from(above).unwrap()).await;
+    let at = under_the_pile();
+    let commit = fx.commit_at(at).await;
+    relay.hold_only(std::slice::from_ref(&commit)).await;
+    relay.seed(&pile_at(&fx, at + 1)).await;
 
-    let out = run_catchup_all_circles(&fx.bob, &RelayManager::new(), 60).await;
+    let out = sweep(&fx.bob).await;
 
     assert!(
-        wire.frames_of(helpers::neg_wire::Dir::ToRelay, "REQ")
+        wire.frames_of(Dir::ToRelay, "REQ")
             .iter()
             .any(|frame| frame.text.contains(&commit.id.to_hex())),
         "premise: the pass asked for the commit by id"

@@ -67,15 +67,16 @@ Future<void> _openDetails(
   WidgetTester tester,
   Circle circle, {
   ThemeData? theme,
+  CircleRecoveryCause? cause,
 }) async {
   tester.view.physicalSize = const Size(800, 5000);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
   final service = MockCircleService(circles: [circle])
-    ..recoveryCause = circle.isUnrecoverable
-        ? CircleRecoveryCause.unrecoverable
-        : null;
+    ..recoveryCause =
+        cause ??
+        (circle.isUnrecoverable ? CircleRecoveryCause.unrecoverable : null);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
@@ -141,9 +142,7 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('a halted circle in Circle details', () {
-    testWidgets('shows the unrecoverable card', (
-      tester,
-    ) async {
+    testWidgets('shows the unrecoverable card', (tester) async {
       await _openDetails(tester, _circle());
       final l10n = _l10n(tester);
       expect(find.text(l10n.sharingHealthTitleUnrecoverable), findsOneWidget);
@@ -178,6 +177,31 @@ void main() {
       expect(find.byKey(WidgetKeys.addMemberCta), findsOneWidget);
     });
 
+    testWidgets('a live circle whose relays all ask for a sign-in says so, '
+        'offers a new circle and no Repair, and keeps what still works', (
+      tester,
+    ) async {
+      await _openDetails(
+        tester,
+        _circle(engineState: CircleEngineState.live, mlsGroupId: [8, 8, 8]),
+        cause: CircleRecoveryCause.relaysRequireAuth,
+      );
+      final l10n = _l10n(tester);
+      expect(
+        find.text(l10n.sharingHealthTitleRelaysRequireAuth),
+        findsOneWidget,
+      );
+      expect(
+        find.text(l10n.sharingHealthBodyRelaysRequireAuth),
+        findsOneWidget,
+      );
+      expect(find.byKey(WidgetKeys.sharingHealthRepairButton), findsNothing);
+      expect(find.byKey(WidgetKeys.leaveCircleCta), findsOneWidget);
+      await tester.tap(find.byKey(WidgetKeys.sharingHealthRecreateCta));
+      await tester.pumpAndSettle();
+      expect(find.byType(CreateCirclePage), findsOneWidget);
+    });
+
     testWidgets('its one remedy is Re-create, pre-filled with the name, and '
         'no Repair is offered', (tester) async {
       await _openDetails(tester, _circle());
@@ -193,7 +217,8 @@ void main() {
       await tester.tap(recreate);
       await tester.pumpAndSettle();
       expect(
-        tester.widget<CreateCirclePage>(find.byType(CreateCirclePage))
+        tester
+            .widget<CreateCirclePage>(find.byType(CreateCirclePage))
             .initialName,
         'Family',
       );

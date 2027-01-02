@@ -169,7 +169,7 @@ import 'package:haven/src/constants/location.dart'
         kStreamPositionMaxAge;
 import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/location_provider.dart'
     show locationStreamProvider;
 import 'package:haven/src/providers/location_publish_scheduler_provider.dart'
@@ -187,7 +187,6 @@ import 'package:haven/src/providers/service_providers.dart'
     show circleServiceProvider, locationServiceProvider;
 import 'package:haven/src/rust/api.dart'
     show MemberKeyPackageFfi, RelayManagerFfi;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/location_service.dart'
     show LocationPermissionStatus, LocationServiceException, Position;
 import 'package:haven/src/services/nostr_circle_service.dart'
@@ -592,7 +591,8 @@ void main() {
       debugPrint(kBroadcastBarrierAwaitMarker);
       await waitUntilAsync(
         barrier.exists,
-        description: 'the shell flushed the install broadcasts that would '
+        description:
+            'the shell flushed the install broadcasts that would '
             "delete this app's location registrations "
             '($kBroadcastBarrierFileName created)',
         timeout: _broadcastBarrierWait,
@@ -643,7 +643,8 @@ void main() {
       expect(
         container.read(identityProvider).valueOrNull,
         isNotNull,
-        reason: 'identityProvider resolved to null after '
+        reason:
+            'identityProvider resolved to null after '
             'preSeedIdentityAndSkipOnboarding — nothing downstream can '
             'publish, in either act.',
       );
@@ -667,7 +668,8 @@ void main() {
       // relay-side window would go red with a real finding rather than a
       // green run that proved nothing.
       final permissionStatus = await locationService.checkPermission();
-      final isAct1 = permissionStatus == LocationPermissionStatus.whileInUse ||
+      final isAct1 =
+          permissionStatus == LocationPermissionStatus.whileInUse ||
           permissionStatus == LocationPermissionStatus.always;
       debugPrint(
         '$kPhaseMarker act=${isAct1 ? 1 : 2} '
@@ -684,21 +686,14 @@ void main() {
       final relayManager = await RelayManagerFfi.newInstance();
       try {
         await settleLiveSession(tester, container);
-        await withFreshSecret(
-          () =>
-              container
-                  .read(identityNotifierProvider.notifier)
-                  .getSecretBytes(),
-          (aliceSecret) => createCircleDelivered(
-            manager: manager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: const <MemberKeyPackageFfi>[],
-            name: 'B5 Permission Revocation Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            scenario: 'b5',
-          ),
+        await createCircleDelivered(
+          manager: manager,
+          relayManager: relayManager,
+          members: const <MemberKeyPackageFfi>[],
+          name: 'B5 Permission Revocation Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          scenario: 'b5',
         );
       } finally {
         await relayManager.shutdown();
@@ -799,7 +794,8 @@ void main() {
               baseline = await publishNow() ?? 0;
               return baseline >= 1;
             },
-            description: 'a publish cycle reached >= 1 circle with '
+            description:
+                'a publish cycle reached >= 1 circle with '
                 'ACCESS_FINE_LOCATION granted (needs an emulator GPS fix — '
                 'the shell seeds one with `adb emu geo fix`)',
             timeout: const Duration(seconds: 150),
@@ -859,9 +855,9 @@ void main() {
               final readAt = DateTime.now();
               var answered = true;
               try {
-                await locationService
-                    .getCurrentLocation()
-                    .timeout(_appOpsProbeTimeout);
+                await locationService.getCurrentLocation().timeout(
+                  _appOpsProbeTimeout,
+                );
               } on Object catch (_) {
                 answered = false;
               }
@@ -889,7 +885,8 @@ void main() {
               armingReadMs = DateTime.now().difference(readAt).inMilliseconds;
               return true;
             },
-            description: 'the position stream held a fix newer than '
+            description:
+                'the position stream held a fix newer than '
                 '${_maxArmingStreamAge.inSeconds}s and getCurrentLocation() '
                 'answered from it, so the cache this phase is about is warm '
                 'and the read that must refuse after the denial works before '
@@ -962,7 +959,8 @@ void main() {
               observedSilenceMs = age.inMilliseconds;
               return true;
             },
-            description: 'the position stream delivered no fix for a full '
+            description:
+                'the position stream delivered no fix for a full '
                 '${_appOpsStreamSilence.inSeconds}s lying after the shell '
                 'denied the location app-op',
             timeout: _appOpsObservationTimeout,
@@ -1004,9 +1002,9 @@ void main() {
         Position? appOpsLeaked;
         Object? appOpsRefusal;
         try {
-          appOpsLeaked = await locationService
-              .getCurrentLocation()
-              .timeout(_gpsProbeTimeout);
+          appOpsLeaked = await locationService.getCurrentLocation().timeout(
+            _gpsProbeTimeout,
+          );
         } on Object catch (e) {
           appOpsRefusal = e;
         }
@@ -1106,7 +1104,8 @@ void main() {
               return now == LocationPermissionStatus.denied ||
                   now == LocationPermissionStatus.deniedForever;
             },
-            description: 'the app observed its own location permission as '
+            description:
+                'the app observed its own location permission as '
                 'revoked after the shell ran `pm revoke`',
             timeout: _revokeObservationTimeout,
             pollInterval: const Duration(seconds: 3),
@@ -1202,9 +1201,9 @@ void main() {
         Position? leaked;
         Object? refusal;
         try {
-          leaked = await locationService
-              .getCurrentLocation()
-              .timeout(_gpsProbeTimeout);
+          leaked = await locationService.getCurrentLocation().timeout(
+            _gpsProbeTimeout,
+          );
         } on Object catch (e) {
           refusal = e;
         }

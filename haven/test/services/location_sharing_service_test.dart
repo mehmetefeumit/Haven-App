@@ -3,11 +3,13 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 import 'package:haven/src/utils/log_alias.dart';
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/circle_service_retention_stubs.dart';
 import '../mocks/mock_circle_service.dart';
@@ -140,7 +142,8 @@ void main() {
       expect(
         ahead.isFresherThan(honest),
         isFalse,
-        reason: 'as two already-ranked rows — the hydration question — the '
+        reason:
+            'as two already-ranked rows — the hydration question — the '
             'hour-ahead one is pinned at its arrival and loses',
       );
     });
@@ -225,7 +228,8 @@ void main() {
       expect(
         named.freshness,
         at,
-        reason: 'dropping it on copy would restore the pin for any row that '
+        reason:
+            'dropping it on copy would restore the pin for any row that '
             'later picks up a petname',
       );
     });
@@ -298,7 +302,8 @@ void main() {
         expect(
           mockRelayService.methodCalls,
           isEmpty,
-          reason: 'a location is sent by the core alone, to the relays its '
+          reason:
+              'a location is sent by the core alone, to the relays its '
               'record names — never by a Dart relay ladder',
         );
         expect(outcome, isA<LocationPublishSent>());
@@ -323,7 +328,7 @@ void main() {
             LocationPublishSent(acked: true) => 'acked',
             LocationPublishSent(acked: false) => 'not acked',
             LocationPublishDeferred() => 'held',
-            LocationPublishInFlight() => 'in flight',
+            LocationPublishStopped() => 'stopped',
           };
         }
 
@@ -336,9 +341,7 @@ void main() {
           LocationPublishFfi.clockUnspecified: 'not acked',
           // Not sent: nothing reached a relay.
           LocationPublishFfi.expired: 'held',
-          LocationPublishFfi.superseded: 'held',
           LocationPublishFfi.ended: 'held',
-          LocationPublishFfi.inFlight: 'in flight',
         });
       });
 
@@ -353,6 +356,24 @@ void main() {
         );
 
         expect(outcome, isA<LocationPublishDeferred>());
+        expect(
+          mockCircleService.methodCalls,
+          isNot(contains('publishSealedLocation')),
+        );
+      });
+
+      test('a seal the end of the background sends stopped is returned typed '
+          'and sends nothing', () async {
+        mockCircleService.stopSeals = true;
+
+        final outcome = await service.publishLocation(
+          mlsGroupId: [1, 2, 3],
+          nostrGroupId: [4, 5, 6],
+          latitude: 1,
+          longitude: 2,
+        );
+
+        expect(outcome, isA<LocationPublishStopped>());
         expect(
           mockCircleService.methodCalls,
           isNot(contains('publishSealedLocation')),
@@ -436,7 +457,8 @@ void main() {
         expect(
           mockRelay.methodCalls,
           isEmpty,
-          reason: "a disbanded circle's routing id is unlisted: a fetch for "
+          reason:
+              "a disbanded circle's routing id is unlisted: a fetch for "
               'it would hand a relay the group a disband ended',
         );
         expect(mockCircle.methodCalls, isEmpty);
@@ -733,7 +755,8 @@ void main() {
 
           await svc.fetchMemberLocations(circle: testCircle);
           expect(
-            mockCircle.decryptCallEventJsons, hasLength(3),
+            mockCircle.decryptCallEventJsons,
+            hasLength(3),
             reason:
                 'exactly ONE more decrypt: evtA was seen and is skipped, evtB '
                 'failed and must be retried',
@@ -753,49 +776,45 @@ void main() {
       // layer decrypted successfully — fully processed — but the content
       // isn't a `LocationMessage`).
       // ------------------------------------------------------------------
-      test(
-        'test_legacy_avatar_message_is_skipped_not_retried',
-        () async {
-          final mockRelay = MockRelayService(
-            groupMessages: [
-              '{"id":"evtAvatar","kind":445,"created_at":1700000300,'
-                  '"content":"haven-avatar-chunk"}',
-            ],
-          );
-          // Successfully decrypted at the MLS layer, but the content is not
-          // a location (e.g. the legacy avatar wire) — non-null result,
-          // location: null, groupUpdated: false.
-          final mockCircle = MockCircleService()
-            ..decryptLocationResults = [fakeDecrypt()];
-          final svc = LocationSharingService(
-            circleService: mockCircle,
-            relayService: mockRelay,
-          );
+      test('test_legacy_avatar_message_is_skipped_not_retried', () async {
+        final mockRelay = MockRelayService(
+          groupMessages: [
+            '{"id":"evtAvatar","kind":445,"created_at":1700000300,'
+                '"content":"haven-avatar-chunk"}',
+          ],
+        );
+        // Successfully decrypted at the MLS layer, but the content is not
+        // a location (e.g. the legacy avatar wire) — non-null result,
+        // location: null, groupUpdated: false.
+        final mockCircle = MockCircleService()
+          ..decryptLocationResults = [fakeDecrypt()];
+        final svc = LocationSharingService(
+          circleService: mockCircle,
+          relayService: mockRelay,
+        );
 
-          final result = await svc.fetchMemberLocations(circle: testCircle);
+        final result = await svc.fetchMemberLocations(circle: testCircle);
 
-          expect(result.locations, isEmpty);
-          expect(result.groupUpdated, isFalse);
+        expect(result.locations, isEmpty);
+        expect(result.groupUpdated, isFalse);
 
-          // A second fetch (same relay contents) must NOT re-decrypt the
-          // same event — proving it was recorded as seen rather than left
-          // eligible for retry on every subsequent poll cycle.
-          await svc.fetchMemberLocations(circle: testCircle);
-          expect(
-            mockCircle.decryptCallEventJsons,
-            hasLength(1),
-            reason:
-                'the legacy avatar-content event must be decrypted exactly '
-                'once — a subsequent fetch must skip it as already-seen, '
-                'not re-attempt decryption on every poll cycle forever',
-          );
-        },
-      );
+        // A second fetch (same relay contents) must NOT re-decrypt the
+        // same event — proving it was recorded as seen rather than left
+        // eligible for retry on every subsequent poll cycle.
+        await svc.fetchMemberLocations(circle: testCircle);
+        expect(
+          mockCircle.decryptCallEventJsons,
+          hasLength(1),
+          reason:
+              'the legacy avatar-content event must be decrypted exactly '
+              'once — a subsequent fetch must skip it as already-seen, '
+              'not re-attempt decryption on every poll cycle forever',
+        );
+      });
 
       // The evolution poller (_runEvolutionPoll) had its OWN copy of the
       // deleted cursor accumulator; it must stay cursor-free too.
-      test('the evolution poll asks no relay for a disbanded circle',
-          () async {
+      test('the evolution poll asks no relay for a disbanded circle', () async {
         final mockRelay = MockRelayService(
           groupMessages: ['{"id":"evtA","kind":445,"content":"commit"}'],
         );
@@ -863,31 +882,33 @@ void main() {
           isUtc: true,
         );
 
-        test('is fetched again, and the poll floor does not move past it',
-            () async {
-          final mockRelay = MockRelayService(groupMessages: [held]);
-          final mockCircle = MockCircleService()
-            ..decryptLocationResults = [noDecryptResult, noDecryptResult]
-            ..ingestHeld.addAll([0, 1]);
-          final svc = LocationSharingService(
-            circleService: mockCircle,
-            relayService: mockRelay,
-          );
+        test(
+          'is fetched again, and the poll floor does not move past it',
+          () async {
+            final mockRelay = MockRelayService(groupMessages: [held]);
+            final mockCircle = MockCircleService()
+              ..decryptLocationResults = [noDecryptResult, noDecryptResult]
+              ..ingestHeld.addAll([0, 1]);
+            final svc = LocationSharingService(
+              circleService: mockCircle,
+              relayService: mockRelay,
+            );
 
-          await svc.fetchMemberLocations(circle: testCircle);
-          await svc.fetchMemberLocations(circle: testCircle);
+            await svc.fetchMemberLocations(circle: testCircle);
+            await svc.fetchMemberLocations(circle: testCircle);
 
-          expect(mockCircle.decryptCallEventJsons, [held, held]);
-          // Before: the floor stayed where it was (here: no floor, every poll
-          // re-fetching the circle's whole history). It now anchors at the
-          // held event's own instant, so it stays inside the next query.
-          expect(mockRelay.groupMessageSinces.first, isNull);
-          expect(
-            mockRelay.groupMessageSinces.last!.isAfter(heldAt),
-            isFalse,
-            reason: 'the floor moved past an event the engine still holds',
-          );
-        });
+            expect(mockCircle.decryptCallEventJsons, [held, held]);
+            // Before: the floor stayed where it was (here: no floor, every poll
+            // re-fetching the circle's whole history). It now anchors at the
+            // held event's own instant, so it stays inside the next query.
+            expect(mockRelay.groupMessageSinces.first, isNull);
+            expect(
+              mockRelay.groupMessageSinces.last!.isAfter(heldAt),
+              isFalse,
+              reason: 'the floor moved past an event the engine still holds',
+            );
+          },
+        );
 
         test('a thrown ingest is held the same way', () async {
           final mockRelay = MockRelayService(groupMessages: [held]);
@@ -963,53 +984,57 @@ void main() {
           expect(mockRelay.groupMessageSinces.last!.isAfter(heldAt), isFalse);
         });
 
-        test('no hold log line names the event, the circle or a relay',
-            () async {
-          final logs = LogCapture.install();
-          final eventId = 'ab' * 32;
-          final heldEvent =
-              '{"id":"$eventId","kind":445,"created_at":1700000100}';
-          final mockRelay = MockRelayService(groupMessages: [heldEvent]);
-          final mockCircle = MockCircleService()
-            ..decryptLocationResults = [noDecryptResult, noDecryptResult]
-            ..ingestHeld.addAll([0, 1]);
-          final svc = LocationSharingService(
-            circleService: mockCircle,
-            relayService: mockRelay,
-          );
+        test(
+          'no hold log line names the event, the circle or a relay',
+          () async {
+            final logs = LogCapture.install();
+            final eventId = 'ab' * 32;
+            final heldEvent =
+                '{"id":"$eventId","kind":445,"created_at":1700000100}';
+            final mockRelay = MockRelayService(groupMessages: [heldEvent]);
+            final mockCircle = MockCircleService()
+              ..decryptLocationResults = [noDecryptResult, noDecryptResult]
+              ..ingestHeld.addAll([0, 1]);
+            final svc = LocationSharingService(
+              circleService: mockCircle,
+              relayService: mockRelay,
+            );
 
-          await svc.fetchMemberLocations(circle: testCircle);
-          await svc.pollEvolutionEvents(circles: [testCircle]);
+            await svc.fetchMemberLocations(circle: testCircle);
+            await svc.pollEvolutionEvents(circles: [testCircle]);
 
-          logs
-            ..assertContains('[LocationService] evt=')
-            ..assertContains('→ held')
-            ..assertContains(' held')
-            ..assertContains('[EvolutionPoller] evt=')
-            ..assertNoNeedles([
-              eventId,
-              testCircle.nostrGroupId
-                  .map((b) => b.toRadixString(16).padLeft(2, '0'))
-                  .join(),
-              ...testCircle.relays,
-            ]);
-        });
+            logs
+              ..assertContains('[LocationService] evt=')
+              ..assertContains('→ held')
+              ..assertContains(' held')
+              ..assertContains('[EvolutionPoller] evt=')
+              ..assertNoNeedles([
+                eventId,
+                testCircle.nostrGroupId
+                    .map((b) => b.toRadixString(16).padLeft(2, '0'))
+                    .join(),
+                ...testCircle.relays,
+              ]);
+          },
+        );
 
-        test('a location a held event handed back still reaches the cache',
-            () async {
-          final mockRelay = MockRelayService(groupMessages: [held]);
-          final mockCircle = MockCircleService()
-            ..decryptLocationResults = [locationResult('sender1')]
-            ..ingestHeld.add(0);
-          final svc = LocationSharingService(
-            circleService: mockCircle,
-            relayService: mockRelay,
-          );
+        test(
+          'a location a held event handed back still reaches the cache',
+          () async {
+            final mockRelay = MockRelayService(groupMessages: [held]);
+            final mockCircle = MockCircleService()
+              ..decryptLocationResults = [locationResult('sender1')]
+              ..ingestHeld.add(0);
+            final svc = LocationSharingService(
+              circleService: mockCircle,
+              relayService: mockRelay,
+            );
 
-          final result = await svc.fetchMemberLocations(circle: testCircle);
+            final result = await svc.fetchMemberLocations(circle: testCircle);
 
-          expect(result.locations.map((l) => l.pubkey), ['sender1']);
-        });
+            expect(result.locations.map((l) => l.pubkey), ['sender1']);
+          },
+        );
       });
 
       test(
@@ -1704,66 +1729,63 @@ void main() {
       // successful decrypt.
       // ────────────────────────────────────────────────────────────
 
-      test(
-        'a held event stays eligible for retry on the next fetch',
-        () async {
-          // First fetch's ingest is HELD by the engine (input it cannot take
-          // in yet). The event must NOT be in the seen set afterwards. On
-          // the second fetch with the same event, the engine takes it in and
-          // the location surfaces.
-          final mockRelay = MockRelayService(
-            groupMessages: ['{"id":"evt1","kind":445,"content":"wrong-epoch"}'],
-          );
-          final mockCircle = MockCircleService()
-            ..ingestHeld.add(0)
-            ..decryptLocationResults = [
-              // First attempt: wrong epoch → no result.
-              noDecryptResult,
-              // Second attempt: epoch has caught up → success.
-              fakeDecrypt(
-                location: DecryptedLocation(
-                  senderPubkey: 'sender1',
-                  latitude: 37,
-                  longitude: -122,
-                  geohash: '9q8',
-                  timestamp: DateTime.now(),
-                  expiresAt: DateTime.now().add(const Duration(hours: 23)),
-                ),
+      test('a held event stays eligible for retry on the next fetch', () async {
+        // First fetch's ingest is HELD by the engine (input it cannot take
+        // in yet). The event must NOT be in the seen set afterwards. On
+        // the second fetch with the same event, the engine takes it in and
+        // the location surfaces.
+        final mockRelay = MockRelayService(
+          groupMessages: ['{"id":"evt1","kind":445,"content":"wrong-epoch"}'],
+        );
+        final mockCircle = MockCircleService()
+          ..ingestHeld.add(0)
+          ..decryptLocationResults = [
+            // First attempt: wrong epoch → no result.
+            noDecryptResult,
+            // Second attempt: epoch has caught up → success.
+            fakeDecrypt(
+              location: DecryptedLocation(
+                senderPubkey: 'sender1',
+                latitude: 37,
+                longitude: -122,
+                geohash: '9q8',
+                timestamp: DateTime.now(),
+                expiresAt: DateTime.now().add(const Duration(hours: 23)),
               ),
-            ];
+            ),
+          ];
 
-          final svc = LocationSharingService(
-            circleService: mockCircle,
-            relayService: mockRelay,
-          );
+        final svc = LocationSharingService(
+          circleService: mockCircle,
+          relayService: mockRelay,
+        );
 
-          final first = await svc.fetchMemberLocations(circle: testCircle);
-          expect(first.locations, isEmpty);
-          expect(
-            svc.debugSeenEventIdsCount,
-            0,
-            reason: 'a held event must not be marked seen',
-          );
+        final first = await svc.fetchMemberLocations(circle: testCircle);
+        expect(first.locations, isEmpty);
+        expect(
+          svc.debugSeenEventIdsCount,
+          0,
+          reason: 'a held event must not be marked seen',
+        );
 
-          final second = await svc.fetchMemberLocations(circle: testCircle);
-          expect(
-            second.locations,
-            hasLength(1),
-            reason: 'retry on the same event id must succeed',
-          );
-          expect(second.locations.first.latitude, 37.0);
-          expect(
-            svc.debugSeenEventIdsCount,
-            1,
-            reason: 'successful decrypt marks the event seen',
-          );
-          // Two decrypt calls total: one per fetch.
-          final decryptCalls = mockCircle.methodCalls
-              .where((c) => c == 'decryptLocation')
-              .length;
-          expect(decryptCalls, 2);
-        },
-      );
+        final second = await svc.fetchMemberLocations(circle: testCircle);
+        expect(
+          second.locations,
+          hasLength(1),
+          reason: 'retry on the same event id must succeed',
+        );
+        expect(second.locations.first.latitude, 37.0);
+        expect(
+          svc.debugSeenEventIdsCount,
+          1,
+          reason: 'successful decrypt marks the event seen',
+        );
+        // Two decrypt calls total: one per fetch.
+        final decryptCalls = mockCircle.methodCalls
+            .where((c) => c == 'decryptLocation')
+            .length;
+        expect(decryptCalls, 2);
+      });
 
       test(
         'thrown decrypt error leaves the event eligible for retry on next fetch',
@@ -2377,8 +2399,7 @@ void main() {
         );
       });
 
-      test('a wiped service takes no clock evidence from a location',
-          () async {
+      test('a wiped service takes no clock evidence from a location', () async {
         // A handler of the deleted identity's session can still reach the
         // wiped instance; the detector is reset at the logout's end and must
         // not be refilled behind it.
@@ -2415,50 +2436,49 @@ void main() {
         );
       });
 
-      test(
-        "a future-dated fix does not pin the peer's marker: the next honest "
-        'fix replaces it',
-        () async {
-          final start = DateTime.utc(2026, 9, 21, 12);
-          var clock = start;
-          final circle = MockCircleService();
-          final svc = LocationSharingService(
-            circleService: circle,
-            relayService: MockRelayService(),
-            now: () => clock,
-          );
+      test("a future-dated fix does not pin the peer's marker: the next honest "
+          'fix replaces it', () async {
+        final start = DateTime.utc(2026, 9, 21, 12);
+        var clock = start;
+        final circle = MockCircleService();
+        final svc = LocationSharingService(
+          circleService: circle,
+          relayService: MockRelayService(),
+          now: () => clock,
+        );
 
-          await svc.ingestStreamedLocation(
-            circle: testCircle,
-            decrypted: peerFix(
-              timestamp: start.add(const Duration(hours: 1)),
-              latitude: 1,
-            ),
-          );
-          final pinned = await svc.cachedLocations(testCircle);
-          expect(pinned.single.latitude, 1.0);
-          expect(
-            pinned.single.timestamp,
-            start.add(const Duration(hours: 1)),
-            reason: 'the peer reading reaches the model unclamped — clamping '
-                "it would discard an honest skewed peer's own data",
-          );
+        await svc.ingestStreamedLocation(
+          circle: testCircle,
+          decrypted: peerFix(
+            timestamp: start.add(const Duration(hours: 1)),
+            latitude: 1,
+          ),
+        );
+        final pinned = await svc.cachedLocations(testCircle);
+        expect(pinned.single.latitude, 1.0);
+        expect(
+          pinned.single.timestamp,
+          start.add(const Duration(hours: 1)),
+          reason:
+              'the peer reading reaches the model unclamped — clamping '
+              "it would discard an honest skewed peer's own data",
+        );
 
-          clock = start.add(const Duration(seconds: 10));
-          await svc.ingestStreamedLocation(
-            circle: testCircle,
-            decrypted: peerFix(timestamp: clock, latitude: 2),
-          );
+        clock = start.add(const Duration(seconds: 10));
+        await svc.ingestStreamedLocation(
+          circle: testCircle,
+          decrypted: peerFix(timestamp: clock, latitude: 2),
+        );
 
-          final after = await svc.cachedLocations(testCircle);
-          expect(
-            after.single.latitude,
-            2.0,
-            reason: 'ranking on the sender reading alone leaves the marker at '
-                'the future-dated fix for a whole hour',
-          );
-        },
-      );
+        final after = await svc.cachedLocations(testCircle);
+        expect(
+          after.single.latitude,
+          2.0,
+          reason:
+              'ranking on the sender reading alone leaves the marker at '
+              'the future-dated fix for a whole hour',
+        );
+      });
 
       test(
         'a replayed older fix still loses to a fresher cached one',
@@ -2491,13 +2511,15 @@ void main() {
           expect(
             after.single.latitude,
             3.0,
-            reason: 'ranking by arrival alone would overwrite the live fix '
+            reason:
+                'ranking by arrival alone would overwrite the live fix '
                 'with a 20-minute-old replayed one',
           );
           expect(
             circle.lastKnownRows.single['latitude'],
             3.0,
-            reason: 'and the STORE must refuse the same write, or the two '
+            reason:
+                'and the STORE must refuse the same write, or the two '
                 'layers hold different fixes until the next hydration',
           );
         },
@@ -2533,7 +2555,8 @@ void main() {
           expect(
             cached.single.receivedAt,
             circle.lastKnownRows.single['updatedAt'],
-            reason: 'the value, not just the second — the store persists Unix '
+            reason:
+                'the value, not just the second — the store persists Unix '
                 'seconds and cannot keep anything finer',
           );
         },
@@ -2571,69 +2594,68 @@ void main() {
           expect(
             (await svc.cachedLocations(testCircle)).single.latitude,
             7.0,
-            reason: 'a hydrated row that ranks on its future reading pins the '
+            reason:
+                'a hydrated row that ranks on its future reading pins the '
                 'marker again on every restart',
           );
         },
       );
 
-      test(
-        'hydration keeps the rank the STORE gave the row, so the two layers '
-        'accept the same fix',
-        () async {
-          // Re-stamping a rehydrated row with "now" ranks a future-dated one
-          // ABOVE the rank the store holds it at, and every fix landing in
-          // between is then accepted by the store and rejected by the cache —
-          // so the NEXT resume's hydration jumps the marker to it. Every
-          // resume re-hydrates (onAppPaused clears `_hydratedCircles`) and the
-          // first fetch after one reaches ≥60 s back, so the window is
-          // ordinary, not exotic.
-          final wrote = DateTime.utc(2026, 9, 21, 12);
-          final resume = wrote.add(const Duration(minutes: 30));
-          final pinned = peerFix(
-            timestamp: wrote.add(const Duration(hours: 1)),
-            latitude: 6,
-            receivedAt: wrote,
-          );
+      test('hydration keeps the rank the STORE gave the row, so the two layers '
+          'accept the same fix', () async {
+        // Re-stamping a rehydrated row with "now" ranks a future-dated one
+        // ABOVE the rank the store holds it at, and every fix landing in
+        // between is then accepted by the store and rejected by the cache —
+        // so the NEXT resume's hydration jumps the marker to it. Every
+        // resume re-hydrates (onAppPaused clears `_hydratedCircles`) and the
+        // first fetch after one reaches ≥60 s back, so the window is
+        // ordinary, not exotic.
+        final wrote = DateTime.utc(2026, 9, 21, 12);
+        final resume = wrote.add(const Duration(minutes: 30));
+        final pinned = peerFix(
+          timestamp: wrote.add(const Duration(hours: 1)),
+          latitude: 6,
+          receivedAt: wrote,
+        );
 
-          final circle = MockCircleService();
-          await seedStore(circle, pinned, at: wrote);
-          circle.snapshotLastKnownRows = [pinned];
+        final circle = MockCircleService();
+        await seedStore(circle, pinned, at: wrote);
+        circle.snapshotLastKnownRows = [pinned];
 
-          var clock = resume;
-          final svc = LocationSharingService(
-            circleService: circle,
-            relayService: MockRelayService(),
-            now: () => clock,
-          );
-          expect(
-            (await svc.cachedLocations(testCircle)).single.latitude,
-            6.0,
-            reason: 'anti-vacuity: the pinned row really is what hydrated',
-          );
+        var clock = resume;
+        final svc = LocationSharingService(
+          circleService: circle,
+          relayService: MockRelayService(),
+          now: () => clock,
+        );
+        expect(
+          (await svc.cachedLocations(testCircle)).single.latitude,
+          6.0,
+          reason: 'anti-vacuity: the pinned row really is what hydrated',
+        );
 
-          // Captured after the pinned fix ARRIVED but before this resume —
-          // exactly the window the re-stamp would have hidden.
-          clock = resume.add(const Duration(seconds: 1));
-          await svc.ingestStreamedLocation(
-            circle: testCircle,
-            decrypted: peerFix(
-              timestamp: wrote.add(const Duration(minutes: 10)),
-              latitude: 9,
-            ),
-          );
+        // Captured after the pinned fix ARRIVED but before this resume —
+        // exactly the window the re-stamp would have hidden.
+        clock = resume.add(const Duration(seconds: 1));
+        await svc.ingestStreamedLocation(
+          circle: testCircle,
+          decrypted: peerFix(
+            timestamp: wrote.add(const Duration(minutes: 10)),
+            latitude: 9,
+          ),
+        );
 
-          final cached = (await svc.cachedLocations(testCircle)).single;
-          final stored = circle.lastKnownRows.single;
-          expect(
-            cached.latitude,
-            stored['latitude'],
-            reason: 'the cache and the store must survive on the same fix, or '
-                'the next hydration moves the marker to one of them',
-          );
-          expect(cached.latitude, 9.0);
-        },
-      );
+        final cached = (await svc.cachedLocations(testCircle)).single;
+        final stored = circle.lastKnownRows.single;
+        expect(
+          cached.latitude,
+          stored['latitude'],
+          reason:
+              'the cache and the store must survive on the same fix, or '
+              'the next hydration moves the marker to one of them',
+        );
+        expect(cached.latitude, 9.0);
+      });
 
       test(
         'a live-sync fix already in the cache is not overwritten by an older '
@@ -2670,56 +2692,54 @@ void main() {
         },
       );
 
-      test(
-        'hydrating a stale future-dated snapshot over a live fix keeps the '
-        "store's own verdict",
-        () async {
-          // The hydration comparison is between two ALREADY-RANKED rows, so it
-          // uses the recorded ranks. Asking the ARRIVAL question here instead
-          // would raise the stale row's ceiling to the live fix's later
-          // receipt, tie, and hand the tie-break to the inflated reading — the
-          // pin, straight back, on a snapshot that merely predates the ingest.
-          final start = DateTime.utc(2026, 9, 21, 12);
-          final pinned = peerFix(
-            timestamp: start.add(const Duration(hours: 1)),
-            latitude: 6,
-            receivedAt: start,
-          );
+      test('hydrating a stale future-dated snapshot over a live fix keeps the '
+          "store's own verdict", () async {
+        // The hydration comparison is between two ALREADY-RANKED rows, so it
+        // uses the recorded ranks. Asking the ARRIVAL question here instead
+        // would raise the stale row's ceiling to the live fix's later
+        // receipt, tie, and hand the tie-break to the inflated reading — the
+        // pin, straight back, on a snapshot that merely predates the ingest.
+        final start = DateTime.utc(2026, 9, 21, 12);
+        final pinned = peerFix(
+          timestamp: start.add(const Duration(hours: 1)),
+          latitude: 6,
+          receivedAt: start,
+        );
 
-          final circle = MockCircleService();
-          await seedStore(circle, pinned, at: start);
-          // Set, but never hydrated before the ingest: this models the
-          // snapshot that was already in flight when the live fix landed.
-          circle.snapshotLastKnownRows = [pinned];
+        final circle = MockCircleService();
+        await seedStore(circle, pinned, at: start);
+        // Set, but never hydrated before the ingest: this models the
+        // snapshot that was already in flight when the live fix landed.
+        circle.snapshotLastKnownRows = [pinned];
 
-          var clock = start;
-          final svc = LocationSharingService(
-            circleService: circle,
-            relayService: MockRelayService(),
-            now: () => clock,
-          );
+        var clock = start;
+        final svc = LocationSharingService(
+          circleService: circle,
+          relayService: MockRelayService(),
+          now: () => clock,
+        );
 
-          clock = start.add(const Duration(seconds: 10));
-          await svc.ingestStreamedLocation(
-            circle: testCircle,
-            decrypted: peerFix(timestamp: clock, latitude: 7),
-          );
-          expect(
-            circle.lastKnownRows.single['latitude'],
-            7.0,
-            reason: 'anti-vacuity: the STORE took the live fix, so the stale '
-                'snapshot really is the losing row',
-          );
+        clock = start.add(const Duration(seconds: 10));
+        await svc.ingestStreamedLocation(
+          circle: testCircle,
+          decrypted: peerFix(timestamp: clock, latitude: 7),
+        );
+        expect(
+          circle.lastKnownRows.single['latitude'],
+          7.0,
+          reason:
+              'anti-vacuity: the STORE took the live fix, so the stale '
+              'snapshot really is the losing row',
+        );
 
-          final cached = (await svc.cachedLocations(testCircle)).single;
-          expect(cached.latitude, 7.0);
-          expect(
-            cached.latitude,
-            circle.lastKnownRows.single['latitude'],
-            reason: 'hydration must reach the verdict the store already did',
-          );
-        },
-      );
+        final cached = (await svc.cachedLocations(testCircle)).single;
+        expect(cached.latitude, 7.0);
+        expect(
+          cached.latitude,
+          circle.lastKnownRows.single['latitude'],
+          reason: 'hydration must reach the verdict the store already did',
+        );
+      });
     });
 
     group('onAppPaused', () {
@@ -2812,127 +2832,124 @@ void main() {
         expect(
           calls,
           2,
-          reason: 'onAppPaused must drop the log-alias memo too, or a '
+          reason:
+              'onAppPaused must drop the log-alias memo too, or a '
               'handle minted before backgrounding keeps answering for the '
               'rest of the process',
         );
       });
 
-      test(
-        'rehydrates from the persistent store on the first fetch after the '
-        'resume, and not while paused',
-        () async {
-          final hydratedLoc = DecryptedLocation(
-            senderPubkey: 'sender1',
-            latitude: 41,
-            longitude: -74,
-            geohash: 'dr5r',
-            timestamp: DateTime.now().subtract(const Duration(minutes: 5)),
-            expiresAt: DateTime.now().add(const Duration(hours: 1)),
-          );
+      test('rehydrates from the persistent store on the first fetch after the '
+          'resume, and not while paused', () async {
+        final hydratedLoc = DecryptedLocation(
+          senderPubkey: 'sender1',
+          latitude: 41,
+          longitude: -74,
+          geohash: 'dr5r',
+          timestamp: DateTime.now().subtract(const Duration(minutes: 5)),
+          expiresAt: DateTime.now().add(const Duration(hours: 1)),
+        );
 
-          // After pause, the next fetch should hit snapshotLastKnownForCircle
-          // again (since _hydratedCircles was cleared) and surface the row.
-          final mockRelay = MockRelayService();
-          final mockCircle = MockCircleService()
-            ..snapshotLastKnownRows = [hydratedLoc];
+        // After pause, the next fetch should hit snapshotLastKnownForCircle
+        // again (since _hydratedCircles was cleared) and surface the row.
+        final mockRelay = MockRelayService();
+        final mockCircle = MockCircleService()
+          ..snapshotLastKnownRows = [hydratedLoc];
 
-          final svc = LocationSharingService(
-            circleService: mockCircle,
-            relayService: mockRelay,
-          );
+        final svc = LocationSharingService(
+          circleService: mockCircle,
+          relayService: mockRelay,
+        );
 
-          int snapshotCalls() => mockCircle.methodCalls
-              .where((c) => c == 'snapshotLastKnownForCircle')
-              .length;
+        int snapshotCalls() => mockCircle.methodCalls
+            .where((c) => c == 'snapshotLastKnownForCircle')
+            .length;
 
-          // First fetch hydrates.
-          final first = await svc.fetchMemberLocations(circle: testCircle);
-          expect(first.locations, hasLength(1));
-          expect(first.locations.first.latitude, 41.0);
+        // First fetch hydrates.
+        final first = await svc.fetchMemberLocations(circle: testCircle);
+        expect(first.locations, hasLength(1));
+        expect(first.locations.first.latitude, 41.0);
 
-          // Hydration is ONCE PER CIRCLE PER SESSION, and the reads that keep
-          // the map alive between polls must not re-run it. Without these
-          // intervening reads the count below is 2 whether or not the pause
-          // reset anything, i.e. the test would pass while proving nothing:
-          // it is the 1 here that makes the 2 afterwards evidence.
-          for (var i = 0; i < 4; i++) {
-            await svc.cachedLocations(testCircle);
-          }
-          expect(
-            snapshotCalls(),
-            1,
-            reason: 'a merge-from-store on every read would also undo the '
-                'stale-eviction and departed-member bounds the two guards '
-                'below pin',
-          );
+        // Hydration is ONCE PER CIRCLE PER SESSION, and the reads that keep
+        // the map alive between polls must not re-run it. Without these
+        // intervening reads the count below is 2 whether or not the pause
+        // reset anything, i.e. the test would pass while proving nothing:
+        // it is the 1 here that makes the 2 afterwards evidence.
+        for (var i = 0; i < 4; i++) {
+          await svc.cachedLocations(testCircle);
+        }
+        expect(
+          snapshotCalls(),
+          1,
+          reason:
+              'a merge-from-store on every read would also undo the '
+              'stale-eviction and departed-member bounds the two guards '
+              'below pin',
+        );
 
-          svc.onAppPaused();
-          expect(svc.debugCachedLocationCount, 0);
+        svc.onAppPaused();
+        expect(svc.debugCachedLocationCount, 0);
 
-          // While the app is away nothing goes back in: a read hydrates
-          // nothing, and does not even ask the store.
-          expect(await svc.cachedLocations(testCircle), isEmpty);
-          expect(svc.debugCachedLocationCount, 0);
-          expect(
-            snapshotCalls(),
-            1,
-            reason: 'every last-known row was read back into a paused '
-                'process',
-          );
+        // While the app is away nothing goes back in: a read hydrates
+        // nothing, and does not even ask the store.
+        expect(await svc.cachedLocations(testCircle), isEmpty);
+        expect(svc.debugCachedLocationCount, 0);
+        expect(
+          snapshotCalls(),
+          1,
+          reason:
+              'every last-known row was read back into a paused '
+              'process',
+        );
 
-          // The resume opens it; the next fetch rehydrates from the store.
-          svc.onAppResumed();
-          final second = await svc.fetchMemberLocations(circle: testCircle);
-          expect(second.locations, hasLength(1));
-          expect(second.locations.first.latitude, 41.0);
+        // The resume opens it; the next fetch rehydrates from the store.
+        svc.onAppResumed();
+        final second = await svc.fetchMemberLocations(circle: testCircle);
+        expect(second.locations, hasLength(1));
+        expect(second.locations.first.latitude, 41.0);
 
-          // snapshotLastKnownForCircle called twice — once per session —
-          // proving _hydratedCircles was genuinely reset by onAppPaused.
-          expect(snapshotCalls(), 2);
-        },
-      );
+        // snapshotLastKnownForCircle called twice — once per session —
+        // proving _hydratedCircles was genuinely reset by onAppPaused.
+        expect(snapshotCalls(), 2);
+      });
 
-      test(
-        'an entry past the eviction grace stays evicted, even though the '
-        'store still holds it',
-        () async {
-          // The store keeps a row to `purge_after` (24 h); the in-memory cache
-          // drops it at `expiresAt + cacheEvictionGrace`. That bound on how
-          // much plaintext location a long-running session accumulates only
-          // holds while hydration is once-per-session — a merge on every read
-          // would put the row straight back.
-          final now = DateTime.utc(2026, 9, 20, 12);
-          final stale = DecryptedLocation(
-            senderPubkey: 'sender-stale',
-            latitude: 41,
-            longitude: -74,
-            geohash: 'dr5r',
-            timestamp: now.subtract(const Duration(hours: 3)),
-            expiresAt: now.subtract(const Duration(hours: 2)),
-          );
-          final mockCircle = MockCircleService()
-            ..snapshotLastKnownRows = [stale];
-          final svc = LocationSharingService(
-            circleService: mockCircle,
-            relayService: MockRelayService(),
-            now: () => now,
-          );
+      test('an entry past the eviction grace stays evicted, even though the '
+          'store still holds it', () async {
+        // The store keeps a row to `purge_after` (24 h); the in-memory cache
+        // drops it at `expiresAt + cacheEvictionGrace`. That bound on how
+        // much plaintext location a long-running session accumulates only
+        // holds while hydration is once-per-session — a merge on every read
+        // would put the row straight back.
+        final now = DateTime.utc(2026, 9, 20, 12);
+        final stale = DecryptedLocation(
+          senderPubkey: 'sender-stale',
+          latitude: 41,
+          longitude: -74,
+          geohash: 'dr5r',
+          timestamp: now.subtract(const Duration(hours: 3)),
+          expiresAt: now.subtract(const Duration(hours: 2)),
+        );
+        final mockCircle = MockCircleService()..snapshotLastKnownRows = [stale];
+        final svc = LocationSharingService(
+          circleService: mockCircle,
+          relayService: MockRelayService(),
+          now: () => now,
+        );
 
-          expect(await svc.cachedLocations(testCircle), isEmpty);
-          expect(
-            mockCircle.snapshotLastKnownRows,
-            hasLength(1),
-            reason: 'anti-vacuity: the STORE still has the row, so the empty '
-                'read above is eviction rather than an empty store',
-          );
-          expect(
-            await svc.cachedLocations(testCircle),
-            isEmpty,
-            reason: 'a second read must not resurrect it either',
-          );
-        },
-      );
+        expect(await svc.cachedLocations(testCircle), isEmpty);
+        expect(
+          mockCircle.snapshotLastKnownRows,
+          hasLength(1),
+          reason:
+              'anti-vacuity: the STORE still has the row, so the empty '
+              'read above is eviction rather than an empty store',
+        );
+        expect(
+          await svc.cachedLocations(testCircle),
+          isEmpty,
+          reason: 'a second read must not resurrect it either',
+        );
+      });
 
       test(
         'a departed member whose store row could not be deleted does not come '
@@ -2955,9 +2972,7 @@ void main() {
             ..shouldThrowOnRemoveLastKnownMember = true
             // The post-commit roster no longer has the sender.
             ..getMembersResults = [const []]
-            ..decryptLocationResults = [
-              fakeDecrypt(groupUpdated: true),
-            ];
+            ..decryptLocationResults = [fakeDecrypt(groupUpdated: true)];
           final svc = LocationSharingService(
             circleService: mockCircle,
             relayService: MockRelayService(
@@ -2987,13 +3002,15 @@ void main() {
           expect(
             mockCircle.removeLastKnownMemberCalls.map((c) => c.senderPubkey),
             ['sender-departed'],
-            reason: 'anti-vacuity: the store delete really was attempted, and '
+            reason:
+                'anti-vacuity: the store delete really was attempted, and '
                 'really did throw',
           );
           expect(
             await svc.cachedLocations(beforeRemoval),
             isEmpty,
-            reason: "a removed member's pin must not return from the row the "
+            reason:
+                "a removed member's pin must not return from the row the "
                 'failed delete left behind (Security Rule 10)',
           );
         },
@@ -3030,11 +3047,9 @@ void main() {
 
           final shown = await svc.cachedLocations(testCircle);
 
-          expect(
-            shown.map((location) => location.pubkey),
-            ['sender1'],
-            reason: 'a current member hydrates; a departed one never does',
-          );
+          expect(shown.map((location) => location.pubkey), [
+            'sender1',
+          ], reason: 'a current member hydrates; a departed one never does');
         },
       );
 
@@ -3220,13 +3235,12 @@ void main() {
     // X6: a circle's routing id moves when its routing rotates, its MLS
     // group id does not.
     group('a circle whose routing id rotates', () {
-      Circle routedAs(List<int> nostrGroupId) =>
-          TestCircleFactory.createCircle(
-            nostrGroupId: nostrGroupId,
-            members: [
-              TestCircleFactory.createMember(pubkey: 'sender1', isAdmin: true),
-            ],
-          );
+      Circle routedAs(List<int> nostrGroupId) => TestCircleFactory.createCircle(
+        nostrGroupId: nostrGroupId,
+        members: [
+          TestCircleFactory.createMember(pubkey: 'sender1', isAdmin: true),
+        ],
+      );
       final before = routedAs(const [0x11, 0x22]);
       final after = routedAs(const [0x33, 0x44]);
 
@@ -3255,27 +3269,30 @@ void main() {
         return (svc, relay);
       }
 
-      test('keeps its cached locations, and polls the new id from no floor',
-          () async {
-        final (svc, relay) = await seeded();
-        expect(await svc.cachedLocations(after), hasLength(1));
+      test(
+        'keeps its cached locations, and polls the new id from no floor',
+        () async {
+          final (svc, relay) = await seeded();
+          expect(await svc.cachedLocations(after), hasLength(1));
 
-        await svc.fetchMemberLocations(circle: after);
-        await svc.pollEvolutionEvents(circles: [after]);
-        expect(
-          relay.groupMessageSinces.skip(2),
-          [null, null],
-          reason: 'a floor taken under the prior id says nothing about what '
-              'the new id carries',
-        );
+          await svc.fetchMemberLocations(circle: after);
+          await svc.pollEvolutionEvents(circles: [after]);
+          expect(
+            relay.groupMessageSinces.skip(2),
+            [null, null],
+            reason:
+                'a floor taken under the prior id says nothing about what '
+                'the new id carries',
+          );
 
-        await svc.fetchMemberLocations(circle: after);
-        expect(
-          relay.groupMessageSinces.last,
-          isNotNull,
-          reason: 'the new id keeps a floor of its own',
-        );
-      });
+          await svc.fetchMemberLocations(circle: after);
+          expect(
+            relay.groupMessageSinces.last,
+            isNotNull,
+            reason: 'the new id keeps a floor of its own',
+          );
+        },
+      );
 
       test('leaves nothing behind under either id once removed', () async {
         final (svc, relay) = await seeded();
@@ -3359,6 +3376,7 @@ class _ThrowOnFirstDecryptService
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -3367,7 +3385,6 @@ class _ThrowOnFirstDecryptService
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -3418,24 +3435,27 @@ class _ThrowOnFirstDecryptService
 }
 
 /// A mock relay service that allows adding messages between fetches.
-class _MutableMockRelayService implements RelayService {
+class _MutableMockRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -3445,7 +3465,8 @@ class _MutableMockRelayService implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => relayListsCurrent;
 
   @override
@@ -3525,24 +3546,27 @@ class _MutableMockRelayService implements RelayService {
 /// incremented before the `await` in `fetchMemberLocations` resumes — the
 /// fence check that immediately follows the relay await will then observe
 /// the mismatch and abort.
-class _PauseRacingRelayService implements RelayService {
+class _PauseRacingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -3552,7 +3576,8 @@ class _PauseRacingRelayService implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => relayListsCurrent;
 
   @override
@@ -3623,24 +3648,27 @@ class _PauseRacingRelayService implements RelayService {
 /// `fetchGroupMessages` call. Used to assert that `_lastFetchTime` is
 /// retained across `onAppPaused`, so the post-resume fetch issues an
 /// incremental query rather than pulling full history.
-class _SinceCapturingRelayService implements RelayService {
+class _SinceCapturingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -3650,14 +3678,14 @@ class _SinceCapturingRelayService implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => relayListsCurrent;
 
   @override
   Future<SubscriptionHealthResult> maintainSubscriptionHealth({
     required bool foreground,
   }) async => const SubscriptionHealthResult.empty();
-
 
   /// The `since` captured from the most recent `fetchGroupMessages` call.
   DateTime? lastSince;

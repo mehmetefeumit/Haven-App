@@ -161,11 +161,16 @@ impl Observed {
     ///
     /// # Errors
     ///
-    /// [`RigError`] naming the read that failed.
+    /// [`RigError::SentPastItsEndpoint`] if a send reached a plane at the
+    /// endpoint no device dials, so no fault armed on its device was met;
+    /// otherwise [`RigError`] naming the read that failed.
     pub async fn measure<R: RelayPlane, T: TimelineSink, L: LogDrain>(
         world: &SimWorld<R, T, L>,
         canaries: impl Into<Canaries>,
     ) -> Result<Self, RigError> {
+        if !world.sends_met_their_devices_endpoints() {
+            return Err(RigError::SentPastItsEndpoint);
+        }
         let canaries = canaries.into();
         let faults_applied = world.all_planes().map(RelayPlane::faults_applied).sum();
         let fingerprint = world.fingerprint().await?;

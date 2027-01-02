@@ -99,7 +99,8 @@ use haven_core::nostr::mls::types::{
 use haven_core::nostr::mls::StorageConfig;
 use haven_core::relay::live_sync::{group_cursor_stream, LiveSyncCore};
 use haven_core::relay::maintenance::build_kp_maintenance_events;
-use nostr::{Alphabet, Event, EventBuilder, Keys, Kind, SingleLetterTag, Tag, TagKind, Timestamp};
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, SingleLetterTag, Tag, Timestamp};
+use nostr::{Alphabet, TagKind};
 use tempfile::TempDir;
 
 mod helpers;

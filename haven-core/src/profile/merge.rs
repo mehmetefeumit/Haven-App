@@ -6,7 +6,7 @@
 //! field and — crucially — the `custom` map (fields written by other clients),
 //! so an edit never silently drops metadata Haven does not model.
 
-use nostr::Metadata;
+use nostr::prelude::Metadata;
 
 use super::types::{ProfileEdits, ProfileMetadata};
 
@@ -59,7 +59,7 @@ fn normalize_edit(value: &str) -> Option<String> {
 /// Enforces the NIP-24 rule that `name` should always be set when publishing:
 /// if `name` is absent / blank, mirror a non-blank `display_name` into it.
 ///
-/// This is app-level logic — `EventBuilder::metadata` does not do it. Existing
+/// This is app-level logic — the `nostr` crate does not do it. Existing
 /// non-blank `name` values are left untouched.
 pub fn enforce_name_rule(metadata: &mut Metadata) {
     let name_blank = metadata.name.as_deref().is_none_or(|n| n.trim().is_empty());
@@ -77,7 +77,7 @@ pub fn enforce_name_rule(metadata: &mut Metadata) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{JsonUtil, Metadata};
+    use nostr::prelude::Metadata;
     use proptest::prelude::*;
 
     fn md_from(json: &str) -> ProfileMetadata {
@@ -162,8 +162,9 @@ mod tests {
         );
         assert_eq!(merged.name(), Some("Alice"));
         assert_eq!(merged.display_name(), Some("Alice"));
-        let wire = crate::profile::build_metadata_event(&nostr::Keys::generate(), &merged, None)
-            .expect("sign");
+        let wire =
+            crate::profile::build_metadata_event(&nostr::prelude::Keys::generate(), &merged, None)
+                .expect("sign");
         let published = Metadata::from_json(&wire.content).expect("metadata");
         assert_eq!(
             published.name.as_deref(),

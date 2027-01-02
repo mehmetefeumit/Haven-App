@@ -67,7 +67,7 @@ pub struct Received {
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Changed {
     pub confirmed: bool,
-    pub commit: Option<nostr::Event>,
+    pub commit: Option<nostr::prelude::Event>,
     pub epoch: u64,
 }
 

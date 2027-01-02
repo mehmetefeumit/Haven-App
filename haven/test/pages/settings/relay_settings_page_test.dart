@@ -470,13 +470,9 @@ void main() {
       await tester.pump();
 
       expect(find.text(l10n.relaySettingsRestoreSuccess), findsOneWidget);
-      expect(
-        relay.publishEventRelayCalls,
-        [
-          ['wss://dead.example.com'],
-        ],
-        reason: 'the dropped relay is still being asked',
-      );
+      expect(relay.publishEventRelayCalls, [
+        ['wss://dead.example.com'],
+      ], reason: 'the dropped relay is still being asked');
       expect(
         relay.methodCalls,
         isNot(contains('disconnectRelay:wss://dead.example.com')),
@@ -1824,11 +1820,10 @@ void main() {
       expect(kinds('inbox'), {RelayKind.inboxRelayList});
       expect(kinds('keyPackage'), {RelayKind.keyPackage, RelayKind.relayList});
       expect(kinds('profile'), isEmpty);
-      expect(
-        kinds('lookup'),
-        {RelayKind.relayList, RelayKind.inboxRelayList},
-        reason: 'a lookup relay is never a KeyPackage destination',
-      );
+      expect(kinds('lookup'), {
+        RelayKind.relayList,
+        RelayKind.inboxRelayList,
+      }, reason: 'a lookup relay is never a KeyPackage destination');
       expect(
         cellsIn('lookup'),
         findsNWidgets(fallbackDiscoveryRelays.length * 2),
@@ -2567,6 +2562,24 @@ void main() {
       tester.view.resetDevicePixelRatio();
     });
 
+    testWidgets('what a wrong clock does to a KeyPackage is said in that '
+        'panel and no other', (tester) async {
+      tallSurface(tester);
+      await tester.pumpWidget(buildApp(mock: seededMock()));
+      await tester.pumpAndSettle();
+      for (final section in RelaySettingsSection.values) {
+        await openPanel(tester, section);
+        expect(
+          find.text(l10n.relaySettingsLegendKeyPackageClock),
+          section == RelaySettingsSection.keyPackage
+              ? findsOneWidget
+              : findsNothing,
+          reason: '$section',
+        );
+        await closePanel(tester);
+      }
+    });
+
     testWidgets('the whole explanation is reachable inside the panel at 200% '
         'text', (tester) async {
       tallSurface(tester, size: const Size(360, 640));
@@ -2581,9 +2594,15 @@ void main() {
           of: find.byKey(WidgetKeys.relaySettingsInfoSheet),
           matching: find.byType(Scrollable),
         );
-        final last = section == RelaySettingsSection.profile
-            ? find.byKey(WidgetKeys.relaySettingsInfoTechnical)
-            : find.text(l10n.relaySettingsLegendHeld);
+        final last = switch (section) {
+          RelaySettingsSection.profile => find.byKey(
+            WidgetKeys.relaySettingsInfoTechnical,
+          ),
+          RelaySettingsSection.keyPackage => find.text(
+            l10n.relaySettingsLegendKeyPackageClock,
+          ),
+          _ => find.text(l10n.relaySettingsLegendHeld),
+        };
         final position = tester.state<ScrollableState>(scrollable).position;
         expect(
           position.maxScrollExtent,

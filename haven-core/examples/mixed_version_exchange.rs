@@ -41,14 +41,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use haven_core::circle::rotation::ROTATION_MIN_EPOCH_AGE_SECS;
-use haven_core::circle::CircleManager;
+use haven_core::circle::RepairOutcome;
 use haven_core::nostr::mls::types::GroupId;
-use haven_core::relay::fanout::scripted::FixedClock;
-use haven_core::relay::fanout::{DriveMode, EvolutionStatus, Publishing, RepairOutcome};
-use nostr::{Event, JsonUtil as _, Keys};
+use haven_core::relay::dial_witness::DialWatch;
+use nostr::prelude::{Event, Keys};
 use peer_protocol::{or_fail, Changed, Received, Taken};
 use upgrade_world::{
-    accepting, carries, copy_tree, driver, install_keyring, open, receive, send_fix, Fix, Outbox,
+    carries, copy_tree, dialled_only_loopback, hold_time, install_keyring, Fix, Member, Relays,
     World, INBOX, MEMBER_DIR, PEER_DIR, RELAY, TRANSCRIPT_FILE, WORLD_FILE,
 };
 
@@ -206,46 +205,39 @@ fn release_reads(step: &str, got: &Received, sender: &str, fix: Fix, epoch: u64)
     );
 }
 
-async fn epoch(circle: &CircleManager, group: &GroupId) -> u64 {
-    or_fail(circle.session().epoch(group).await, "epoch")
-}
-
-async fn roster(circle: &CircleManager, group: &GroupId) -> Vec<String> {
-    let mut members = or_fail(circle.session().member_pubkeys(group).await, "roster");
-    members.sort();
-    members
-}
-
 /// The commit a user of this build makes here: the member is no admin, so
 /// the epoch-rotation repair (a self-update, the shape of the post-join one
 /// every joiner makes). Its gates want a day of quiet since the last epoch
-/// change, so it runs on a clock a day ahead.
-async fn commit(member: &CircleManager, group: &GroupId) -> Event {
-    let (transport, outbox) = (accepting(), Outbox::default());
-    let now_ms = or_fail(
-        u64::try_from(haven_core::util::unix_now_millis()),
+/// change, so it is asked for as of a day ahead.
+async fn commit(member: &Member, group: &GroupId, nostr_group_id: &[u8; 32]) -> Event {
+    let now = or_fail(
+        u64::try_from(haven_core::util::unix_now_secs()),
         "after 1970",
     );
-    let later = FixedClock(now_ms + (ROTATION_MIN_EPOCH_AGE_SECS + 60) * 1000);
-    let outcome = or_fail(
-        Publishing {
-            clock: &later,
-            ..driver(&transport, &outbox, &DriveMode::Full)
-        }
-        .repair_rotation(member, group)
-        .await,
+    let asked = or_fail(
+        member
+            .circle()
+            .repair_epoch_rotation(group, now + ROTATION_MIN_EPOCH_AGE_SECS + 60)
+            .await,
         "(b) this build's repair failed",
     );
-    let RepairOutcome::Rotated(outcome) = outcome else {
-        panic!("(b) this build declined or deferred the repair");
-    };
     assert!(
-        outcome.status == EvolutionStatus::Confirmed,
-        "(b) this build's repair was not confirmed"
+        matches!(asked, RepairOutcome::Scheduled),
+        "(b) this build declined or deferred the repair"
     );
-    let [call] = <[_; 1]>::try_from(transport.calls())
-        .unwrap_or_else(|_| panic!("(b) this build sent other than one commit"));
-    or_fail(Event::from_json(&call.payload), "(b) this build's commit")
+    let charged = || {
+        or_fail(
+            member.circle().circle_rotation_state(nostr_group_id),
+            "(b) the repair's record is read",
+        )
+        .last_rotation_at_ms
+        .is_some()
+    };
+    assert!(!charged(), "(b) a repair was confirmed before this one");
+    let made = member.acknowledged(group, &[RELAY]).await;
+    // Kept only when the self-update MDK reports made is the one asked for.
+    assert!(charged(), "(b) the commit made was not the repair");
+    made
 }
 
 #[allow(clippy::too_many_lines)]
@@ -278,28 +270,35 @@ async fn exchange(fixture: &Path, bin: &Path) {
         .public_key()
         .to_hex();
     let group = GroupId::new(or_fail(hex::decode(&world.mls_group_id_hex), "hex"));
+    let nostr_group_id: [u8; 32] = or_fail(
+        or_fail(hex::decode(&world.nostr_group_id_hex), "hex").try_into(),
+        "32 bytes",
+    );
     install_keyring(&world.mls_key_hex);
-    let member = open(
-        &scratch.path().join("fixture").join(MEMBER_DIR),
+    let member_dir = scratch.path().join("fixture").join(MEMBER_DIR);
+    let member = Member::open(
+        &member_dir,
         &member_keys,
         &world.circles_key_hex,
-    );
+        &Relays::default(),
+    )
+    .await;
     for event in transcript {
-        let _ = receive(&member, &admitted("transcript", event)).await;
+        let _ = member.receive(&admitted("transcript", event)).await;
     }
-    let at_start = epoch(&member, &group).await;
+    let at_start = member.epoch(&group);
     assert!(
         at_start == world.epoch_final,
         "this build did not follow the fixture's transcript (upgrade_from_release_e2e says why)"
     );
 
-    let sealed = send_fix(&member, &group, SEALED_FIRST).await;
+    let sealed = member.send_fix(&group, SEALED_FIRST, &[RELAY]).await;
     let got = release.receive("a", &[&sealed]);
     release_reads("a", &got, &member_hex, SEALED_FIRST, at_start);
     println!("ok (a) the release reads a location this build seals");
 
-    let made = commit(&member, &group).await;
-    let after_commit = epoch(&member, &group).await;
+    let made = commit(&member, &group, &nostr_group_id).await;
+    let after_commit = member.epoch(&group);
     assert!(
         after_commit == at_start + 1,
         "(b) this build's repair did not advance its epoch"
@@ -317,12 +316,12 @@ async fn exchange(fixture: &Path, bin: &Path) {
         "(b) the release did not apply this build's commit: its epoch is not this build's"
     );
     assert!(
-        got.roster == roster(&member, &group).await,
+        got.roster == member.roster(&group),
         "(b) the release applied this build's commit to another roster"
     );
     println!("ok (b) the release applies a commit this build makes");
 
-    let sealed = send_fix(&member, &group, AFTER_COMMIT).await;
+    let sealed = member.send_fix(&group, AFTER_COMMIT, &[RELAY]).await;
     let got = release.receive("c", &[&sealed]);
     release_reads("c", &got, &member_hex, AFTER_COMMIT, after_commit);
     println!("ok (c) the release reads a location this build seals in that epoch");
@@ -330,7 +329,7 @@ async fn exchange(fixture: &Path, bin: &Path) {
     let sealed = release.seal("d", RELEASE_SEALED);
     assert!(
         carries(
-            &receive(&member, &sealed).await,
+            &member.receive(&sealed).await,
             &founder_hex,
             RELEASE_SEALED,
             after_commit
@@ -350,24 +349,18 @@ async fn exchange(fixture: &Path, bin: &Path) {
         "e",
         changed.commit.expect("(e) the release reported no commit"),
     );
-    let _ = receive(&member, &made).await;
+    let _ = member.receive(&made).await;
     assert!(
-        epoch(&member, &group).await == changed.epoch,
+        member.epoch(&group) == changed.epoch,
         "(e) this build did not apply the release's commit: its epoch is not the release's"
     );
-    let mut held = or_fail(member.get_circles().await, "the circles are read")
-        .into_iter()
-        .find(|listed| listed.circle.mls_group_id == group)
-        .map(|listed| listed.circle.relays)
-        .unwrap_or_default();
-    held.sort();
     assert!(
-        held == relays,
+        member.relays(&group) == relays,
         "(e) this build applied the release's commit and kept another relay list"
     );
     println!("ok (e) this build applies a commit the release makes");
 
-    let sealed = send_fix(&member, &group, AFTER_RELAYS).await;
+    let sealed = member.send_fix(&group, AFTER_RELAYS, &relays).await;
     let got = release.receive("f", &[&sealed]);
     release_reads("f", &got, &member_hex, AFTER_RELAYS, changed.epoch);
     assert!(
@@ -377,8 +370,9 @@ async fn exchange(fixture: &Path, bin: &Path) {
     println!("ok (f) the release reads a location this build seals after it");
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn main() {
+    let _time = hold_time();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (against, fixture, bin) = match args.as_slice() {
         [flag, bin] if flag == "--this-build" => ("this build".to_string(), None, bin),
@@ -406,6 +400,7 @@ async fn main() {
              release peer (docs/LAUNCH_GATE.md)."
         );
     }));
+    let watch = DialWatch::arm().unwrap_or_else(|_| panic!("one watch at a time"));
     let bin = Path::new(bin);
     if let Some(fixture) = fixture {
         exchange(&fixture, bin).await;
@@ -415,5 +410,6 @@ async fn main() {
         upgrade_world::build(&fixture).await;
         exchange(&fixture, bin).await;
     }
+    dialled_only_loopback(&watch);
     println!("mixed-version exchange against {against}: passed");
 }

@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use haven_core::location::LocationMessage;
-use haven_core::relay::fanout::{LocationSeal, SendHeld, WallClock};
+use haven_core::relay::fanout::LocationSeal;
 use haven_logscan::manifest::{Manifest, MANIFEST_SUFFIX};
 
 use crate::banner::{Banner, Measured, Provenance};
@@ -44,16 +44,16 @@ use crate::coverage::{Coverage, PROBE_ROUND, SETTLED_ROUND};
 use crate::logsink::{self, Needles, SinkError, SoakLogs};
 use crate::nemesis::generator::REQ_FAULTS;
 use crate::nemesis::read::{self, ForcedRead};
-use crate::nemesis::types::{Op, Schedule, ScheduledOp};
+use crate::nemesis::types::{Fault, Op, Schedule, ScheduledOp};
 use crate::oracle::{bounds, vacuity, Invariant, Reach, Recovery, Round, Verdict};
 use crate::profiles::{ProfileName, ProfileSpec, WorldShape};
 use crate::rc::{Rc, Verdicts};
 use crate::relay::planes_for;
 use crate::rig::{
-    sim_magnitude, CapturedLine, CircleTag, DeclareSink, DeviceTag, RigError, SessionStoreUse,
-    SimWorld,
+    sim_magnitude, CapturedLine, CircleTag, DeclareSink, DeviceTag, RelayTag, RigError,
+    SessionStoreUse, SimWorld,
 };
-use crate::scenarios::{Scenario, ScenarioReport, ScenarioWorld};
+use crate::scenarios::{Scenario, ScenarioReport, ScenarioWorld, SendFault};
 use crate::timeline::{self, Snapshot, Timeline};
 use crate::verdict::{RunVerdict, VerdictError, Violation};
 
@@ -526,7 +526,7 @@ impl Run {
         // Counted only when the world reports applying, on the send's own tick,
         // the fault it was placed on (no heal shares a fault's tick): a send
         // into a fault that never fired would have the floor count traffic
-        // that overlapped nothing. A read counts only once its fault was met.
+        // that overlapped nothing. Either counts only once its fault was met.
         let mut met_faults = 0_usize;
         let mut senders: Vec<DeviceTag> = Vec::new();
         let mut reads = 0_u32;
@@ -558,10 +558,9 @@ impl Run {
                     .count();
             }
             if let Some((device, circle)) = report.send_requested {
-                let standing = fired && due.iter().any(|op| matches!(op.op, Op::Fault { .. }));
-                if send_location(world, device, circle).await? && standing {
-                    met_faults += 1;
-                }
+                let due: Vec<Op> = due.iter().map(|op| op.op).collect();
+                let fault = read::fault_due(&due).filter(|_| fired);
+                met_faults += usize::from(send_location(world, device, circle, fault).await?);
                 senders.push(device);
             }
             if let Some(target) = report.read_requested {
@@ -1138,53 +1137,47 @@ pub fn chain_pairs(world: &RunWorld) -> Vec<(DeviceTag, DeviceTag)> {
     tags.windows(2).map(|pair| (pair[0], pair[1])).collect()
 }
 
-/// Seals one location from `device` for the world circle `circle` and sends
-/// it through the device's driver; whether it was sealed and offered.
+/// Sends one location from `device` for the world circle `circle` into
+/// `fault`; whether the send met it.
 ///
-/// Whatever the offer comes to is the product's answer to the fault it met —
-/// lost to a downed relay, its `OK` swallowed, stored and acknowledged — and
-/// none is graded here: a location is superseded rather than re-sent, so the
-/// claim is the slot's probe after the heal, on this device's own next send.
+/// Whatever the send comes to is the product's answer to the fault it met —
+/// lost to a downed relay, its `OK` swallowed — and none is graded here: a
+/// location is superseded rather than re-sent, so the claim is the slot's probe
+/// after the heal, on this device's own next send.
 async fn send_location(
     world: &RunWorld,
     device: DeviceTag,
     circle: CircleTag,
+    fault: Option<(RelayTag, Fault)>,
 ) -> Result<bool, RigError> {
     let group = world.circle(circle)?.mls_group_id().clone();
-    let sender = world.device(device)?;
+    let fault = fault
+        .map(|(plane, fault)| SendFault::standing(world, device, plane, fault))
+        .transpose()?;
     // Ticks are counted, not slept through, so the first send can come
     // milliseconds after the engines start, inside a REQ's stored replay or
-    // the NIP-77 pass a foreground entry is owed: input not yet taken in,
-    // which holds every seal for the circle (Security Rule 10). The product's
-    // answer is to seal again once nothing holds it, so the send waits for
-    // that, bounded as a probe's own wait is; a hold outliving the bound is a
-    // send not made, and no other deferral is waited out.
-    let deadline = tokio::time::Instant::now() + bounds::round_trip(Recovery::Reconnect);
-    loop {
-        let sealed = world
-            .seal_fix(
-                device,
-                &group,
-                &LocationMessage::new(12.5, -3.25),
-                &WallClock,
-            )
-            .await?;
-        match sealed.seal {
-            LocationSeal::Sealed { event, .. } => {
-                let _ = world.publish_location(device, &event, &WallClock).await?;
-                return Ok(true);
-            }
-            LocationSeal::Deferred(SendHeld::StoredInput) => {
-                let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
-                if left().is_zero()
-                    || !sender.entry_pass_ended(left()).await?
-                    || !sender.unread_input_taken_in(&group, left()).await?
-                {
-                    return Ok(false);
-                }
-            }
-            LocationSeal::Deferred(_) => return Ok(false),
-        }
+    // the NIP-77 pass a foreground entry is owed. It waits that hold out,
+    // bounded as a probe's own wait is; a hold outliving the bound, any other
+    // deferral and a refusal are a send not made, which the floor counts and
+    // the slot's probe grades.
+    let sent = world
+        .offer_fix_unheld(
+            device,
+            &group,
+            &LocationMessage::new(12.5, -3.25),
+            bounds::round_trip(Recovery::Reconnect),
+        )
+        .await?;
+    match (fault, sent.map(|sent| sent.seal)) {
+        (
+            Some(fault),
+            Ok(LocationSeal::Sealed {
+                event: Some(event),
+                publish,
+                ..
+            }),
+        ) => fault.met(world, &event.id, Some(publish)).await,
+        _ => Ok(false),
     }
 }
 
@@ -1240,10 +1233,9 @@ fn glob_matches(pattern: &str, value: &str) -> bool {
 mod tests {
     /// What a test waits for the capture lease: the product's own
     /// delivery-silence window, derived rather than invented. A holder can be a
-    /// whole world another test in this binary is running — at MDK v0.10.4 one
-    /// pays the quiescence window on every commit it applies, which outlasted
-    /// the settle window this used to be — so the bound fails a leaked lease
-    /// rather than a slow neighbour.
+    /// whole world another test in this binary is running, which outlasts a
+    /// settle window, so the bound fails a leaked lease rather than a slow
+    /// neighbour.
     fn lease_bound() -> Duration {
         crate::oracle::bounds::silence_window()
     }
@@ -1712,6 +1704,64 @@ mod tests {
         );
         drop(walked);
         drop(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_that_did_not_meet_its_fault_turns_the_walk_unusable_and_one_that_did_does_not()
+    {
+        // The same send into the same fault, which stands for it in one walk
+        // and is healed on its own tick, before the send, in the other: what
+        // tells them apart is the send's own proof, never that it was made.
+        let shape = WorldShape {
+            members: 2,
+            circles: 1,
+            relays: 1,
+            account_relays: 1,
+            profile_relays: 0,
+        };
+        for (heal_at, wanted) in [(2, Rc::Clean), (1, Rc::Unusable)] {
+            let ops = vec![
+                ScheduledOp {
+                    tick: 1,
+                    op: Op::Fault {
+                        relay: RelayTag::new(0),
+                        fault: Fault::SwallowOk,
+                    },
+                    heal_at: Some(heal_at),
+                },
+                ScheduledOp {
+                    tick: 1,
+                    op: Op::Send {
+                        device: crate::rig::DeviceTag::new(1),
+                        circle: crate::rig::CircleTag::new(0),
+                    },
+                    heal_at: None,
+                },
+                ScheduledOp {
+                    tick: 3,
+                    op: Op::Probe,
+                    heal_at: None,
+                },
+            ];
+            let dir = tempfile::TempDir::new().expect("an artifact directory");
+            let mut walked = bare_run(
+                SoakLogs::acquire(lease_bound())
+                    .await
+                    .expect("the capture lease"),
+                dir.path().to_path_buf(),
+                None,
+            );
+            walked
+                .nemesis_phase(&shape, Schedule::new(ops), &Timeline::in_memory())
+                .await
+                .expect("the walk returns");
+            assert!(
+                walked.verdicts.invariant() == wanted,
+                "a send is counted by what it met, or the walk proves nothing about it"
+            );
+            drop(walked);
+            drop(dir);
+        }
     }
 
     #[test]

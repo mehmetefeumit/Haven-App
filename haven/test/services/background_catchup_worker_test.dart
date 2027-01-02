@@ -129,21 +129,21 @@ _InjectedTask _makeTask({
 /// const — `true` since M7-E).
 Future<bool> _run(_InjectedTask t, {bool? catchupEnabled}) =>
     catchupEnabled == null
-        ? runBackgroundCatchupTask(
-            isBackgroundSharingEnabled: t.isBackgroundSharingEnabled,
-            isPendingMlsWipe: t.isPendingMlsWipe,
-            isRunningService: t.isRunningService,
-            isForegroundActive: t.isForegroundActive,
-            runCatchup: t.runCatchup,
-          )
-        : runBackgroundCatchupTask(
-            isBackgroundSharingEnabled: t.isBackgroundSharingEnabled,
-            isPendingMlsWipe: t.isPendingMlsWipe,
-            isRunningService: t.isRunningService,
-            isForegroundActive: t.isForegroundActive,
-            runCatchup: t.runCatchup,
-            catchupEnabled: catchupEnabled,
-          );
+    ? runBackgroundCatchupTask(
+        isBackgroundSharingEnabled: t.isBackgroundSharingEnabled,
+        isPendingMlsWipe: t.isPendingMlsWipe,
+        isRunningService: t.isRunningService,
+        isForegroundActive: t.isForegroundActive,
+        runCatchup: t.runCatchup,
+      )
+    : runBackgroundCatchupTask(
+        isBackgroundSharingEnabled: t.isBackgroundSharingEnabled,
+        isPendingMlsWipe: t.isPendingMlsWipe,
+        isRunningService: t.isRunningService,
+        isForegroundActive: t.isForegroundActive,
+        runCatchup: t.runCatchup,
+        catchupEnabled: catchupEnabled,
+      );
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -187,27 +187,24 @@ void main() {
       },
     );
 
-    test(
-      'the default binds to the compile-time const (true since M7-E): '
-      'omitting catchupEnabled proceeds past gate 0',
-      () async {
-        final t = _makeTask();
+    test('the default binds to the compile-time const (true since M7-E): '
+        'omitting catchupEnabled proceeds past gate 0', () async {
+      final t = _makeTask();
 
-        // No catchupEnabled argument → production default
-        // (= backgroundCatchupEnabled). Since M7-E the const is true, so the
-        // chain must reach the consent gate (and beyond).
-        await _run(t);
+      // No catchupEnabled argument → production default
+      // (= backgroundCatchupEnabled). Since M7-E the const is true, so the
+      // chain must reach the consent gate (and beyond).
+      await _run(t);
 
-        expect(
-          t.calls,
-          isNotEmpty,
-          reason:
-              'With backgroundCatchupEnabled == true (M7-E release state) '
-              'the default-bound gate 0 must pass through to gate 1',
-        );
-        expect(t.calls.first, 'sharingCheck');
-      },
-    );
+      expect(
+        t.calls,
+        isNotEmpty,
+        reason:
+            'With backgroundCatchupEnabled == true (M7-E release state) '
+            'the default-bound gate 0 must pass through to gate 1',
+      );
+      expect(t.calls.first, 'sharingCheck');
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -269,72 +266,67 @@ void main() {
   // (2) Pending-MLS-wipe marker (M10.1) — gate 2, fail-closed
   // ---------------------------------------------------------------------------
   group('runBackgroundCatchupTask — (2) pending-wipe gate (M10.1)', () {
-    test(
-      'marker set → returns true; FGS/foreground checks and runCatchup '
-      'never called',
-      () async {
-        final log = LogCapture.install();
-        final t = _makeTask(wipePending: true);
-
-        final result = await _run(t);
-
-        expect(
-          result,
-          isTrue,
-          reason:
-              'A pending wipe is a clean no-op (true) — the worker must '
-              'DECLINE to touch MLS state, never retry-loop against it',
-        );
-        expect(
-          t.calls,
-          ['sharingCheck', 'wipeCheck'],
-          reason:
-              'Gate 2 is ordered AFTER consent and BEFORE the battery '
-              'gates — an aborted wake must not have probed the FGS or '
-              'foreground state, and must never reach the sweep',
-        );
-        expect(
-          log.lines,
-          contains(kCatchupWorkerPendingWipeMarker),
-          reason:
-              'Gate-2 exit must emit the exact marker Phase C1 of the '
-              'background-catchup lane polls for',
-        );
-      },
-    );
-
-    test(
-      'marker read throws → returns true (fail-CLOSED), no sweep',
-      () async {
-        final t = _makeTask(throwOnWipeCheck: true);
-
-        final result = await _run(t);
-
-        expect(
-          result,
-          isTrue,
-          reason:
-              'Security gates fail closed: if the wipe marker cannot be '
-              'read it must be treated as SET (clean no-op) so a corrupt '
-              'prefs store cannot let a wake resurrect mid-wipe MLS state',
-        );
-        expect(
-          t.calls,
-          ['sharingCheck', 'wipeCheck'],
-          reason: 'Nothing past gate 2 may run on a wipe-check error',
-        );
-      },
-    );
-
-    test('marker unset → proceeds to the battery gates and the sweep',
-        () async {
-      final t = _makeTask();
+    test('marker set → returns true; FGS/foreground checks and runCatchup '
+        'never called', () async {
+      final log = LogCapture.install();
+      final t = _makeTask(wipePending: true);
 
       final result = await _run(t);
 
-      expect(result, isTrue);
-      expect(t.calls, contains('catchup'));
+      expect(
+        result,
+        isTrue,
+        reason:
+            'A pending wipe is a clean no-op (true) — the worker must '
+            'DECLINE to touch MLS state, never retry-loop against it',
+      );
+      expect(
+        t.calls,
+        ['sharingCheck', 'wipeCheck'],
+        reason:
+            'Gate 2 is ordered AFTER consent and BEFORE the battery '
+            'gates — an aborted wake must not have probed the FGS or '
+            'foreground state, and must never reach the sweep',
+      );
+      expect(
+        log.lines,
+        contains(kCatchupWorkerPendingWipeMarker),
+        reason:
+            'Gate-2 exit must emit the exact marker Phase C1 of the '
+            'background-catchup lane polls for',
+      );
     });
+
+    test('marker read throws → returns true (fail-CLOSED), no sweep', () async {
+      final t = _makeTask(throwOnWipeCheck: true);
+
+      final result = await _run(t);
+
+      expect(
+        result,
+        isTrue,
+        reason:
+            'Security gates fail closed: if the wipe marker cannot be '
+            'read it must be treated as SET (clean no-op) so a corrupt '
+            'prefs store cannot let a wake resurrect mid-wipe MLS state',
+      );
+      expect(t.calls, [
+        'sharingCheck',
+        'wipeCheck',
+      ], reason: 'Nothing past gate 2 may run on a wipe-check error');
+    });
+
+    test(
+      'marker unset → proceeds to the battery gates and the sweep',
+      () async {
+        final t = _makeTask();
+
+        final result = await _run(t);
+
+        expect(result, isTrue);
+        expect(t.calls, contains('catchup'));
+      },
+    );
   });
 
   // ---------------------------------------------------------------------------
@@ -387,11 +379,12 @@ void main() {
               'FGS-dead-but-UI-active: the map-shell pollers already '
               'receive, so the wake must skip a full Rust+SQLCipher boot',
         );
-        expect(
-          t.calls,
-          ['sharingCheck', 'wipeCheck', 'fgsCheck', 'foregroundCheck'],
-          reason: 'All four gates run, then the sweep is skipped',
-        );
+        expect(t.calls, [
+          'sharingCheck',
+          'wipeCheck',
+          'fgsCheck',
+          'foregroundCheck',
+        ], reason: 'All four gates run, then the sweep is skipped');
         expect(log.lines, contains(kCatchupWorkerForegroundActiveMarker));
       },
     );
@@ -412,7 +405,8 @@ void main() {
       expect(
         t.calls,
         ['sharingCheck', 'wipeCheck', 'fgsCheck', 'foregroundCheck', 'catchup'],
-        reason: 'runCatchup must be attempted when the foreground check '
+        reason:
+            'runCatchup must be attempted when the foreground check '
             'throws',
       );
     });
@@ -422,32 +416,23 @@ void main() {
   // (5) Green path — the full gate ORDER pin (single sequence assert)
   // ---------------------------------------------------------------------------
   group('runBackgroundCatchupTask — (5) full gate order', () {
-    test(
-      'green path calls gates in order consent → wipe → FGS → foreground → '
-      'catchup',
-      () async {
-        final t = _makeTask();
+    test('green path calls gates in order consent → wipe → FGS → foreground → '
+        'catchup', () async {
+      final t = _makeTask();
 
-        final result = await _run(t);
+      final result = await _run(t);
 
-        expect(result, isTrue);
-        expect(
-          t.calls,
-          [
-            'sharingCheck',
-            'wipeCheck',
-            'fgsCheck',
-            'foregroundCheck',
-            'catchup',
-          ],
-          reason:
-              'THE order pin (plan D2/A1): security gates (consent, wipe — '
-              'fail-closed) strictly before battery gates (FGS, foreground '
-              '— fail-open), sweep last. Any reordering is a security '
-              'regression, not a refactor.',
-        );
-      },
-    );
+      expect(result, isTrue);
+      expect(
+        t.calls,
+        ['sharingCheck', 'wipeCheck', 'fgsCheck', 'foregroundCheck', 'catchup'],
+        reason:
+            'THE order pin (plan D2/A1): security gates (consent, wipe — '
+            'fail-closed) strictly before battery gates (FGS, foreground '
+            '— fail-open), sweep last. Any reordering is a security '
+            'regression, not a refactor.',
+      );
+    });
   });
 
   // ---------------------------------------------------------------------------
@@ -643,7 +628,8 @@ void main() {
       );
       final carryOn = source.indexOf(
         'if (await consented()) { await LeaverBackstop().carryOn( '
-        'manager: circleManager, driver: relayService, ); }',
+        'manager: circleManager, driver: relayService, '
+        'background: gate.read, ); }',
       );
       expect(sweep, isNonNegative, reason: 'the sweep is gone');
       expect(carryOn, greaterThan(sweep));
@@ -658,9 +644,10 @@ void main() {
       final source = File(
         'lib/src/services/background_catchup_worker.dart',
       ).readAsStringSync();
-      final documented = RegExp(r'counters \(`(.+?)`\)', dotAll: true)
-          .firstMatch(source)
-          ?.group(1);
+      final documented = RegExp(
+        r'counters \(`(.+?)`\)',
+        dotAll: true,
+      ).firstMatch(source)?.group(1);
       expect(
         documented,
         isNotNull,
@@ -697,60 +684,54 @@ void main() {
   // in the test environment — the test relies on the existing try/catch in
   // disableBackgroundScheduling swallowing that error.
   // ---------------------------------------------------------------------------
-  group(
-    'disableBackgroundScheduling (M7-C) — WorkManager cancel is wired',
-    () {
-      test(
-        'completes normally and clears coordination keys even in test env',
-        () async {
-          // Seed both coordination keys with non-trivial values.
-          // Must be called inside the test body so the mock is active when
-          // disableBackgroundScheduling() calls
-          // SharedPreferences.getInstance().
-          SharedPreferences.setMockInitialValues({
-            kBackgroundIdleKey: false,
-            kForegroundActiveAtMsKey: DateTime.now().millisecondsSinceEpoch,
-            'some.unrelated.key': 99,
-          });
+  group('disableBackgroundScheduling (M7-C) — WorkManager cancel is wired', () {
+    test(
+      'completes normally and clears coordination keys even in test env',
+      () async {
+        // Seed both coordination keys with non-trivial values.
+        // Must be called inside the test body so the mock is active when
+        // disableBackgroundScheduling() calls
+        // SharedPreferences.getInstance().
+        SharedPreferences.setMockInitialValues({
+          kBackgroundIdleKey: false,
+          kForegroundActiveAtMsKey: DateTime.now().millisecondsSinceEpoch,
+          'some.unrelated.key': 99,
+        });
 
-          // Await directly (not via expectLater+returnsNormally — that matcher
-          // does not await the returned Future for async functions).
-          // disableBackgroundScheduling() calls cancelBackgroundCatchup().
-          // On Linux (non-Android), cancelBackgroundCatchup() returns early
-          // without hitting the WorkManager channel, so no
-          // MissingPluginException is thrown here.
-          await BackgroundLocationManager.disableBackgroundScheduling();
+        // Await directly (not via expectLater+returnsNormally — that matcher
+        // does not await the returned Future for async functions).
+        // disableBackgroundScheduling() calls cancelBackgroundCatchup().
+        // On Linux (non-Android), cancelBackgroundCatchup() returns early
+        // without hitting the WorkManager channel, so no
+        // MissingPluginException is thrown here.
+        await BackgroundLocationManager.disableBackgroundScheduling();
 
-          final prefs = await SharedPreferences.getInstance();
-          expect(
-            prefs.containsKey(kBackgroundIdleKey),
-            isFalse,
-            reason:
-                'disableBackgroundScheduling must clear kBackgroundIdleKey '
-                'as part of the M7-C teardown',
-          );
-          expect(
-            prefs.containsKey(kForegroundActiveAtMsKey),
-            isFalse,
-            reason:
-                'disableBackgroundScheduling must clear '
-                'kForegroundActiveAtMsKey as part of the M7-C teardown',
-          );
-          // Unrelated key must survive.
-          expect(prefs.getInt('some.unrelated.key'), 99);
-        },
-      );
+        final prefs = await SharedPreferences.getInstance();
+        expect(
+          prefs.containsKey(kBackgroundIdleKey),
+          isFalse,
+          reason:
+              'disableBackgroundScheduling must clear kBackgroundIdleKey '
+              'as part of the M7-C teardown',
+        );
+        expect(
+          prefs.containsKey(kForegroundActiveAtMsKey),
+          isFalse,
+          reason:
+              'disableBackgroundScheduling must clear '
+              'kForegroundActiveAtMsKey as part of the M7-C teardown',
+        );
+        // Unrelated key must survive.
+        expect(prefs.getInt('some.unrelated.key'), 99);
+      },
+    );
 
-      test(
-        'is idempotent — calling twice does not throw',
-        () async {
-          // Seed empty prefs — keys already absent; must not throw.
-          SharedPreferences.setMockInitialValues({});
-          await BackgroundLocationManager.disableBackgroundScheduling();
-          // Second call with absent keys must also complete without error.
-          await BackgroundLocationManager.disableBackgroundScheduling();
-        },
-      );
-    },
-  );
+    test('is idempotent — calling twice does not throw', () async {
+      // Seed empty prefs — keys already absent; must not throw.
+      SharedPreferences.setMockInitialValues({});
+      await BackgroundLocationManager.disableBackgroundScheduling();
+      // Second call with absent keys must also complete without error.
+      await BackgroundLocationManager.disableBackgroundScheduling();
+    });
+  });
 }

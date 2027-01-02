@@ -149,7 +149,7 @@ readonly -a CONSENT_GATE_EXEMPT_FNS=(
 )
 
 # ---------------------------------------------------------------------------
-# Check 3's forbidden imports. MDK v0.10.4 ships as `cgka-*`, `storage-sqlite`,
+# Check 3's forbidden imports. MDK ships as `cgka-*`, `storage-sqlite`,
 # `transport-nostr-*` and `marmot-*` crates; the `mdk` tokens name the crates
 # before it and stay banned.
 # ---------------------------------------------------------------------------
@@ -712,7 +712,7 @@ removal_violations() {
 }
 
 # ---------------------------------------------------------------------------
-# --self-test: check 3's pattern against fixture lines. Every MDK v0.10.4 crate
+# --self-test: check 3's pattern against fixture lines. Every MDK crate
 # must be caught — the pattern once named only the earlier `mdk` crates, so a
 # `use cgka_engine::…` in the profile module passed — and ordinary profile code
 # must not be.

@@ -85,8 +85,7 @@ Circle _circle() => Circle(
 );
 
 final _identity = Identity(
-  pubkeyHex:
-      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+  pubkeyHex: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   npub: 'npub1test',
   createdAt: DateTime.utc(2026),
 );
@@ -120,14 +119,14 @@ void main() {
 
   test('the epoch leg runs LAST, after the cheap local remedies', () async {
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult = const EpochRepairApplied();
+      ..repairCircleEpochResult = const EpochRepairScheduled();
     final container = _container(service: service);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);
 
     final result = await container.read(sharingRepairProvider)();
 
-    expect(result, isA<EpochRepairApplied>());
+    expect(result, isA<EpochRepairScheduled>());
     // Re-anchor and re-publish FIRST — a dropped REQ must never end up
     // authoring a commit — and re-derive the verdict only once everything has
     // had its turn.
@@ -155,8 +154,9 @@ void main() {
     // exactly the situation where the epoch repair might be the thing that
     // helps, so one failure must not cancel the rest of the chain.
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult =
-          const EpochRepairSkipped(SkipReasonFfi.epochUnrecoverable);
+      ..repairCircleEpochResult = const EpochRepairSkipped(
+        SkipReasonFfi.epochUnrecoverable,
+      );
     final container = _container(service: service, throwOnResume: true);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);
@@ -175,14 +175,14 @@ void main() {
     // no relay accepts is a receive-side fault's most common companion, and
     // it is precisely when the epoch leg needs to run.
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult = const EpochRepairApplied();
+      ..repairCircleEpochResult = const EpochRepairScheduled();
     final container = _container(service: service, throwOnPublish: true);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);
 
     final result = await container.read(sharingRepairProvider)();
 
-    expect(result, isA<EpochRepairApplied>());
+    expect(result, isA<EpochRepairScheduled>());
     expect(_log, contains('publish'));
     expect(_log.where((e) => e == 'epoch'), hasLength(1));
     expect(_log.indexOf('epoch'), greaterThan(_log.lastIndexOf('publish')));
@@ -195,8 +195,9 @@ void main() {
     // user loses the outcome they are waiting for AND the raw error lands on
     // the zone handler, which is exactly what Rule 8 forbids.
     final service = _RecordingCircleService()
-      ..repairCircleEpochResult =
-          const EpochRepairSkipped(SkipReasonFfi.epochUnrecoverable);
+      ..repairCircleEpochResult = const EpochRepairSkipped(
+        SkipReasonFfi.epochUnrecoverable,
+      );
     final container = _container(service: service, throwOnRefresh: true);
     addTearDown(container.dispose);
     await container.read(identityProvider.future);

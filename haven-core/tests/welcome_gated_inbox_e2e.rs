@@ -24,8 +24,8 @@ use haven_core::relay::fanout::{DriveMode, Publishing, WallClock};
 use haven_core::relay::recording_front::{RecordedFrame, RecordingFront};
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use helpers::{create_key_package_event, CircleMember};
-use nostr::{Filter, Kind};
-use nostr_relay_builder::MockRelay;
+use nostr::prelude::{Filter, Kind};
+use nostr_sdk::local_relay::MockRelay;
 
 /// The longest a product outcome may take, unscaled.
 const WAIT: Duration = Duration::from_mins(1);

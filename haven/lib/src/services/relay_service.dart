@@ -9,11 +9,16 @@ library;
 import 'package:flutter/foundation.dart';
 
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/utils/log_alias.dart';
 import 'package:meta/meta.dart' show useResult;
 
-/// Presence-only result of an M7 receive-only catch-up sweep (plain counters,
+/// How long a catch-up sweep fetches when its caller names no length: inside
+/// the 25 to 30 seconds iOS leaves a background-refresh wake.
+const int kSweepSecs = 20;
+
+/// Presence-only result of an M7 catch-up sweep (plain counters,
 /// no coordinates/group-ids/secrets — mirrors the Rust `CatchupResultFfi`).
 class CatchupResult {
   /// Creates a catch-up result.
@@ -67,6 +72,11 @@ enum KeyPackageFailureKind {
   /// two cases (see [RelayService.maintainKeyPackage]).
   noRelayResponded,
 
+  /// A relay of the account's own finished answering and none served the
+  /// current package: nobody can fetch it there. Transient — the next ticks
+  /// offer it again — so it retries on the prompt ladder.
+  missingOnRelays,
+
   /// The account has **no own `KeyPackage` relays configured at all**, so the
   /// tick returned before contacting anything.
   ///
@@ -85,9 +95,9 @@ enum KeyPackageFailureKind {
   /// the pre-fix result type reported as a successful republish.
   publishNotAcked,
 
-  /// The tick deleted the tracked package's private `init_key` because it
-  /// reached its MLS `Lifetime.not_after`, and no replacement was published in
-  /// the same tick.
+  /// The last package a relay took has ended, its private `init_key` is
+  /// deleted, and no relay has taken a replacement: every tick says so while
+  /// that lasts.
   ///
   /// The strongest form of "not invitable": whatever is still on the relays,
   /// the engine no longer holds the private half of it, so a peer that fetches
@@ -138,12 +148,14 @@ enum KeyPackageRetryDisposition {
 /// health by *omission*, and that is how a `KeyPackage` that was never
 /// re-minted stayed invisible.
 ///
-/// Three states, and no way to land in one by defaulting into it:
+/// Four states, and no way to land in one by defaulting into it:
 ///
 /// - [KeyPackageMaintenanceHealthy] — a canonical was confirmed reachable.
 /// - [KeyPackageMaintenancePublished] — material was written and **at least one
 ///   relay acked it** (the constructor asserts it).
 /// - [KeyPackageMaintenanceFailed] — work was needed and did not land.
+/// - [KeyPackageMaintenanceAwaitingForeground] — nothing was done or found:
+///   the app was not in front of its user.
 ///
 /// There is no default constructor, no `empty()`, and no field on the base
 /// class that answers "was this fine?" — a caller that wants to know must
@@ -160,8 +172,8 @@ sealed class KeyPackageMaintenanceOutcome {
   const KeyPackageMaintenanceOutcome({
     required this.relayErrors,
     required this.expiredInitKeyPurged,
-    this.isMalformedSlotRetired = false,
     this.publishedCurrent = false,
+    this.clockRejected,
   });
 
   /// Relay probes/publishes/record-writes that errored (tallied, never fatal).
@@ -170,28 +182,14 @@ sealed class KeyPackageMaintenanceOutcome {
   /// same thing as an overall one.
   final int relayErrors;
 
-  /// Whether this tick deleted the tracked package's private `init_key`
-  /// because it reached its MLS `Lifetime.not_after`.
+  /// Whether the last package a relay took has ended, its private `init_key`
+  /// deleted, and no relay has taken a replacement: `true` on every tick while
+  /// that lasts, and this device cannot be invited meanwhile.
   ///
-  /// Orthogonal to the three-way verdict — it can arrive on a tick that then
-  /// published a replacement (fine) or on one that did not
-  /// ([KeyPackageFailureKind.initKeyPurgedUnreplaced]) — and it is carried on
-  /// the base class so it cannot be dropped by whichever variant the tick
-  /// happens to produce. Dropping a counter on the way out of the FFI is the
-  /// original defect; this is the same counter class as `relaysHealed`.
+  /// Carried on the base class so no variant can drop it: dropping a counter
+  /// on the way out of the FFI is the original defect; this is the same
+  /// counter class as `relaysHealed`.
   final bool expiredInitKeyPurged;
-
-  /// Whether this tick COMPLETED the one-time retirement of a malformed
-  /// (pre-width-fix) kind-30443 `d` slot.
-  ///
-  /// Those installs published a slot id the Marmot transport binding treats as
-  /// a malformed event, which a conformant inviter must reject, so nobody
-  /// strict could invite them. When this is `true` the account has been moved
-  /// onto a binding-shaped coordinate and the orphaned one's deletion request
-  /// was acknowledged. Like [expiredInitKeyPurged] it is orthogonal to the
-  /// three-way verdict and lives on the base class so no variant can drop it.
-  /// An install created after the width fix never sets it.
-  final bool isMalformedSlotRetired;
 
   /// Whether, after this tick, a responding own `KeyPackage` relay serves this
   /// device's current package (one it holds the key to) or acknowledged this
@@ -202,6 +200,23 @@ sealed class KeyPackageMaintenanceOutcome {
   /// reinstall's old self minted, which an inviter can fetch and this device
   /// cannot open. Never `true` on a [KeyPackageMaintenanceFailed].
   final bool publishedCurrent;
+
+  /// What the relays that refused the package this tick blamed on this
+  /// device's clock, where none has ever taken it. `null` is no word that the
+  /// clock is right.
+  final DeviceClockComplaintFfi? clockRejected;
+}
+
+/// The app was not in front of its user, so the tick read, sent and changed
+/// nothing. No verdict: the tick is due as it was.
+final class KeyPackageMaintenanceAwaitingForeground
+    extends KeyPackageMaintenanceOutcome {
+  /// Creates the outcome of a tick that did nothing.
+  const KeyPackageMaintenanceAwaitingForeground()
+    : super(relayErrors: 0, expiredInitKeyPurged: false);
+
+  @override
+  String toString() => 'KeyPackageMaintenanceAwaitingForeground()';
 }
 
 /// Nothing needed doing: the probe reached at least one of the user's own
@@ -216,8 +231,8 @@ final class KeyPackageMaintenanceHealthy extends KeyPackageMaintenanceOutcome {
     required this.respondersProbed,
     this.isStableSlotSeeded = false,
     super.relayErrors = 0,
-    super.isMalformedSlotRetired = false,
     super.publishedCurrent = false,
+    super.clockRejected,
   }) : assert(
          respondersProbed > 0,
          'health requires a relay to have answered — an unprobed tick is a '
@@ -255,7 +270,7 @@ final class KeyPackageMaintenanceHealthy extends KeyPackageMaintenanceOutcome {
       'seeded: $isStableSlotSeeded, '
       'current: $publishedCurrent, '
       'relayErrors: ${magnitudeBucket(relayErrors)}, '
-      'slotRetired: $isMalformedSlotRetired)';
+      'clock: ${clockRejected ?? "-"})';
 }
 
 /// Work was done: a `KeyPackage` was (re)published and **acknowledged** by at
@@ -271,12 +286,11 @@ final class KeyPackageMaintenancePublished
   /// merely sent", applied to the reachability plane).
   const KeyPackageMaintenancePublished({
     required this.relaysAcked,
-    required this.isFreshSlotMinted,
     this.respondersProbed = 0,
     super.relayErrors = 0,
     super.expiredInitKeyPurged = false,
-    super.isMalformedSlotRetired = false,
     super.publishedCurrent = true,
+    super.clockRejected,
   }) : assert(
          relaysAcked > 0,
          'a publish no relay acked is a failure, not a publish',
@@ -285,10 +299,6 @@ final class KeyPackageMaintenancePublished
   /// Relays that acknowledged the write (always >= 1).
   final int relaysAcked;
 
-  /// Whether the material went into a freshly-minted `d` slot (first publish
-  /// or a rotation) rather than the tracked stable one.
-  final bool isFreshSlotMinted;
-
   /// Responding own relays the probe reached this tick.
   final int respondersProbed;
 
@@ -296,12 +306,11 @@ final class KeyPackageMaintenancePublished
   String toString() =>
       'KeyPackageMaintenancePublished('
       'acked: ${magnitudeBucket(relaysAcked)}, '
-      'freshSlot: $isFreshSlotMinted, '
       'responders: ${magnitudeBucket(respondersProbed)}, '
       'current: $publishedCurrent, '
       'relayErrors: ${magnitudeBucket(relayErrors)}, '
       'initKeyPurged: $expiredInitKeyPurged, '
-      'slotRetired: $isMalformedSlotRetired)';
+      'clock: ${clockRejected ?? "-"})';
 }
 
 /// Work was needed and did not land: after this tick the account may not be
@@ -312,6 +321,7 @@ final class KeyPackageMaintenanceFailed extends KeyPackageMaintenanceOutcome {
     this.kind, {
     super.relayErrors = 0,
     super.expiredInitKeyPurged = false,
+    super.clockRejected,
   });
 
   /// Why the tick failed (a closed token — never relay-supplied text).
@@ -323,6 +333,7 @@ final class KeyPackageMaintenanceFailed extends KeyPackageMaintenanceOutcome {
     // The relays are the problem and the user is uninvitable meanwhile —
     // the cases worth escalating above the nominal cadence.
     KeyPackageFailureKind.noRelayResponded ||
+    KeyPackageFailureKind.missingOnRelays ||
     KeyPackageFailureKind.publishNotAcked ||
     KeyPackageFailureKind.initKeyPurgedUnreplaced =>
       KeyPackageRetryDisposition.retryPromptly,
@@ -343,7 +354,8 @@ final class KeyPackageMaintenanceFailed extends KeyPackageMaintenanceOutcome {
   String toString() =>
       'KeyPackageMaintenanceFailed(${kind.name}, ${disposition.name}, '
       'relayErrors: ${magnitudeBucket(relayErrors)}, '
-      'initKeyPurged: $expiredInitKeyPurged)';
+      'initKeyPurged: $expiredInitKeyPurged, '
+      'clock: ${clockRejected ?? "-"})';
 }
 
 /// What an M8 relay-list maintenance tick did for one category (mirrors the
@@ -369,6 +381,10 @@ enum RelayListMaintenanceAction {
 
   /// The tick reached no verdict: it threw, or its local read failed.
   failed,
+
+  /// Nothing published: the tick was away from the user with nothing the
+  /// background may send. Not a failure, and no verdict either.
+  awaitingForeground,
 }
 
 /// Presence-only per-category tally of an M8 relay-list maintenance tick.
@@ -383,6 +399,7 @@ class RelayListCategoryResult {
     required this.ownConfirmed,
     this.respondersProbed = 0,
     this.relayErrors = 0,
+    this.clockRejected,
   }) : assert(
          !ownConfirmed ||
              action == RelayListMaintenanceAction.alreadyCurrent ||
@@ -410,6 +427,10 @@ class RelayListCategoryResult {
   /// Relay probes/publishes that errored (tallied, never fatal).
   final int relayErrors;
 
+  /// When no relay took the list this tick: what the refusals blamed on this
+  /// device's clock.
+  final DeviceClockComplaintFfi? clockRejected;
+
   /// Whether the next tick should come sooner than the nominal cadence: no
   /// own relay is known to serve the list, and a relay coming back can fix
   /// that. A write only a lookup relay refused leaves an own-confirmed list
@@ -420,6 +441,8 @@ class RelayListCategoryResult {
     RelayListMaintenanceAction.alreadyCurrent ||
     RelayListMaintenanceAction.republished ||
     RelayListMaintenanceAction.unacknowledged => !ownConfirmed,
+    // The return to the foreground runs it, not a timer.
+    RelayListMaintenanceAction.awaitingForeground => false,
     RelayListMaintenanceAction.suppressed ||
     RelayListMaintenanceAction.awaitingResetAcknowledgement ||
     RelayListMaintenanceAction.nothingConfigured => false,
@@ -429,7 +452,8 @@ class RelayListCategoryResult {
   String toString() =>
       'RelayListCategoryResult(${action.name}, ownConfirmed: $ownConfirmed, '
       'responders: ${magnitudeBucket(respondersProbed)}, '
-      'relayErrors: ${magnitudeBucket(relayErrors)})';
+      'relayErrors: ${magnitudeBucket(relayErrors)}, '
+      'clock: ${clockRejected ?? "-"})';
 }
 
 /// Presence-only result of an M8 relay-list maintenance tick (both categories).
@@ -459,6 +483,16 @@ class RelayListMaintenanceResult {
   /// ([RelayListCategoryResult.needsPromptRetry]).
   bool get needsPromptRetry =>
       inbox.needsPromptRetry || keyPackage.needsPromptRetry;
+
+  /// Whether either category waits for the app to be back in front.
+  bool get awaitsForeground =>
+      inbox.action == RelayListMaintenanceAction.awaitingForeground ||
+      keyPackage.action == RelayListMaintenanceAction.awaitingForeground;
+
+  /// What the relays that refused a list this tick blamed on this device's
+  /// clock, whichever list it was.
+  DeviceClockComplaintFfi? get clockRejected =>
+      keyPackage.clockRejected ?? inbox.clockRejected;
 }
 
 /// What an M8 subscription-health tick did (presence-only, mirrors the Rust
@@ -694,7 +728,7 @@ class RelayGiftWrapFetch {
 /// Abstract interface for relay services.
 ///
 /// Handles fetching KeyPackages and publishing events via Nostr relays.
-abstract class RelayService {
+abstract class RelayService implements BackgroundSendsLatch {
   /// Fetches a user's NIP-65 general relay list (kind 10002).
   ///
   /// Returns the read-capable relay URLs from the user's general-purpose relay
@@ -776,11 +810,13 @@ abstract class RelayService {
     DateTime? since,
   });
 
-  /// Runs an M7 receive-only catch-up sweep over every visible circle.
+  /// Runs an M7 catch-up sweep over every visible circle: it receives, and
+  /// then one hold sends what [sends] allows.
   ///
-  /// Fork-safe by construction (the Rust sweep gates every decrypt on the
-  /// persisted staged-commit marker and never authors/merges/converges a
-  /// commit). Best-effort — returns a [CatchupResult.empty] on failure rather
+  /// Without `sends.permitted` it begins no change of a circle; what was
+  /// begun is finished. `sends.windowMs` bounds that hold from the call, and
+  /// only a caller the operating system leaves unbounded names none.
+  /// Best-effort — returns a [CatchupResult.empty] on failure rather
   /// than throwing. `circle` is the circle-manager FFI handle (from
   /// [CircleService.getCircleManagerFfi]).
   ///
@@ -792,15 +828,19 @@ abstract class RelayService {
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
-    int maxDurationSecs = 20,
+    required BackgroundSendsFfi sends,
+    int maxDurationSecs = kSweepSecs,
   });
 
   /// Runs only the redelivery of objects the engine refused for a local
   /// resource bound, for only the circles that owe one — what the live plane's
   /// `refetchOwed` status asks for. Sweeps no window. Best-effort — returns a
-  /// [CatchupResult.empty] on failure rather than throwing.
+  /// [CatchupResult.empty] on failure rather than throwing. [inFront] and
+  /// [background] are as `CircleChangeDriver.resume`'s.
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   });
 
@@ -810,8 +850,12 @@ abstract class RelayService {
   /// and republishes into a stable NIP-33 `d` slot only when none is
   /// reachable — the Rust core owns the whole decision (live-material gate +
   /// stable-`d` seeding). `circle` is the circle-manager FFI handle (from
-  /// [CircleService.getCircleManagerFfi]); the secret bytes are consumed by
-  /// the FFI and zeroized Rust-side.
+  /// [CircleService.getCircleManagerFfi]), whose session signs.
+  ///
+  /// [foreground] is the caller's claim that the app's lifecycle reads
+  /// `resumed`: pass `appIsResumed()` and nothing looser. Without it the tick
+  /// does nothing ([KeyPackageMaintenanceAwaitingForeground]); a background
+  /// burst's upkeep is the live session's own.
   ///
   /// Best-effort — it does not throw (a background/timer tick must never
   /// throw). It reports failure *as a value*: a
@@ -846,7 +890,7 @@ abstract class RelayService {
   @useResult
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   });
 
   /// Runs an M8 relay-list maintenance tick (kind 10050 inbox + kind 10002
@@ -859,19 +903,24 @@ abstract class RelayService {
   /// 10050. `circle` is the circle-manager FFI handle; the secret bytes are
   /// consumed by the FFI and zeroized Rust-side.
   ///
-  /// [foreground] is the caller's claim that the app's lifecycle reads
-  /// `resumed`: pass `appIsResumed()` and nothing looser, and `false` from a
-  /// background burst. Only with it does the pass also ask each own inbox
+  /// [inFront] is the app's lifecycle read, made as the call to the core is:
+  /// pass `appIsResumed` and nothing looser, and `neverInFront` from a
+  /// background burst. Only in front does the pass also ask each own inbox
   /// relay for this account's gift wraps, on identity connections of its
   /// own, for the Relays page's refusal warning; without it the board keeps
   /// the last answers.
+  ///
+  /// [background] reads what a pass away from the user may send, as
+  /// `CircleChangeDriver.resume` takes it; where it answers `null`, no list is
+  /// published.
   ///
   /// Best-effort — returns [RelayListMaintenanceResult.failed] on failure
   /// rather than throwing.
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   });
 
   /// Runs an M8 subscription-health maintenance tick (engine-coupled).

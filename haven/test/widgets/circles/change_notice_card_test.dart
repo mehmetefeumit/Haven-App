@@ -47,22 +47,19 @@ Circle _circle({
   String? bobName = 'Bob',
   CircleEngineState engineState = CircleEngineState.live,
 }) => TestCircleFactory.createCircle(
-      mlsGroupId: const [5, 5, 5],
-      nostrGroupId: const [6, 6, 6],
-      displayName: 'Family',
-      engineState: engineState,
-      members: [
-        TestCircleFactory.createMember(
-          pubkey: _selfPubkey,
-          displayName: 'Me',
-          isAdmin: selfIsAdmin,
-        ),
-        TestCircleFactory.createMember(
-          pubkey: _bobPubkey,
-          displayName: bobName,
-        ),
-      ],
-    );
+  mlsGroupId: const [5, 5, 5],
+  nostrGroupId: const [6, 6, 6],
+  displayName: 'Family',
+  engineState: engineState,
+  members: [
+    TestCircleFactory.createMember(
+      pubkey: _selfPubkey,
+      displayName: 'Me',
+      isAdmin: selfIsAdmin,
+    ),
+    TestCircleFactory.createMember(pubkey: _bobPubkey, displayName: bobName),
+  ],
+);
 
 class _Harness {
   _Harness({
@@ -152,17 +149,20 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('what the card lists', () {
-    testWidgets('each told note in its own sentence; levels are not listed',
-        (tester) async {
+    testWidgets('each told note in its own sentence; levels are not listed', (
+      tester,
+    ) async {
       final told = ChangeNoteFfi.values
-          .where((n) => !const {
-                ChangeNoteFfi.unreadChange,
-                ChangeNoteFfi.unreadLocation,
-                ChangeNoteFfi.awaitsForeground,
-                ChangeNoteFfi.routingCollision,
-                // The removal form is its own group below.
-                ChangeNoteFfi.queuedRemovalDropped,
-              }.contains(n))
+          .where(
+            (n) => !const {
+              ChangeNoteFfi.unreadChange,
+              ChangeNoteFfi.unreadLocation,
+              ChangeNoteFfi.awaitsForeground,
+              ChangeNoteFfi.routingCollision,
+              // The removal form is its own group below.
+              ChangeNoteFfi.queuedRemovalDropped,
+            }.contains(n),
+          )
           .toList();
       final h = _Harness(
         notes: [
@@ -189,6 +189,23 @@ void main() {
       }
       expect(find.text(l10n.changeNoticeHeading), findsOneWidget);
     });
+
+    testWidgets(
+      'an invitation cancelled because the circle is full says so and '
+      'that nobody was added',
+      (tester) async {
+        final h = _Harness(notes: const [ChangeNoteFfi.circleFull]);
+        final l10n = await h.open(tester);
+        expect(
+          find.descendant(
+            of: _card,
+            matching: find.text(l10n.changeNoteCircleFull),
+          ),
+          findsOneWidget,
+        );
+        expect(l10n.changeNoteCircleFull, contains('Nobody was added.'));
+      },
+    );
 
     testWidgets('the card is one live node: heading and notes, buttons '
         'outside it', (tester) async {
@@ -333,6 +350,89 @@ void main() {
     });
   });
 
+  group('a read that waits behind a drive', () {
+    /// Has the header's read hand over [notes], which starts the card's own
+    /// read of the same; that one waits on the returned completer.
+    Future<Completer<void>> cardReadWaits(
+      WidgetTester tester,
+      _Harness h,
+      List<ChangeNoteFfi> notes,
+    ) async {
+      final gate = Completer<void>();
+      var reads = 0;
+      h.notices.notesFor = (_) {
+        if (++reads == 2) h.notices.readGate = gate;
+        return notes;
+      };
+      h.container.invalidate(circleNoticeProvider(sharingCircleKey(_circle())));
+      await tester.pumpAndSettle();
+      expect(reads, 2, reason: "premise: the card's read is the one waiting");
+      return gate;
+    }
+
+    testWidgets('leaves the last content on screen and Leave usable, and '
+        'then shows what it read', (tester) async {
+      final h = _Harness(notes: const [ChangeNoteFfi.changeUndone]);
+      final l10n = await h.open(tester);
+      final gate = await cardReadWaits(tester, h, const [
+        ChangeNoteFfi.mayBeOutOfStep,
+      ]);
+
+      expect(find.text(l10n.changeNoteChangeUndone), findsOneWidget);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(
+        find.byKey(WidgetKeys.leaveCircleCta).hitTestable(),
+        findsOneWidget,
+      );
+
+      gate.complete();
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.changeNoteMayBeOutOfStep), findsOneWidget);
+      expect(find.text(l10n.changeNoteChangeUndone), findsNothing);
+    });
+
+    testWidgets('a Dismiss meanwhile is taken, and the read begun before it '
+        'does not bring the notice back', (tester) async {
+      final h = _Harness(notes: const [ChangeNoteFfi.changeUndone]);
+      await h.open(tester);
+      // It holds what the circle carried before the Dismiss.
+      final late = await cardReadWaits(tester, h, const [
+        ChangeNoteFfi.changeUndone,
+        ChangeNoteFfi.mayBeOutOfStep,
+      ]);
+
+      h.notices
+        ..readGate = null
+        ..notesFor = null
+        ..notes = const [];
+      await tester.tap(_dismiss);
+      await tester.pumpAndSettle();
+      expect(h.notices.acknowledgedNotes, [
+        [ChangeNoteFfi.changeUndone],
+      ]);
+      expect(_card, findsNothing);
+
+      late.complete();
+      await tester.pumpAndSettle();
+      expect(_card, findsNothing, reason: 'the late answer is an old one');
+      expect(h.notices.acknowledged, hasLength(1));
+    });
+
+    testWidgets('an acknowledgement that fails is not asked again by itself, '
+        'and the notice stays to be pressed again', (tester) async {
+      final h = _Harness(notes: const [ChangeNoteFfi.changeUndone]);
+      await h.open(tester);
+      h.notices.ackError = StateError('store down');
+      await tester.tap(_dismiss);
+      await tester.pumpAndSettle();
+      final reads = h.notices.reads;
+      await tester.pump(const Duration(minutes: 5));
+      expect(h.notices.acknowledged, hasLength(1));
+      expect(h.notices.reads, reads, reason: 'no loop');
+      expect(_dismiss, findsOneWidget);
+    });
+  });
+
   group('a dropped removal that may still hold someone', () {
     for (final cause in const [
       null,
@@ -466,18 +566,20 @@ void main() {
       expect(h.notices.acknowledged, isEmpty);
     });
 
-    testWidgets('a member who is no admin is offered Keep, never Remove again',
-        (tester) async {
-      final h = _Harness(
-        notes: const [ChangeNoteFfi.queuedRemovalDropped],
-        selfIsAdmin: false,
-      );
-      h.service.unmadeRemoval = const [_bobPubkey];
-      await h.open(tester);
-      expect(_removeAgain, findsNothing);
-      expect(_keep, findsOneWidget);
-      expect(_dismiss, findsNothing);
-    });
+    testWidgets(
+      'a member who is no admin is offered Keep, never Remove again',
+      (tester) async {
+        final h = _Harness(
+          notes: const [ChangeNoteFfi.queuedRemovalDropped],
+          selfIsAdmin: false,
+        );
+        h.service.unmadeRemoval = const [_bobPubkey];
+        await h.open(tester);
+        expect(_removeAgain, findsNothing);
+        expect(_keep, findsOneWidget);
+        expect(_dismiss, findsNothing);
+      },
+    );
 
     testWidgets('an admin no longer in the circle is offered Keep, never '
         'Remove again', (tester) async {

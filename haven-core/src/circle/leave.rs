@@ -22,27 +22,28 @@
 
 use std::collections::BTreeSet;
 
-use nostr::PublicKey;
+use nostr::prelude::PublicKey;
 
 use super::error::{CircleError, Result};
 use crate::log_alias::{self, PeerPubkey};
 use crate::nostr::mls::types::GroupId;
-use crate::nostr::mls::SessionManager;
+use crate::nostr::mls::{GroupReads, Standing};
 
 /// Planned exit strategy for a single user leaving a single circle.
 pub enum LeavePlan {
-    /// Caller is a non-admin member — issue `leave_group` directly.
+    /// Caller is a non-admin member — MDK's leave directly
+    /// (`SendIntent::Leave`).
     NonAdmin,
     /// Caller is the sole admin and at least one non-self member exists —
-    /// promote `successor`, self-demote, then `leave_group` (two-commit
-    /// handoff per MIP-03).
+    /// promote `successor`, then MDK's step-down-and-leave
+    /// (`SendIntent::StepDownAndLeave`).
     AdminHandoff {
         /// Deterministically chosen member to receive admin rights.
         successor: PublicKey,
     },
     /// Caller is one of multiple admins — skip the promotion step and go
-    /// straight to self-demote + `leave_group`. Also the resume path after
-    /// a successful promote whose demote failed.
+    /// straight to MDK's step-down-and-leave. Also the resume path after a
+    /// successful promote whose step-down failed.
     AdminDemote,
     /// Caller is the sole remaining member — no one to hand off to. The
     /// group is abandoned: local state is cleaned up with no relay commit.
@@ -70,7 +71,8 @@ impl std::fmt::Debug for LeavePlan {
     }
 }
 
-/// Chooses the [`LeavePlan`] for `self_pubkey` leaving `group_id`.
+/// Chooses the [`LeavePlan`] for `self_pubkey` leaving `group_id`, from one
+/// look at the session's circles (`groups`): a plan takes no hold.
 ///
 /// Maps the engine's `SelfRemove` admin gating (`AdminCannotSelfRemove` /
 /// `AdminDepletion`) onto Haven's leave state machine: an admin must first
@@ -79,28 +81,22 @@ impl std::fmt::Debug for LeavePlan {
 ///
 /// # Errors
 ///
-/// Returns [`CircleError::Mls`] if engine queries fail for reasons other than
-/// "group not found" (which maps to [`LeavePlan::OrphanLocalOnly`]).
-pub async fn plan_leave(
-    session: &SessionManager,
+/// Returns [`CircleError::Mls`] when the session holds the circle and cannot
+/// read it. A circle it does not answer for — never seen, or set aside at
+/// the open — maps to [`LeavePlan::OrphanLocalOnly`].
+pub fn plan_leave(
+    groups: &GroupReads<'_>,
     group_id: &GroupId,
     self_pubkey: &PublicKey,
 ) -> Result<LeavePlan> {
-    // Unknown group ⇒ orphaned local row; nothing to leave on the wire.
-    if session
-        .find_group(group_id)
-        .await
-        .map_err(|e| CircleError::Mls(e.to_string()))?
-        .is_none()
-    {
+    if !on_the_wire(groups.view(group_id).map(|view| view.standing))? {
         return Ok(LeavePlan::OrphanLocalOnly);
     }
 
     // Admins are raw x-only pubkey bytes (Rule 4: never the MLS group id).
     let self_bytes = self_pubkey.to_bytes();
-    let admins = session
+    let admins = groups
         .admin_pubkeys(group_id)
-        .await
         .map_err(|e| CircleError::Mls(e.to_string()))?;
 
     if !admins.iter().any(|a| a == &self_bytes) {
@@ -117,9 +113,8 @@ pub async fn plan_leave(
 
     // Sole admin: pick a successor from the remaining roster (or Abandon if we
     // are the only member left).
-    let members: BTreeSet<PublicKey> = session
+    let members: BTreeSet<PublicKey> = groups
         .member_pubkeys(group_id)
-        .await
         .map_err(|e| CircleError::Mls(e.to_string()))?
         .iter()
         .filter_map(|hex| PublicKey::from_hex(hex).ok())
@@ -130,6 +125,19 @@ pub async fn plan_leave(
             LeavePlan::AdminHandoff { successor }
         }),
     )
+}
+
+const UNREAD: &str = "the circle could not be read";
+
+/// Whether a circle of this standing has anything to leave on the wire. One
+/// the session holds and cannot read has no answer: read as nothing to
+/// leave, its row would be deleted while the circle still lists this device.
+fn on_the_wire(standing: Option<Standing>) -> Result<bool> {
+    match standing {
+        None | Some(Standing::Quarantined) => Ok(false),
+        Some(Standing::Unread) => Err(CircleError::Mls(UNREAD.to_owned())),
+        Some(Standing::Live) => Ok(true),
+    }
 }
 
 /// Deterministically selects the lexicographically-smallest non-self member.
@@ -155,16 +163,30 @@ pub fn select_successor(
 
 #[cfg(test)]
 mod tests {
-    use nostr::ToBech32;
+    use nostr::prelude::ToBech32;
 
     use super::*;
 
     fn sorted_pks(n: usize) -> Vec<PublicKey> {
         let mut keys: Vec<PublicKey> = (0..n)
-            .map(|_| nostr::Keys::generate().public_key())
+            .map(|_| nostr::prelude::Keys::generate().public_key())
             .collect();
         keys.sort();
         keys
+    }
+
+    #[test]
+    fn a_circle_the_session_cannot_read_has_no_plan() {
+        assert!(matches!(on_the_wire(Some(Standing::Live)), Ok(true)));
+        assert!(matches!(on_the_wire(None), Ok(false)));
+        assert!(matches!(
+            on_the_wire(Some(Standing::Quarantined)),
+            Ok(false)
+        ));
+        let Err(CircleError::Mls(said)) = on_the_wire(Some(Standing::Unread)) else {
+            panic!("a circle that could not be read was given a plan");
+        };
+        assert_eq!(said, UNREAD);
     }
 
     #[test]
@@ -189,7 +211,7 @@ mod tests {
 
     #[test]
     fn select_successor_returns_none_when_alone() {
-        let self_key = nostr::Keys::generate().public_key();
+        let self_key = nostr::prelude::Keys::generate().public_key();
         let mut members = BTreeSet::new();
         members.insert(self_key);
         assert!(select_successor(&members, &self_key).is_none());
@@ -197,7 +219,7 @@ mod tests {
 
     #[test]
     fn select_successor_returns_none_for_empty_membership() {
-        let self_key = nostr::Keys::generate().public_key();
+        let self_key = nostr::prelude::Keys::generate().public_key();
         let members = BTreeSet::new();
         assert!(select_successor(&members, &self_key).is_none());
     }

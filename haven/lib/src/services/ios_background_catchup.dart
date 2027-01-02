@@ -3,7 +3,7 @@
 /// ## Purpose
 ///
 /// Registers the MethodChannel handler that native SLC and BGTask wakes use to
-/// trigger a receive-only catch-up sweep from Swift. Also provides
+/// trigger a catch-up sweep from Swift. Also provides
 /// [cancelNativeSchedulers] for Dart to stop SLC monitoring and cancel
 /// BGAppRefreshTask requests (wired into
 /// `BackgroundLocationManager.disableBackgroundScheduling()` at the M7-D

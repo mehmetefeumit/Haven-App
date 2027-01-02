@@ -6,6 +6,7 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -21,19 +22,25 @@ import com.pravera.flutter_foreground_task.service.ForegroundServiceManager
 
 /** The location grants the resume rule reads, live from the OS. */
 object LocationGrants {
-    fun foreground(context: Context): Boolean =
-        granted(context, Manifest.permission.ACCESS_FINE_LOCATION) ||
-            granted(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+    fun foreground(context: Context): Boolean = foreground { granted(context, it) }
+
+    fun foreground(granted: (String) -> Boolean): Boolean =
+        granted(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            granted(Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    val backgroundRequired: Boolean
+        get() = backgroundRequired(Build.VERSION.SDK_INT)
 
     /** Android 10 has no while-in-use restriction on a location service. */
-    val backgroundRequired: Boolean
-        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    fun backgroundRequired(sdk: Int): Boolean = sdk >= Build.VERSION_CODES.R
 
     fun background(context: Context): Boolean =
-        !backgroundRequired ||
-            granted(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        background(Build.VERSION.SDK_INT) { granted(context, it) }
 
-    private fun granted(context: Context, permission: String): Boolean =
+    fun background(sdk: Int, granted: (String) -> Boolean): Boolean =
+        !backgroundRequired(sdk) || granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+
+    fun granted(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) ==
             PackageManager.PERMISSION_GRANTED
 }
@@ -233,6 +240,40 @@ object UserStop {
         }.lastUpdateTime
     } catch (_: PackageManager.NameNotFoundException) {
         null
+    }
+}
+
+/** [backgroundSendsPermitted] over the inputs [BootResume] reads, live at every call. */
+object BackgroundSends {
+    /** Writes nothing: [UserStop.read], never `enforce`. */
+    fun permitted(context: Context): Boolean = permitted(
+        stop = { UserStop.read(context) },
+        service = { ForegroundServiceStatus.getData(context) },
+        prefs = { HavenPrefs.open(context) },
+        sdk = Build.VERSION.SDK_INT,
+        granted = { LocationGrants.granted(context, it) },
+    )
+
+    /** The answer over the raw reads, for the JVM tests. A read that throws is a no. */
+    fun permitted(
+        stop: () -> StopRead,
+        service: () -> ForegroundServiceStatus,
+        prefs: () -> SharedPreferences,
+        sdk: Int,
+        granted: (String) -> Boolean,
+    ): Boolean = try {
+        val stored = prefs()
+        backgroundSendsPermitted(
+            stop = stop().verdict,
+            serviceStopped = service().isCorrectlyStopped(),
+            sharingOn = HavenPrefs.sharingOn(stored),
+            disclosureCurrent = HavenPrefs.resumeDisclosureAccepted(stored),
+            locationGranted = LocationGrants.foreground(granted),
+            backgroundRequired = LocationGrants.backgroundRequired(sdk),
+            backgroundGranted = LocationGrants.background(sdk, granted),
+        )
+    } catch (_: Exception) {
+        false
     }
 }
 

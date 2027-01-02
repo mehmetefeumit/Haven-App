@@ -27,8 +27,11 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/services/background_location_task.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
+import 'package:haven/src/services/background_sends_permission.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/change_notices.dart';
+import 'package:haven/src/services/change_taken_mark.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
@@ -133,6 +136,16 @@ final iosBackgroundSessionServiceProvider =
       return createIosBackgroundSessionService();
     });
 
+/// Provides the native "may the background send?" read.
+///
+/// Refuses on every platform that sends nothing in the background. Override
+/// in tests with a fake.
+final backgroundSendsPermissionProvider = Provider<BackgroundSendsPermission>((
+  ref,
+) {
+  return createBackgroundSendsPermission();
+});
+
 /// Which indicator sentence the iOS guidance copy must use.
 enum IosIndicatorSentence {
   /// The OS status-bar arrow is the only signal: a POSITIVELY confirmed
@@ -235,6 +248,7 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
     // reads this provider, so an eager read would form a cycle.
     settleForeground: () =>
         ref.read(subscriptionServiceProvider).settleForegroundClaim(),
+    backgroundSends: () => ref.read(backgroundSendsGateProvider).read(),
     // Dark Matter (DM-4): `CircleManagerFfi.newInstance` hard-requires the
     // device identity's secret bytes at construction time (it binds the
     // account identity, the NIP-59 welcome signer, and the
@@ -264,8 +278,9 @@ final Provider<CircleService> circleServiceProvider = Provider<CircleService>((
         callback: backgroundCallback,
         // Resolved in this isolate: the service's own isolate has no
         // localizations (see `appLocalizationsProvider`).
-        notificationText:
-            ref.read(appLocalizationsProvider).fgsNotificationSharing,
+        notificationText: ref
+            .read(appLocalizationsProvider)
+            .fgsNotificationSharing,
       ),
       backgroundSharingEnabled: ref.read(backgroundSharingProvider),
     ),
@@ -300,11 +315,19 @@ final Provider<RelayService> relayServiceProvider = Provider<RelayService>((
       }
       return circleService.getCircleManagerFfi();
     },
-    onClockRejected: (complaint) => ref
+    onClockRejected: (send, complaint) => ref
         .read(clockSkewDetectorProvider)
-        .recordDriveClockRejection(complaint),
-    onRelayAccepted: () =>
-        ref.read(clockSkewDetectorProvider).recordDriveAccepted(),
+        .recordRelayRejection(send, complaint),
+    onRelayAccepted: (send) =>
+        ref.read(clockSkewDetectorProvider).recordRelayAccepted(send),
+  );
+});
+
+/// What a background call of this isolate may send, read for each call.
+final backgroundSendsGateProvider = Provider<BackgroundSendsGate>((ref) {
+  return BackgroundSendsGate(
+    latch: ref.watch(relayServiceProvider),
+    permission: ref.watch(backgroundSendsPermissionProvider),
   );
 });
 
@@ -380,6 +403,11 @@ final changeNoticesProvider = Provider<ChangeNotices>(
   ),
 );
 
+/// What Android's background isolates leave word of for the clock check.
+final changeTakenMarkProvider = Provider<ChangeTakenMark>(
+  (_) => ChangeTakenMark(),
+);
+
 /// Provides the device-clock skew detector singleton.
 ///
 /// A singleton because its whole value is corroboration across sources: the
@@ -387,7 +415,9 @@ final changeNoticesProvider = Provider<ChangeNotices>(
 /// different circles and different receive planes, and one detector per caller
 /// would never accumulate two of them.
 final clockSkewDetectorProvider = Provider<ClockSkewDetector>((ref) {
-  final detector = ClockSkewDetector();
+  final detector = ClockSkewDetector(
+    onChangeRefused: ref.watch(changeTakenMarkProvider).refused,
+  );
   ref.onDispose(detector.dispose);
   return detector;
 });
@@ -570,7 +600,7 @@ const Duration kRefetchMinInterval = Duration(minutes: 1);
 /// subscription inputs.
 ///
 /// The engine now EMITS these (Unit C's Rust half): `relayError` is raised when
-/// a relay ends one of our REQs with `CLOSED` — which nostr-relay-pool then
+/// a relay ends one of our REQs with `CLOSED` — which the relay pool then
 /// deletes and never re-issues — or when the ingest worker dies, and those are
 /// exactly the two ways the receive plane goes dead while every flag in the app
 /// still reads healthy. `connected` / `backgroundResumed` are the engine
@@ -691,7 +721,13 @@ final liveEventRouterProvider = Provider<LiveEventRouter>((ref) {
     onClockRejected: (complaint) => _safeInvalidate(
       () => ref
           .read(clockSkewDetectorProvider)
-          .recordDriveClockRejection(complaint),
+          .recordRelayRejection(ClockedSend.change, complaint),
+      'clockSkew',
+    ),
+    onChangeNewlyAccepted: () => _safeInvalidate(
+      () => ref
+          .read(clockSkewDetectorProvider)
+          .recordRelayAccepted(ClockedSend.change),
       'clockSkew',
     ),
   );
@@ -706,6 +742,7 @@ final liveEventRouterProvider = Provider<LiveEventRouter>((ref) {
 final subscriptionServiceProvider = Provider<SubscriptionService>((ref) {
   return NostrSubscriptionService(
     router: ref.read(liveEventRouterProvider),
+    background: () => ref.read(backgroundSendsGateProvider).read(),
     // Read at the call, not here: the health model watches providers that
     // read this one, so an eager read would form a cycle.
     onStopOutcome: (outcome) => _safeInvalidate(
@@ -742,6 +779,7 @@ final subscriptionServiceProvider = Provider<SubscriptionService>((ref) {
 final catchupServiceProvider = Provider<CatchupService>((ref) {
   return CatchupService(
     relayService: ref.read(relayServiceProvider),
+    gate: ref.read(backgroundSendsGateProvider),
     circleManagerFactory: () async {
       final circleService = ref.read(circleServiceProvider);
       if (circleService is! NostrCircleService) {
@@ -762,6 +800,7 @@ final catchupServiceProvider = Provider<CatchupService>((ref) {
 final maintenanceServiceProvider = Provider<MaintenanceService>((ref) {
   return MaintenanceService(
     relayService: ref.read(relayServiceProvider),
+    background: () => ref.read(backgroundSendsGateProvider).read(),
     circleManagerFactory: () async {
       final circleService = ref.read(circleServiceProvider);
       if (circleService is! NostrCircleService) {
@@ -777,8 +816,8 @@ final maintenanceServiceProvider = Provider<MaintenanceService>((ref) {
     },
     // Resolved per tick (not at construction): if `identityNotifierProvider`
     // is disposed by a concurrent logout when a tick fires, this `ref.read`
-    // may throw — that is caught by `MaintenanceService._withSecret`, which
-    // fails closed (returns an empty outcome, no publish).
+    // may throw — that is caught by `MaintenanceService.maintainRelayList`,
+    // which fails closed (no publish).
     identitySecretBytes: () =>
         ref.read(identityNotifierProvider.notifier).getSecretBytes(),
     onReplayed: (replayed) {

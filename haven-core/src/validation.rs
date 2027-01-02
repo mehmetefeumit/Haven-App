@@ -5,9 +5,12 @@
 //! here (instead of in `rust_builder`) makes them unit-testable from
 //! `cargo test -p haven-core`.
 //!
-//! All validators return `Result<T, String>` — the `String` error type
+//! The validators return `Result<T, String>` — the `String` error type
 //! matches the FFI boundary convention (see the `*Ffi` wrappers in
 //! `rust_builder::api`). Error messages never contain secret material.
+//! The key readers return `None` for text that names no key.
+
+use nostr::prelude::PublicKey;
 
 /// Parses a byte slice as a 32-byte `nostr_group_id`.
 ///
@@ -22,6 +25,28 @@ pub fn parse_nostr_group_id(bytes: &[u8]) -> Result<[u8; 32], String> {
             bytes.len()
         )
     })
+}
+
+/// The public key `hex` spells, if it is exactly 64 characters.
+///
+/// The pinned nostr reads a longer string as its first 32 bytes (tracker
+/// `T-HEX-LENGTH`), so text from outside is read through this or
+/// [`parse_public_key`].
+#[must_use]
+pub fn public_key_from_hex(hex: &str) -> Option<PublicKey> {
+    (hex.len() == 2 * PublicKey::LEN)
+        .then(|| PublicKey::from_hex(hex).ok())
+        .flatten()
+}
+
+/// The public key `text` names, as hex ([`public_key_from_hex`]), bech32 or
+/// a NIP-21 URI.
+#[must_use]
+pub fn parse_public_key(text: &str) -> Option<PublicKey> {
+    if PublicKey::from_hex(text).is_ok() {
+        return public_key_from_hex(text);
+    }
+    PublicKey::parse(text).ok()
 }
 
 /// Validates a hex-encoded Nostr public key.
@@ -73,6 +98,43 @@ mod tests {
         assert!(parse_nostr_group_id(&[0u8; 16]).is_err());
         assert!(parse_nostr_group_id(&[0u8; 33]).is_err());
         assert!(parse_nostr_group_id(&[]).is_err());
+    }
+
+    #[test]
+    fn a_hex_public_key_is_read_at_exactly_64_characters() {
+        let hex = "ab".repeat(32);
+        let key = PublicKey::from_byte_array([0xab; 32]);
+        for named in [hex.clone(), hex.to_uppercase()] {
+            assert_eq!(public_key_from_hex(&named), Some(key));
+            assert_eq!(parse_public_key(&named), Some(key));
+        }
+        for wrong in [
+            String::new(),
+            hex[1..].to_owned(),
+            hex[2..].to_owned(),
+            format!("{hex}a"),
+            format!("{hex}ab"),
+            format!("{hex}zz"),
+            format!("{hex} "),
+            hex.repeat(2),
+            "zz".repeat(32),
+        ] {
+            assert_eq!(public_key_from_hex(&wrong), None, "{}", wrong.len());
+            assert_eq!(parse_public_key(&wrong), None, "{}", wrong.len());
+        }
+    }
+
+    #[test]
+    fn a_public_key_is_read_in_every_spelling_it_has() {
+        use nostr::prelude::ToBech32 as _;
+        let key = PublicKey::from_byte_array([0xab; 32]);
+        let npub = key.to_bech32().expect("an npub");
+
+        assert_eq!(parse_public_key(&npub), Some(key));
+        assert_eq!(parse_public_key(&format!("nostr:{npub}")), Some(key));
+        assert_eq!(public_key_from_hex(&npub), None);
+        assert_eq!(parse_public_key(&npub[..npub.len() - 1]), None);
+        assert_eq!(parse_public_key(&format!("{npub}q")), None);
     }
 
     #[test]

@@ -18,14 +18,17 @@ use haven_core::relay::maintenance::{
     Probed,
 };
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
-use haven_core::relay::{DeviceClockComplaint, RelayManager, OFFER_ACK_TIMEOUT};
+use haven_core::relay::{DeviceClockComplaint, RelayManager};
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
 use nostr::nips::nip19::ToBech32 as _;
-use nostr::{Event, EventBuilder, Filter, JsonUtil as _, Keys, Kind, Tag, Timestamp};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
 use OwnCell::{Checking, Current, Missing, NoAnswer, Outdated, Publishing, Refused, Unconfirmed};
 
-/// Bounds the wait for an `OK` only where none can come.
-const NEVER: Duration = Duration::from_millis(300);
+/// Bounds a wait only where no answer can come: every such wait is waited out.
+const NEVER: Duration = Duration::from_secs(2);
+
+/// Bounds a wait whose answer always comes: only a hang reaches it.
+const HANG: Duration = Duration::from_secs(120);
 
 /// `keys`' inbox relay list naming `relays`, signed now.
 fn inbox_list(keys: &Keys, relays: &[String]) -> Event {
@@ -34,7 +37,7 @@ fn inbox_list(keys: &Keys, relays: &[String]) -> Event {
         .map(|url| Tag::parse(["relay", url]).expect("a relay tag"));
     EventBuilder::new(Kind::InboxRelays, "")
         .tags(tags)
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -71,12 +74,28 @@ fn inbox_cells(board: &OwnRelayBoard) -> Vec<(String, OwnCell)> {
         .collect()
 }
 
-/// Yields until the board's inbox cells read `want`: a condition, never a
-/// time.
-async fn until(board: &OwnRelayBoard, want: &[(String, OwnCell)]) {
-    while inbox_cells(board) != want {
-        tokio::task::yield_now().await;
-    }
+/// Asserts the board's inbox cells read `want`, naming no relay when they do
+/// not (Security Rule 15): their statuses are printed in the list's order.
+#[track_caller]
+fn assert_cells(board: &OwnRelayBoard, want: &[(String, OwnCell)], what: &str) {
+    let (relays, statuses): (Vec<_>, Vec<_>) = inbox_cells(board).into_iter().unzip();
+    let (want_relays, want_statuses): (Vec<_>, Vec<_>) = want.iter().cloned().unzip();
+    assert_eq!(statuses, want_statuses, "{what}");
+    assert!(
+        relays == want_relays,
+        "{what}: the cells are of other relays than the list's, or in another order",
+    );
+}
+
+/// Yields until `met`, which always comes to hold: a condition, never a time.
+async fn until(premise: &str, met: impl Fn() -> bool + Send + Sync) {
+    tokio::time::timeout(HANG, async {
+        while !met() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("premise: {premise}"));
 }
 
 /// A cell turns as its own relay answers: one relay's `OK` paints it current
@@ -105,44 +124,41 @@ async fn a_cell_waits_for_its_own_relays_ok_after_checking_and_judging() {
         board.generation(OwnKind::InboxRelayList),
         &configured,
     );
-    assert_eq!(
-        inbox_cells(&board),
-        [
+    assert_cells(
+        &board,
+        &[
             (a.clone(), Checking),
             (b.clone(), Checking),
-            (c.clone(), Checking)
-        ]
+            (c.clone(), Checking),
+        ],
+        "at the start",
     );
     probe(&mut pass, &manager, &own, &configured).await;
-    assert_eq!(
-        inbox_cells(&board),
-        [
+    assert_cells(
+        &board,
+        &[
             (a.clone(), Current),
             (b.clone(), Missing),
-            (c.clone(), Missing)
-        ]
+            (c.clone(), Missing),
+        ],
+        "judged",
     );
 
     let targets = [b.clone(), c.clone()];
-    let offer = pass.offer(
-        &manager,
-        &current,
-        &targets,
-        OfferMode::Heal,
-        OFFER_ACK_TIMEOUT,
-    );
+    let offer = pass.offer(&manager, &current, &targets, OfferMode::Heal, HANG);
     let watch = async {
-        while !held.published().iter().any(|event| event.id == current.id) {
-            tokio::task::yield_now().await;
-        }
-        until(
-            &board,
-            &[
-                (a.clone(), Current),
-                (b.clone(), Current),
-                (c.clone(), Publishing),
-            ],
-        )
+        until("the held relay reads the event", || {
+            held.published().iter().any(|event| event.id == current.id)
+        })
+        .await;
+        until("the prompt relay's OK paints its cell alone", || {
+            inbox_cells(&board)
+                == [
+                    (a.clone(), Current),
+                    (b.clone(), Current),
+                    (c.clone(), Publishing),
+                ]
+        })
         .await;
         // The held relay has had the event a while: only its OK is missing.
         release.send(true).expect("the relay listens");
@@ -150,11 +166,15 @@ async fn a_cell_waits_for_its_own_relays_ok_after_checking_and_judging() {
     let (offered, ()) = tokio::join!(offer, watch);
     drop(pass);
 
-    assert_eq!(
-        inbox_cells(&board),
-        [(a, Current), (b, Current), (c, Current)]
+    assert_cells(
+        &board,
+        &[(a, Current), (b, Current), (c, Current)],
+        "settled",
     );
-    assert_eq!(offered.accepted, targets);
+    assert!(
+        offered.accepted == targets,
+        "a relay that acknowledged the event is not among those that took it",
+    );
     assert_eq!(
         served.offers(),
         0,
@@ -182,6 +202,22 @@ impl Answer {
             Self::HangUp => Verdict::HangUp,
         }
     }
+
+    /// The bound on its `OK`: short only where nothing ends the wait, as an
+    /// `OK` and a hang-up both do.
+    fn ack(self) -> Duration {
+        match self {
+            Self::Silence => NEVER,
+            Self::HangUp | Self::Keep | Self::Duplicate | Self::Refuse(_) => HANG,
+        }
+    }
+}
+
+/// Yields until `relay` has read an offer: a send given up on at
+/// [`NEVER`] can still be on its way to it.
+async fn offered_once(relay: &ScriptedRelay) -> bool {
+    until("the relay reads the offer", || relay.offers() > 0).await;
+    relay.offers() == 1
 }
 
 /// Every answer a relay can give, from every verdict the probe can reach:
@@ -228,18 +264,17 @@ async fn every_answer_settles_its_cell_by_what_the_probe_proved() {
         );
         pass.judge(&[relay_answer(relay.url())], |_| probed);
         let offered = pass
-            .offer(&manager, &event, &target, OfferMode::Heal, NEVER)
+            .offer(&manager, &event, &target, OfferMode::Heal, case.ack())
             .await;
         drop(pass);
-        assert_eq!(
-            inbox_cells(&board),
-            [(target[0].clone(), expected)],
-            "{case:?} after {probed:?}"
+        assert_cells(
+            &board,
+            &[(target[0].clone(), expected)],
+            &format!("{case:?} after {probed:?}"),
         );
         assert_eq!(offered.accepted.is_empty(), expected != Current, "{case:?}");
-        assert_eq!(
-            relay.offers(),
-            1,
+        assert!(
+            offered_once(&relay).await,
             "{case:?}: offered once, never again in the pass"
         );
     }
@@ -261,7 +296,7 @@ async fn every_answer_settles_its_cell_by_what_the_probe_proved() {
     pass.offer(&manager, &event, &dead, OfferMode::Heal, NEVER)
         .await;
     drop(pass);
-    assert_eq!(inbox_cells(&board), [(dead[0].clone(), Unconfirmed)]);
+    assert_cells(&board, &[(dead[0].clone(), Unconfirmed)], "a dead relay");
 }
 
 fn relay_answer(relay_url: &str) -> haven_core::relay::RelayFetchOutcome {
@@ -284,7 +319,10 @@ async fn a_replacement_settles_what_turns_on_the_promotion_only_after_it() {
     let event = inbox_list(&own, &["wss://inbox.example.com".to_owned()]);
     for superseded in [true, false] {
         let (serving, lacking) = (ScriptedRelay::start(), ScriptedRelay::start());
-        serving.on_publish(|_| Verdict::KeepSilently);
+        // No `OK` ever comes: its wait ends when it hangs up, which it does
+        // once the other relay's refusal has settled.
+        let (release, released) = tokio::sync::watch::channel(false);
+        serving.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::HangUp)));
         lacking.on_publish(|_| Verdict::Refuse("blocked: no".into()));
         let targets = urls(&[&serving, &lacking]);
         let board = OwnRelayBoard::default();
@@ -303,10 +341,6 @@ async fn a_replacement_settles_what_turns_on_the_promotion_only_after_it() {
                 }
             },
         );
-        let offered = pass
-            .offer(&manager, &event, &targets, OfferMode::Mint, NEVER)
-            .await;
-        assert!(offered.accepted.is_empty());
         let cells = |board: &OwnRelayBoard| {
             board
                 .snapshot()
@@ -316,6 +350,17 @@ async fn a_replacement_settles_what_turns_on_the_promotion_only_after_it() {
                 .map(|cell| cell.status)
                 .collect::<Vec<_>>()
         };
+        let offer = pass.offer(&manager, &event, &targets, OfferMode::Mint, HANG);
+        let refused = async {
+            until("the refusing relay's answer paints its cell", || {
+                cells(&board)[1] == Refused
+            })
+            .await;
+            until("the serving relay reads the offer", || serving.offers() > 0).await;
+            release.send(true).expect("the relay listens");
+        };
+        let (offered, ()) = tokio::join!(offer, refused);
+        assert!(offered.accepted.is_empty());
         assert_eq!(cells(&board), [Publishing, Refused]);
         pass.settle_rest(superseded);
         assert_eq!(
@@ -346,13 +391,7 @@ async fn a_pass_dropped_mid_offer_leaves_nothing_checking_or_publishing() {
             &targets,
         );
         pass.judge(&[relay_answer(&targets[0])], |_| Probed::Current);
-        let offer = pass.offer(
-            &manager,
-            &event,
-            &targets[..1],
-            OfferMode::Mint,
-            OFFER_ACK_TIMEOUT,
-        );
+        let offer = pass.offer(&manager, &event, &targets[..1], OfferMode::Mint, HANG);
         tokio::pin!(offer);
         while board.snapshot().key_package.cells[0].status != Publishing || held.offers() == 0 {
             tokio::select! {
@@ -363,13 +402,12 @@ async fn a_pass_dropped_mid_offer_leaves_nothing_checking_or_publishing() {
         }
     }
     let after = board.snapshot().key_package;
-    assert_eq!(
+    assert!(
         after
             .cells
             .iter()
             .map(|cell| (cell.relay_url.as_str(), cell.status))
-            .collect::<Vec<_>>(),
-        [(targets[0].as_str(), Unconfirmed)],
+            .eq([(targets[0].as_str(), Unconfirmed)]),
         "the unprobed relay is forgotten and the held one is never current",
     );
     assert!(after.checked_secs_ago.is_some());
@@ -398,9 +436,14 @@ async fn a_clock_refusal_is_reported_only_when_no_relay_accepted() {
             &targets,
         );
         let offered = pass
-            .offer(&manager, &event, &targets, OfferMode::Mint, NEVER)
+            .offer(&manager, &event, &targets, OfferMode::Mint, HANG)
             .await;
-        assert_eq!(offered.clock, expected, "{} relay(s)", targets.len());
+        assert_eq!(
+            offered.clock_rejected,
+            expected,
+            "{} relay(s)",
+            targets.len()
+        );
         assert_eq!(board.snapshot().key_package.cells[0].status, Refused);
     }
 }
@@ -435,29 +478,26 @@ async fn a_healed_relay_reads_current_at_the_next_pass_and_is_sent_nothing() {
             if pass_number == 0 { Missing } else { Current },
             "pass {pass_number}"
         );
-        pass.offer(
-            &manager,
-            &list,
-            &lacking,
-            OfferMode::Heal,
-            OFFER_ACK_TIMEOUT,
-        )
-        .await;
+        pass.offer(&manager, &list, &lacking, OfferMode::Heal, HANG)
+            .await;
         drop(pass);
-        assert_eq!(inbox_cells(&board), [(configured[0].clone(), Current)]);
+        assert_cells(
+            &board,
+            &[(configured[0].clone(), Current)],
+            &format!("after pass {pass_number}"),
+        );
     }
     assert_eq!(
         relay.offers(),
         1,
         "the second pass sent the healthy relay nothing"
     );
-    assert_eq!(
+    assert!(
         relay
             .published()
             .iter()
             .map(Event::as_json)
-            .collect::<Vec<_>>(),
-        [list.as_json()],
+            .eq([list.as_json()]),
         "the relay keeps the very event the pass sent",
     );
 }
@@ -497,14 +537,8 @@ async fn a_pass_logs_no_relay_no_account_and_no_relay_prose() {
                 .collect::<Vec<_>>(),
             [Outdated, Missing]
         );
-        pass.offer(
-            &manager,
-            &list,
-            &configured,
-            OfferMode::Heal,
-            OFFER_ACK_TIMEOUT,
-        )
-        .await;
+        pass.offer(&manager, &list, &configured, OfferMode::Heal, HANG)
+            .await;
     })
     .await;
     assert_eq!(
@@ -527,7 +561,7 @@ async fn a_pass_logs_no_relay_no_account_and_no_relay_prose() {
     for needle in &ports {
         assert!(
             !rendered.contains(needle.as_str()),
-            "the board renders a relay: {rendered}"
+            "the board's own rendering names a relay"
         );
     }
 }
@@ -547,7 +581,7 @@ fn signed_at(keys: &Keys, kind: Kind, tags: Vec<Tag>, at: u64) -> Event {
     EventBuilder::new(kind, "")
         .tags(tags)
         .custom_created_at(Timestamp::from_secs(at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -557,10 +591,8 @@ fn signed_at(keys: &Keys, kind: Kind, tags: Vec<Tag>, at: u64) -> Event {
 /// relay) and for the `KeyPackage` (an older package in the tracked slot).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
-    use haven_core::nostr::mls::TrackedKeyPackage;
-    use haven_core::relay::maintenance::{
-        serves_tracked_package, KeyPackageLifetime, TrackedKpLifetime, KIND_MARMOT_KEY_PACKAGE,
-    };
+    use haven_core::nostr::mls::KeyPackageState;
+    use haven_core::relay::maintenance::{serves_tracked_package, KIND_MARMOT_KEY_PACKAGE};
     const SLOT: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
     let own = Keys::generate();
     let manager = RelayManager::new();
@@ -568,17 +600,12 @@ async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
     let slot = || vec![Tag::parse(["d", SLOT]).expect("a d tag")];
     let older_package = signed_at(&own, kp, slot(), 1_000);
     let tracked_package = signed_at(&own, kp, slot(), 2_000);
-    let tracked = TrackedKeyPackage {
-        slot: SLOT.to_owned(),
-        published: Some(tracked_package.clone()),
-        created_at: Some(tracked_package.created_at.as_secs()),
-        package: vec![1],
-        pending: None,
-        adopted: false,
-        replacement_owed: false,
-        consumed_but_held: false,
+    let tracked = KeyPackageState {
+        slot: Some(SLOT.to_owned()),
+        current: Some((tracked_package.id, tracked_package.created_at.as_secs())),
+        held: vec![tracked_package.id],
+        ..KeyPackageState::default()
     };
-    let lifetime = TrackedKpLifetime::Known(KeyPackageLifetime::new(0, u64::MAX));
 
     for kind in [OwnKind::InboxRelayList, OwnKind::KeyPackage] {
         let relay = ScriptedRelay::start();
@@ -595,7 +622,7 @@ async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
         relay.on_publish(move |_| Verdict::HoldThen(released.clone(), Box::new(Verdict::Keep)));
         let current = |mine: &[&Event]| {
             if kind == OwnKind::KeyPackage {
-                serves_tracked_package(mine, Some(&tracked), lifetime)
+                serves_tracked_package(mine, &own.public_key(), &tracked)
             } else {
                 names_configured_list(mine, &configured)
             }
@@ -618,17 +645,12 @@ async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
         });
         assert_eq!(kind_cells(&board, kind), [Outdated], "{kind:?}");
 
-        let offer = pass.offer(
-            &manager,
-            &offered,
-            &configured,
-            OfferMode::Heal,
-            OFFER_ACK_TIMEOUT,
-        );
+        let offer = pass.offer(&manager, &offered, &configured, OfferMode::Heal, HANG);
         let watch = async {
-            while !relay.published().iter().any(|event| event.id == offered.id) {
-                tokio::task::yield_now().await;
-            }
+            until("the relay reads the event", || {
+                relay.published().iter().any(|event| event.id == offered.id)
+            })
+            .await;
             assert_eq!(
                 kind_cells(&board, kind),
                 [Publishing],
@@ -639,7 +661,10 @@ async fn an_outdated_copy_reads_outdated_then_publishing_until_its_relays_ok() {
         let (sent, ()) = tokio::join!(offer, watch);
         drop(pass);
         assert_eq!(kind_cells(&board, kind), [Current], "{kind:?}");
-        assert_eq!(sent.accepted, configured, "{kind:?}");
+        assert!(
+            sent.accepted == configured,
+            "{kind:?}: the relay that acknowledged is not the one that took it",
+        );
     }
 }
 
@@ -668,30 +693,41 @@ async fn a_relay_that_never_ends_its_req_is_offered_and_reads_current_only_on_it
             board.generation(OwnKind::InboxRelayList),
             &configured,
         );
-        // Only the stalled relay's REQ can run into this bound.
-        let answers = manager
-            .fetch_events_per_relay_within(
-                Filter::new()
-                    .kind(Kind::InboxRelays)
-                    .author(own.public_key())
-                    .limit(4),
-                &configured,
-                NEVER,
-            )
-            .await
-            .expect("the per-relay read never fails as a whole");
-        assert!(answers[1].responded && !answers[1].drained, "premise");
+        // Each relay is asked alone: one's answer always comes, the other's
+        // never ends.
+        let mut answers = Vec::new();
+        for (relay, bound) in configured.iter().zip([HANG, NEVER]) {
+            answers.extend(
+                manager
+                    .fetch_events_per_relay_within(
+                        Filter::new()
+                            .kind(Kind::InboxRelays)
+                            .author(own.public_key())
+                            .limit(4),
+                        std::slice::from_ref(relay),
+                        bound,
+                    )
+                    .await
+                    .expect("the per-relay read never fails as a whole"),
+            );
+        }
+        assert!(answers[0].drained, "premise: the serving relay answered");
+        assert!(
+            answers[1].responded && !answers[1].drained,
+            "premise: the stalled relay took the REQ and never ended it"
+        );
         let verdicts = pass.judge(&answers, |answer| {
             probe_verdict(answer, &own.public_key(), Kind::InboxRelays, &|mine| {
                 names_configured_list(mine, &configured)
             })
         });
-        assert_eq!(
-            inbox_cells(&board),
-            [
+        assert_cells(
+            &board,
+            &[
                 (configured[0].clone(), Current),
-                (configured[1].clone(), NoAnswer)
-            ]
+                (configured[1].clone(), NoAnswer),
+            ],
+            "judged",
         );
 
         let snapshot = RelayListSnapshot {
@@ -712,20 +748,23 @@ async fn a_relay_that_never_ends_its_req_is_offered_and_reads_current_only_on_it
         let RelayListDecision::Republish { targets } = decide_relay_list(&snapshot) else {
             panic!("a relay not proven current is a target");
         };
-        assert_eq!(targets, [answers[1].relay_url.clone()], "{answer:?}");
-        pass.offer(&manager, &list, &targets, OfferMode::Heal, NEVER)
+        assert!(
+            targets == [answers[1].relay_url.clone()],
+            "{answer:?}: the targets are not the stalled relay alone",
+        );
+        pass.offer(&manager, &list, &targets, OfferMode::Heal, answer.ack())
             .await;
         drop(pass);
 
-        assert_eq!(
-            inbox_cells(&board),
-            [
+        assert_cells(
+            &board,
+            &[
                 (configured[0].clone(), Current),
-                (configured[1].clone(), expected)
+                (configured[1].clone(), expected),
             ],
-            "{answer:?}"
+            &format!("{answer:?}"),
         );
-        assert_eq!(stalled.offers(), 1, "{answer:?}");
+        assert!(offered_once(&stalled).await, "{answer:?}");
         assert_eq!(
             served.offers(),
             0,

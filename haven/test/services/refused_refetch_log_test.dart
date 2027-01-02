@@ -4,9 +4,11 @@ library;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/mock_relay_service.dart';
 
@@ -31,6 +33,8 @@ class _ThrowingRelayManager implements RelayManagerFfi {
   Future<CatchupResultFfi> runRefusedRefetch({
     required CircleManagerFfi circle,
     required BigInt maxDurationSecs,
+    required bool foreground,
+    BackgroundSendsFfi? background,
   }) async => throw _planted;
 
   @override
@@ -50,6 +54,7 @@ void main() {
   test('a refetch whose circle manager fails logs its type alone', () async {
     final logs = LogCapture.install();
     final service = CatchupService(
+      gate: fakeSendsGate(),
       relayService: MockRelayService(),
       circleManagerFactory: () async => throw _planted,
       ownPubkeyHex: () async => 'pk',
@@ -69,7 +74,11 @@ void main() {
       _ThrowingRelayManager(),
     );
 
-    final result = await relay.runRefusedRefetch(circle: _FakeCircleManager());
+    final result = await relay.runRefusedRefetch(
+      circle: _FakeCircleManager(),
+      inFront: neverInFront,
+      background: unreadBackgroundSends,
+    );
 
     expect(result.eventsApplied, 0);
     logs

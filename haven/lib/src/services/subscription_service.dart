@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/utils/log_alias.dart';
@@ -116,6 +117,26 @@ abstract class SubscriptionService {
   /// resumed. Never throws.
   Future<void> claimForeground();
 
+  /// Tells the session that the app has left its user, in the call itself:
+  /// no hold of it begins as the foreground's from here, and none that begins
+  /// sends anything until a later call gives a word of its own. For the first
+  /// synchronous run of every pause, whatever the pause does next. Never
+  /// while a burst runs: it ends that burst's sends. Never throws; does
+  /// nothing with no session, and a start in flight tells its own session
+  /// once it is up.
+  void leaveFront();
+
+  /// Whether only an open ([resumeAfterBackground]) brings the session back
+  /// to the user: it reads paused or in a burst, a settle or a pause asked of
+  /// this service has not returned ([endsInFlight]), or its state cannot be
+  /// read. A claim ([claimForeground]) undoes none of those, and is enough
+  /// for any other session; with none held, the start claims. Never throws.
+  bool get needsForegroundOpen;
+
+  /// The settles and pauses asked of this service that have not returned yet,
+  /// as one future, or `null` when there are none. Completes with no error.
+  Future<void>? get endsInFlight;
+
   /// Waits for a start in flight to end, then [claimForeground]s: after it,
   /// the session is in the foreground lifecycle if it is going to be. For a
   /// caller that asks the core for a foreground drive and would otherwise be
@@ -151,15 +172,27 @@ abstract class SubscriptionService {
   ///
   /// [budget] is how long the burst's drives have, from now: no drive the
   /// burst makes begins a relay call it would not have the room to finish.
+  /// [sends] is what the burst may send, read right before the call; `null`,
+  /// or one that does not permit it, begins no change of a circle.
   ///
   /// No session — none installed, or one that has stopped — answers
   /// [BurstOpenFfi.noSession], typed, and opens nothing.
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget);
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  });
+
+  /// The burst's maintenance, for after its location pass: the `KeyPackage`
+  /// and the stored sends, in what is left of the burst. [sends] is read anew
+  /// for this call; `null`, or one that does not permit it, does nothing, as
+  /// does a session that is not in a burst. Never throws.
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends});
 
   /// Starts a session directly into a background burst (decision 190), for a
   /// burst that finds no session: subscribed, making no commit, claiming no
   /// foreground. The caller then waits out its backlog and pauses it as it
-  /// does any burst. [budget] is as [openBackgroundBurstWithin]'s.
+  /// does any burst. [budget] and [sends] are as
+  /// [openBackgroundBurstWithin]'s.
   ///
   /// THROWS on failure, as a burst open does; a stop ends it as it ends a
   /// [start] ([SubscriptionStartEnded]).
@@ -167,6 +200,7 @@ abstract class SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   });
 
   /// Waits for every endpoint the current burst opened to finish its stored
@@ -192,7 +226,13 @@ abstract class SubscriptionService {
   /// let the process suspend with a commit still between SEND and OK — the
   /// engine's own wait is bounded by the traffic it is settling, not by a
   /// clock. Pinned by `test/lints/commit_critical_no_timeout_test.dart`.
-  Future<void> settleBeforePause();
+  ///
+  /// The engine is told, as the call is made, whether the app is in front
+  /// and, away from it, what may be sent. A burst ending itself names in
+  /// [burst] the word it was opened with, `null` included: told of another,
+  /// it sends nothing more. Every other caller names none, and the word is
+  /// read for the call.
+  Future<void> settleBeforePause({BackgroundSendsRead? burst});
 
   /// Closes the burst: drops every standing REQ and disconnects the engine's
   /// sockets, leaving the session alive and re-openable by the next burst.
@@ -205,7 +245,9 @@ abstract class SubscriptionService {
   /// 13), which is a roster fork rather than a lost sample. A `.timeout(` here
   /// does not even cancel that future. Pinned by
   /// `test/lints/commit_critical_no_timeout_test.dart`.
-  Future<void> pauseSubscriptions();
+  ///
+  /// [burst] is as [settleBeforePause]'s.
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst});
 
   /// Subscribes the running session to ONE additional circle incrementally
   /// (delta only), without re-anchoring any other circle's subscription. Used
@@ -292,6 +334,7 @@ class LiveEventRouter {
     required this.onInvitationReceived,
     required this.onStatus,
     this.onClockRejected,
+    this.onChangeNewlyAccepted,
   });
 
   /// The circle service, read at each use (invitation processing, resolving
@@ -341,6 +384,10 @@ class LiveEventRouter {
   /// What a live drive's relays blamed on this device's clock: the clock
   /// check's evidence, as a bridge driver entry's outcome carries it.
   final void Function(DeviceClockComplaintFfi complaint)? onClockRejected;
+
+  /// A relay took a change of this device's: what ends an earlier
+  /// [onClockRejected], as a bridge driver entry's `changeNewlyAccepted` does.
+  final void Function()? onChangeNewlyAccepted;
 
   /// Per-process log-alias handle for a `nostr_group_id` (Security Rule 15 —
   /// even the pseudonymous `nostr_group_id` may not reach a log, full or
@@ -436,9 +483,7 @@ class LiveEventRouter {
       try {
         onGroupUpdated(moved);
       } on Object catch (e) {
-        debugPrint(
-          '[Subscription] circle refresh failed: ${e.runtimeType}',
-        );
+        debugPrint('[Subscription] circle refresh failed: ${e.runtimeType}');
       }
     }
     return moved;
@@ -570,12 +615,14 @@ class LiveEventRouter {
     // Neither a session reason nor a circle's (it never carries one): it
     // says nothing about the connection.
     final clock = event.clockRejected;
-    if (clock != null) {
-      try {
+    try {
+      if (clock != null) {
         onClockRejected?.call(clock);
-      } on Object catch (e) {
-        debugPrint('[Subscription] clock callback failed: ${e.runtimeType}');
+      } else if (event.changeNewlyAccepted) {
+        onChangeNewlyAccepted?.call();
       }
+    } on Object catch (e) {
+      debugPrint('[Subscription] clock callback failed: ${e.runtimeType}');
     }
     final reason = event.statusReason;
     if (reason == null) return;

@@ -75,7 +75,7 @@
 /// re-dialled by the session instead. The PUBLISH pool
 /// (`RelayManager`, `publish_relay_options()`) does not: keepalives off,
 /// `reconnect(false)`, `sleep_when_idle(true)` with a 10 s idle timeout, so
-/// its socket closes ~60–70 s after the last send and an outage leaves it
+/// its socket closes 10–70 s after the last send and an outage leaves it
 /// `Terminated` with no retry loop to bring it back. Nothing recovers it
 /// except the next publish re-driving `add_relays_and_connect`, and a
 /// LOCATION gets exactly ONE bounded attempt to do that
@@ -204,7 +204,7 @@ import 'package:haven/src/pages/map_shell.dart';
 import 'package:haven/src/providers/circles_provider.dart'
     show circlesProvider, selectedCircleIdProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/key_package_provider.dart'
     show keyPackagePublisherProvider;
 import 'package:haven/src/providers/live_sync_provider.dart'
@@ -225,13 +225,9 @@ import 'package:haven/src/providers/service_providers.dart'
         relayServiceProvider,
         subscriptionServiceProvider;
 import 'package:haven/src/rust/api.dart'
-    show
-        LocationPublishFfi,
-        MemberKeyPackageFfi,
-        RelayManagerFfi;
+    show LocationPublishFfi, MemberKeyPackageFfi, RelayManagerFfi;
 import 'package:haven/src/services/circle_change_driver.dart'
     show CircleChangeDriver;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/network_change_reconnector.dart'
     show NetworkChangeReconnector;
@@ -370,7 +366,7 @@ const String kBacklogMissedMarker = '[b9] BACKLOG_MISSED';
 ///
 /// This is the liveness half of the receive verdict above, and it exists
 /// because the publish pool is the thing the power work changed: it sends no
-/// keepalive, sleeps ~60–70 s after its last send, and never reconnects on
+/// keepalive, sleeps 10–70 s after its last send, and never reconnects on
 /// its own (`reconnect(false)`). Alice's app has held that pool since the
 /// startup KeyPackage publish and has not used it since, so this publish is
 /// the first thing to ask a socket the blackout left `Terminated` to come
@@ -712,7 +708,8 @@ void main() {
       expect(
         aliceIdentity,
         isNotNull,
-        reason: 'identityProvider resolved to null after '
+        reason:
+            'identityProvider resolved to null after '
             'preSeedIdentityAndSkipOnboarding — MapShell gates its whole '
             'startup (including _startLiveSync) on it, so there would be no '
             'receive plane to disconnect.',
@@ -763,25 +760,19 @@ void main() {
           peerKps.add(kp);
         }
         await settleLiveSession(tester, container);
-        creation = await withFreshSecret(
-          () => container
-              .read(identityNotifierProvider.notifier)
-              .getSecretBytes(),
-          // Publishes both gift-wrapped Welcomes and requires every relay ack:
-          // an invitee whose Welcome never landed never joins. See
-          // `createCircleDelivered`'s doc.
-          (aliceSecret) => createCircleDelivered(
-            manager: manager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: peerKps,
-            name: 'B9 Network Reconnect Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            // Synthetic peers advertise no inbox relays, so the admin's own
-            // relay is the Welcome-delivery fallback (production admin flow).
-            scenario: 'b9',
-          ),
+        // Publishes both gift-wrapped Welcomes and requires every relay ack:
+        // an invitee whose Welcome never landed never joins. See
+        // `createCircleDelivered`'s doc.
+        creation = await createCircleDelivered(
+          manager: manager,
+          relayManager: relayManager,
+          members: peerKps,
+          name: 'B9 Network Reconnect Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          // Synthetic peers advertise no inbox relays, so the admin's own
+          // relay is the Welcome-delivery fallback (production admin flow).
+          scenario: 'b9',
         );
       } finally {
         await relayManager.shutdown();
@@ -796,8 +787,10 @@ void main() {
       // scoped to the selection and would otherwise never observe Bob at all.
       container.invalidate(circlesProvider);
       await container.read(circlesProvider.future);
-      container.read(selectedCircleIdProvider.notifier).state =
-          creation.circle.mlsGroupId.toList();
+      container.read(selectedCircleIdProvider.notifier).state = creation
+          .circle
+          .mlsGroupId
+          .toList();
 
       // Give the debounced LiveSyncResubscriber time to re-anchor the engine
       // onto the new circle's `#h` before the baseline publish.
@@ -849,27 +842,25 @@ void main() {
 
       var bobBaselineOk = false;
       var carolBaselineOk = false;
-      await _pumpUntilAsync(
-        tester,
-        () async {
-          bobBaselineOk = bobBaselineOk ||
-              _hasCoords(
-                container,
-                senderPubkeyHex: bob.pubkeyHex,
-                latitude: bobFakeLatitude,
-                longitude: bobFakeLongitude,
-              );
-          carolBaselineOk = carolBaselineOk ||
-              _hasCoords(
-                container,
-                senderPubkeyHex: carol.pubkeyHex,
-                latitude: carolFakeLatitude,
-                longitude: carolFakeLongitude,
-              );
-          return bobBaselineOk && carolBaselineOk;
-        },
-        timeout: _baselineReceiveTimeout,
-      );
+      await _pumpUntilAsync(tester, () async {
+        bobBaselineOk =
+            bobBaselineOk ||
+            _hasCoords(
+              container,
+              senderPubkeyHex: bob.pubkeyHex,
+              latitude: bobFakeLatitude,
+              longitude: bobFakeLongitude,
+            );
+        carolBaselineOk =
+            carolBaselineOk ||
+            _hasCoords(
+              container,
+              senderPubkeyHex: carol.pubkeyHex,
+              latitude: carolFakeLatitude,
+              longitude: carolFakeLongitude,
+            );
+        return bobBaselineOk && carolBaselineOk;
+      }, timeout: _baselineReceiveTimeout);
       if (bobBaselineOk && carolBaselineOk) {
         debugPrint(
           '$kBaselineReceivedMarker '
@@ -1254,14 +1245,15 @@ void main() {
         // and prove nothing about waking a pool that went idle).
         try {
           // The production driver: seal, then its one send.
-          final driver = container.read(relayServiceProvider)
-              as CircleChangeDriver;
+          final relayService = container.read(relayServiceProvider);
+          final driver = relayService as CircleChangeDriver;
           final seal = await driver.sealLocation(
             circle: manager,
             mlsGroupId: creation.circle.mlsGroupId,
             latitude: _postLatitude,
             longitude: _postLongitude,
-            foreground: true,
+            inFront: () => true,
+            sendsEpoch: await relayService.backgroundSendsEpoch(),
           );
           final sealed = seal.sealed;
           if (sealed == null) {
@@ -1273,10 +1265,7 @@ void main() {
               'about the socket',
             );
           } else {
-            final answer = await driver.publishLocation(
-              circle: manager,
-              sealed: sealed,
-            );
+            final answer = await driver.publishLocation(sealed: sealed);
             if (answer != LocationPublishFfi.accepted) {
               debugPrint('$kPublishAfterIdleDeadMarker reason=unacked');
               failures.add(

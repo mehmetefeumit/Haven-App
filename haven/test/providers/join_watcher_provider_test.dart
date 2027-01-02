@@ -20,6 +20,7 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../mocks/mock_relay_service.dart';
 
 /// Records catch-up sweeps issued through it.
@@ -30,6 +31,7 @@ class _RecordingRelay extends MockRelayService {
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async {
     calls++;
@@ -50,6 +52,7 @@ void main() {
       () async {
         final relay = _RecordingRelay();
         final catchup = CatchupService(
+          gate: fakeSendsGate(),
           relayService: relay,
           circleManagerFactory: () async => _FakeCircleManager(),
           ownPubkeyHex: () async => 'own_pubkey',

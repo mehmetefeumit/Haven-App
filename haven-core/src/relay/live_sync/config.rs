@@ -3,13 +3,9 @@
 //!
 //! Most are reasoned defaults. A few carry LATENCY figures from M11's P-15
 //! propagation probe (2026-07-11), and those are **HISTORICAL**: the two suites
-//! that produced them — `tests/settle_window_tuning_test.rs` and
-//! `tests/settle_window_real_relay_test.rs` — are `DELETED-WITH-SUBJECT`
-//! tombstones under Dark Matter (DM-5a), so nothing in this tree reproduces
-//! them and no CI lane re-measures them. This header said "not yet empirically
-//! measured" while the body below said "measured 2026-07-11"; both readings
-//! were wrong, and the honest one is that the numbers were real when taken and
-//! have had no instrument behind them since.
+//! that produced them are DELETED, so nothing in this tree reproduces them and
+//! no CI lane re-measures them. The numbers were real when taken and have had
+//! no instrument behind them since.
 
 /// Capacity of the internal `LiveSyncEvent` broadcast bus.
 ///
@@ -28,7 +24,7 @@ pub const BUS_CAP: usize = 8192;
 /// Sized to absorb a burst while a slow `SQLCipher` decrypt runs; on overflow
 /// the receiver's `try_send` drops the DELIVERY (never blocking the pool) and
 /// holds the dropped `kind:445`'s circle at its `created_at`, so the next REQ
-/// asks for it again.
+/// asks for it again (tracker T-757).
 ///
 /// That hold-back is what makes the cap a THROTTLE rather than a discard, and
 /// it is not optional. A cursor advance is anchored on the subscription's own
@@ -61,53 +57,21 @@ pub const STORED_REPLAY_BYTE_CAP: usize = 8 * 1024 * 1024;
 /// the channel is sized generously.
 pub const POOL_NOTIF_CAP: usize = 8192;
 
-/// How long (seconds) a settle window stays open after our commit is staged,
-/// collecting same-epoch competitor commits before the caller runs convergence.
+/// How long (seconds) a background burst keeps its sockets open after the last
+/// commit activity (`session::BURST_SETTLE_WINDOW`), so the convergence
+/// traffic a commit provokes lands on an open socket.
 ///
-/// Chosen above typical relay propagation (< 2 s) and below the membership
-/// commit latency budget, and shorter than the group `since` buffer.
-///
-/// FORK-SAFETY, not merely latency. For CONCURRENT COMMITTERS (regime 2 — e.g.
-/// two admins staging same-epoch commits) the window is a CORRECTNESS
-/// prerequisite. If one admin's window closes empty while a peer's concurrent
-/// commit is still in flight, that admin eager-merges its own commit through
-/// [`crate::circle::CircleManager::converge_commit`]'s empty-competitor leg;
-/// `merge_pending_commit` writes NO epoch snapshot, so MDK's native
-/// `is_better_candidate` rollback can never fire on the peer commit that arrives
-/// later, and the two `N+1` branches fork PERMANENTLY — a twin with the same
-/// epoch number and member set but a different exporter secret, so cross-decrypt
-/// fails. Only when the window COLLECTS the competitor and feeds it to
-/// `converge_commit` do the admins converge (the loser adopts the winner). The
-/// window MUST therefore be `>= 2x` the p99 commit propagation — the framing in
-/// `docs/M11_ROLLOUT.md` §7/§H2, NOT the earlier "latency optimization" wording,
-/// is correct.
-///
-/// **All of the above is PRE-DARK-MATTER and no longer describes this
-/// constant.** Haven's own commit settle window is deleted: the engine owns
-/// convergence, Haven installs `settlement_quiescence_ms = 0`
-/// (`crate::nostr::mls::manager::session_convergence_policy`, which explains
-/// why), `converge_commit` is gone with it, and both tests this paragraph used
-/// to cite —
-/// `rev1_or_m11_two_admin_window_miss_forks_but_in_window_converges` and
-/// `no_pending_observers_converge_on_sibling_commits_via_native_rollback` — no
-/// longer exist. Deterministic `CommitOrderingKey` branch selection plus durable
-/// out-of-order buffering replaced the window, and the surviving convergence
-/// proof is
-/// `live_sync_two_engine_converge_e2e::two_engines_converge_over_one_relay_via_the_engine_loop`.
-/// What `8 s` bounds TODAY is a background burst's socket lifetime after the last
-/// commit activity — `session::BURST_SETTLE_WINDOW`, fed to
-/// `settle_before_pause_with` — so the reasoning to re-derive it from is burst
-/// liveness, not fork safety. Rewriting that derivation is a separate change;
-/// this note exists so nobody reads the paragraphs above as current.
+/// Sized from burst liveness: above typical relay propagation (< 2 s) and
+/// shorter than the group `since` buffer. Convergence does not rest on it: MDK
+/// settles a group's branches on its own clock, by deterministic
+/// `CommitOrderingKey` selection over a durable out-of-order buffer
+/// (`live_sync_two_engine_converge_e2e::two_engines_converge_over_one_relay_via_the_engine_loop`).
 ///
 /// # HISTORICAL propagation figures (P-15 / A6) — why `8` was defensible
 ///
-/// **Both instruments below are gone.** `tests/settle_window_tuning_test.rs` and
-/// `tests/settle_window_real_relay_test.rs` are `DELETED-WITH-SUBJECT`
-/// tombstones (Dark Matter, DM-5a) — 13- and 23-line headers, no probe, no
-/// assertions. Nothing in this tree reproduces the percentiles below and no CI
-/// lane re-measures them, so they are a record of a run on 2026-07-11 and not a
-/// property this repo still checks. They are kept because they are the only
+/// **Both instruments below are DELETED.** Nothing in this tree reproduces the
+/// percentiles below and no CI lane re-measures them, so they are a record of a
+/// run on 2026-07-11 and not a property this repo still checks. They are kept because they are the only
 /// evidence the value was ever sized against a relay; do not restate them
 /// anywhere as current.
 ///
@@ -128,7 +92,7 @@ pub const POOL_NOTIF_CAP: usize = 8192;
 /// framing but NOT wide-area RTT or relay fan-out under load. Those terms only
 /// widen p99, and the margin absorbs them generously: a congested `+1 s` RTT gives
 /// `2x p99 ~= 2.2 s` (~3.6x under the `8 s` window); a severe `+2 s` gives
-/// `2x p99 ~= 4.2 s`, still satisfying the fork-safety inequality `window > 2x p99`
+/// `2x p99 ~= 4.2 s`, still inside `window > 2x p99`
 /// (`8 s` vs `4.2 s`, ~1.9x margin). So `8 s` held its `>= 2x` margin over
 /// realistic propagation while staying below the ~10 s window ceiling that keeps
 /// window + publish + converge within a responsive add/remove (~<= 12 s). Do NOT
@@ -144,10 +108,10 @@ pub const COMMIT_SETTLE_WINDOW_SECS: u64 = 8;
 /// Upper bound (seconds) on a single engine relay control-plane op before the
 /// engine gives up on a wedged pool call.
 ///
-/// Covers `subscribe_with_id_to`, `unsubscribe_all`, and `client.shutdown`.
+/// Covers `subscribe`, `unsubscribe_all`, and `client.shutdown`.
 /// Mirrors the engine's publish timeout magnitude (10 s) and is 2x the 5 s
-/// transport `CONNECTION_TIMEOUT`. These ops are local in nostr-sdk 0.44 (a
-/// non-blocking channel `try_send` + an in-memory lock update), so a legitimate
+/// transport `CONNECTION_TIMEOUT`. These ops are local in nostr-sdk 0.45 (a
+/// message queued on the relay's channel + an in-memory lock update), so a legitimate
 /// call completes in << 1 s; 10 s is pure headroom that never trips a working
 /// relay while bounding a true internal wedge. Defense-in-depth + consistency
 /// with the publish timeout; REVISIT UPWARD only if the SDK is upgraded to a
@@ -157,18 +121,16 @@ pub const RELAY_LIFECYCLE_OP_TIMEOUT_SECS: u64 = 10;
 /// Handshake grace (seconds) after `connect()` and before a REQ.
 ///
 /// The engine waits this long for relay WebSocket handshakes to finish AFTER
-/// [`nostr_sdk::Client::connect`] (which only *spawns* per-relay connect tasks
+/// `nostr_sdk::Client::connect` (which only *spawns* per-relay connect tasks
 /// and returns immediately) and BEFORE issuing a REQ: a start for each REQ's
 /// own relays alone, a re-open for both pools, one circle's REQ for its pool.
 ///
 /// `connect()` is fire-and-forget, so a REQ sent right after can hit a relay
 /// still mid-handshake: it lands in the subscribe `Output.failed` set while the
 /// call still returns `Ok`, or is only queued and the relay left out of the
-/// REQ's coverage. This is a BOUNDED WAIT on the pool's `wait_for_connection`
-/// (each relay's own, for a start), which RETURNS EARLY as soon as the relays
-/// connect. It bounds a wait, NEVER the subscribe call itself — a bound on
-/// the `verify_subscriptions` cold subscribe previously regressed engine start
-/// (run b7dba45) — so it cannot reintroduce that regression.
+/// REQ's coverage. This is a BOUNDED WAIT on each relay's own
+/// `wait_for_connection` (the client's would dial first), which RETURNS EARLY
+/// as soon as the relays connect. It bounds a wait, NEVER the subscribe call itself.
 ///
 /// Sized to the transport `CONNECTION_TIMEOUT` (5 s, `relay::manager`): enough
 /// for a cold WebSocket handshake on a slow CI emulator. On the happy path
@@ -179,8 +141,8 @@ pub const SUBSCRIBE_CONNECT_WAIT_SECS: u64 = 5;
 /// [`super::LiveSyncCore`]'s bucket subscribe.
 ///
 /// When a subscribe returns an EMPTY `Output.success` set (every relay in the
-/// bucket dropped the REQ mid-handshake), the engine waits this long — again via
-/// [`nostr_sdk::Client::wait_for_connection`], which returns early once connected
+/// bucket dropped the REQ mid-handshake), the engine waits this long — again on
+/// each relay's own `wait_for_connection`, which returns early once connected
 /// — for the sockets to finish before re-issuing the REQ. Shorter than
 /// [`SUBSCRIBE_CONNECT_WAIT_SECS`] because that initial wait already absorbed the
 /// bulk of a cold handshake; a retry only needs to cover the tail.
@@ -209,8 +171,8 @@ const _: () = assert!(SUBSCRIBE_MAX_ATTEMPTS >= 1);
 /// per-circle gate + run the network-free MDK converge (sub-second), so 3 s is
 /// ample headroom while keeping logout/teardown/session-replace snappy. On
 /// timeout `stop` proceeds: an escaped task's writes are fork-safe — the single
-/// process-global `SessionManager` (`tokio::sync::Mutex<AccountDeviceSession>`,
-/// Rule 14) serializes all MLS writes into one epoch lineage (a raced late
+/// process-global `SessionHost` (its one `tokio::sync::Mutex` over the engine
+/// runtime, Rule 14) serializes all MLS writes into one epoch lineage (a raced late
 /// converge degrades to `RolledBack`/retryable, never a fork). Kept below
 /// `COMMIT_SETTLE_WINDOW_SECS` so a (precluded) missed interrupt degrades to a
 /// 3 s wait, never the full window.
@@ -218,20 +180,6 @@ pub const STOP_DRAIN_TIMEOUT_SECS: u64 = 3;
 
 /// The drain must not itself outlast the settle window it interrupts.
 const _: () = assert!(STOP_DRAIN_TIMEOUT_SECS < COMMIT_SETTLE_WINDOW_SECS);
-
-/// Extra grace (seconds) after a settle window's deadline before it is pruned,
-/// so a competitor arriving slightly late is not lost to an eager prune.
-pub const SETTLE_WINDOW_TTL_SECS: i64 = 30;
-
-/// Upper bound on competitor commits retained per settle window.
-///
-/// A memory-safety guard against a relay/peer flooding forged competitors; it
-/// is **not** a correctness mechanism (convergence re-validates every retained
-/// commit through MDK). Retention is by MIP-03 order key (smallest kept), not
-/// arrival order, so two members observing the same competitor set retain the
-/// same subset and therefore agree on the winner — see
-/// [`super::settle::CommitSettleBuffer`].
-pub const MAX_SETTLE_COMMITS: usize = 16;
 
 /// Minimum supervisor reconnect backoff (seconds).
 pub const BACKOFF_MIN_SECS: u64 = 1;
@@ -274,7 +222,7 @@ const _: () = assert!(BACKOFF_JITTER_FRACTION_BP < 10_000);
 /// First wait (seconds) before the session re-dials an ended live relay.
 ///
 /// One more of it is added for every two dials that failed since the relay
-/// last connected: nostr-relay-pool 0.44.3's `DEFAULT_RETRY_INTERVAL` and
+/// last connected: the relay pool's own `DEFAULT_RETRY_INTERVAL` and
 /// step, which these pools no longer run (`session::live_relay_options`).
 /// The pool counted failures over a relay object's whole life, so a relay
 /// that has connected since its failures is dialled sooner here.
@@ -361,10 +309,9 @@ pub const SUB_ID_PREFIX_BYTES: usize = 8;
 ///
 /// HISTORICAL context (I-P4-1): a host-local `strfry` answered a group REQ's
 /// `EOSE` in ~100 ms when the P-15 probe was run on 2026-07-11, so this bound is
-/// expected never to bind on a healthy relay. That probe lived in
-/// `tests/settle_window_real_relay_test.rs`, which is now a
-/// `DELETED-WITH-SUBJECT` tombstone (Dark Matter, DM-5a) — the figure is a
-/// record, not something the tree re-checks, and it is the SAME sample the
+/// expected never to bind on a healthy relay. That probe is DELETED — the
+/// figure is a record, not something the tree re-checks, and it is the SAME
+/// sample the
 /// [`COMMIT_SETTLE_WINDOW_SECS`] doc quotes rather than a second observation.
 pub const BURST_BACKLOG_WAIT_SECS: u64 = 5;
 

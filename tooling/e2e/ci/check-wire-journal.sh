@@ -1564,7 +1564,9 @@ readonly SENTINEL="HAVEN_WIRE_SENTINEL:selftest0001"
 
 # The kind-30443 tag set a Haven package really publishes (the same double
 # check-wire-correlation.sh judges VALUES on; the Rust half is
-# `build_key_package_event_has_marmot_tag_set_and_no_encoding_or_relays`). An
+# haven-core/src/relay/maintenance/key_package.rs's
+# `a_minted_key_package_lists_the_pinned_proposals_and_every_required_component`
+# and `kp_event_has_no_client_or_encoding_tag`). An
 # unfaithful test double is how a self-test comes to prove something other than
 # what it claims: a fixture carrying invented tag names would pass the
 # allow-list only because the allow-list had been written from the same

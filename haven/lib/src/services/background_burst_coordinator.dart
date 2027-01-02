@@ -18,7 +18,8 @@
 /// 3. one GPS fix behind the access gate, then one publish per circle that is
 ///    due AND still eligible when the pass reaches it, CSPRNG-staggered so two
 ///    circles never share a whole-second `created_at`.
-/// 4. any DUE `KeyPackage` / relay-list maintenance, folded onto the warm
+/// 4. the session's own maintenance (`runBurstMaintenance()`: the `KeyPackage`
+///    and the stored sends), then a DUE relay list and the leaves on the warm
 ///    publish pool — by direct call, never a provider invalidation, and never
 ///    the subscription-health tick (a paused engine holds no REQ, so the tick
 ///    would inspect nothing).
@@ -139,6 +140,7 @@ import 'package:flutter/foundation.dart';
 import 'package:haven/src/constants/location.dart' show kOneShotLocationTimeout;
 import 'package:haven/src/rust/api.dart'
     show BacklogOutcomeFfi, BurstOpenFfi, LiveLifecycleFfi;
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart' show Circle;
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/subscription_service.dart';
@@ -163,20 +165,19 @@ const Duration kBurstWindowBudget = kOneShotLocationTimeout;
 
 /// [kBurstPublishBudget] in seconds, so the ceilings derived from it can be
 /// compile-time sums (`Duration.inSeconds` is not a const expression).
-const int kBurstPublishSecs = 32;
+const int kBurstPublishSecs = 10;
 
 /// Worst case for ONE circle's publish: `CONNECTION_TIMEOUT` (5 s) +
-/// `LOCATION_ACK_WINDOW` (5 s) of radio, then the one authenticated resend a
-/// relay that answered `auth-required:` is given when no relay took the fix
-/// (`AUTH_RETRY_MS` in `haven-core/src/relay/manager.rs`, 22 s: the connect,
-/// two `LOCATION_ACK_WINDOW`s and `AUTH_WAIT`) — Rust's `LOCATION_SEND_MS`.
+/// `LOCATION_ACK_WINDOW` (5 s) of radio — Rust's `LOCATION_SEND_MS`.
 ///
-/// The WHOLE ladder, not one attempt of it — `LOCATION_PUBLISH_ATTEMPTS` is
-/// exactly 1 (`haven-core/src/relay/manager.rs`), because the next tick
-/// supersedes a location that missed. The 3-attempt ≈49 s ladder
-/// ([kCommitLadderSecs]) belongs to the COMMIT path, and nothing on the
-/// publish pass takes it.
+/// One attempt is the whole of it: a location is asked of each relay once,
+/// because the next tick supersedes one that missed.
 const Duration kBurstPublishBudget = Duration(seconds: kBurstPublishSecs);
+
+/// Worst case for ONE attempt of a change (a commit, a proposal, a Welcome or
+/// a `KeyPackage`), in seconds: the connect and the answer of Rust's
+/// `CHANGE_BUDGET` (`haven-core/src/relay/runtime_transport.rs`).
+const int kBurstChangeSendSecs = 15;
 
 /// Mirror of `RELAY_LIFECYCLE_OP_TIMEOUT_SECS` in
 /// `haven-core/src/relay/live_sync/config.rs` — the engine's own bound on ONE
@@ -197,23 +198,25 @@ const int kPauseBoundedSteps = 4;
 /// follow-on commit quiesce a burst holds its sockets open for.
 const int kBurstSettleCapSecs = 18;
 
-/// The COMMIT publish ladder, in seconds: `MAX_PUBLISH_ATTEMPTS` (3) ×
+/// The relay manager's publish ladder, which a relay list's copies take, in
+/// seconds: `MAX_PUBLISH_ATTEMPTS` (3) ×
 /// (`CONNECTION_TIMEOUT` 5 s + `DEFAULT_TIMEOUT` 10 s) + 2 ×
 /// `PUBLISH_RETRY_BACKOFF` (2 s) in `haven-core/src/relay/manager.rs`.
 const int kCommitLadderSecs = 49;
 
 /// Mirror of the maintenance scheduler's `_loginPublishSettleTimeout`: how long
-/// a generation's first `KeyPackage` tick may wait for the login publish.
+/// a generation's first relay-list tick may wait for the login publish.
 const int kLoginPublishSettleSecs = 60;
 
 /// What a burst may spend beyond [burstBound] before a LATER tick treats it as
 /// stalled: its maintenance fold and its teardown at their worst case.
 ///
-/// * the fold — [kLoginPublishSettleSecs] for a first `KeyPackage` tick, then
-///   one [kCommitLadderSecs] each for the `KeyPackage`, the relay list and one
-///   leave;
+/// * the fold — [kLoginPublishSettleSecs] for a first relay-list tick, then
+///   one [kCommitLadderSecs] each for the relay list and one leave (the
+///   burst's own maintenance runs in what is left of [burstBound]);
 /// * the teardown — the settle ([kBurstSettleCapSecs]) and the pause's bounded
-///   prefix ([kPauseBoundedSteps] × [kRelayLifecycleOpSecs]); and
+///   prefix ([kPauseBoundedSteps] × [kRelayLifecycleOpSecs]), then the one
+///   change send its uncapped drain may wait out ([kBurstChangeSendSecs]); and
 /// * one adopted drive round of the drain, one more [kCommitLadderSecs].
 ///
 /// Crossing it proves nothing and cancels nothing: it only lets the next tick
@@ -222,9 +225,10 @@ const int kLoginPublishSettleSecs = 60;
 const Duration kBurstStallAllowance = Duration(
   seconds:
       kLoginPublishSettleSecs +
-      3 * kCommitLadderSecs +
+      2 * kCommitLadderSecs +
       kBurstSettleCapSecs +
       kPauseBoundedSteps * kRelayLifecycleOpSecs +
+      kBurstChangeSendSecs +
       kCommitLadderSecs,
 );
 
@@ -254,9 +258,9 @@ Duration burstStaggerSpread(int circles, PublishStagger stagger) {
 /// The maintenance fold and the teardown are outside both this sum and the
 /// elapsed time measured against it, because neither is boundable:
 ///
-/// * a due fold publishes through the COMMIT ladder (≈49 s per task) and a
-///   generation's first `KeyPackage` tick waits up to 60 s for the login
-///   publish to settle first;
+/// * a due relay-list fold publishes through a 49 s ladder, and a
+///   generation's first one waits up to 60 s for the login publish to settle
+///   first;
 /// * `pauseSubscriptions` ends in the engine's `wait_publishes_drained()`,
 ///   UNCAPPED by design — bounding it would let the process suspend with a
 ///   commit between SEND and OK (Security Rule 13).
@@ -337,26 +341,31 @@ abstract class BurstPublisher {
   /// Never throws.
   void recordBurstPublishSkipped(Iterable<Circle> circles);
 
-  /// Publishes [circle] at [fix], recording the outcome. Never throws.
-  Future<void> publishInBurst(Circle circle, BurstFix fix);
+  /// Publishes [circle] at [fix], recording the outcome. [sendsEpoch] is the
+  /// latch's token as the burst read it before its last consent check, `null`
+  /// when it could not be read then. Never throws.
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  });
 }
 
-/// The maintenance a burst may fold onto its warm publish pool.
+/// The maintenance a burst may fold onto its warm publish pool, beside the
+/// session's own ([SubscriptionService.runBurstMaintenance]), which keeps the
+/// `KeyPackage`.
 ///
-/// Deliberately only the two tasks that PUBLISH the user's own reachability
-/// (`KeyPackage`, relay list). The subscription-health tick is absent by
-/// construction: it probes the live subscription model, and a burst folds it
-/// in at the one moment there is nothing to probe.
+/// The subscription-health tick is absent by construction: it probes the live
+/// subscription model, and a burst folds it in at the one moment there is
+/// nothing to probe.
 abstract class BurstMaintenance {
-  /// Runs a `KeyPackage` maintenance tick if one is due at [now]. Never throws.
-  Future<void> runKeyPackageIfDue(DateTime now);
+  /// Runs a relay-list maintenance tick if one is due at [now], claiming no
+  /// foreground and reading [sends] before its call. Never throws.
+  Future<void> runRelayListIfDue(DateTime now, BackgroundSendsRead sends);
 
-  /// Runs a relay-list maintenance tick if one is due at [now]. Never throws.
-  Future<void> runRelayListIfDue(DateTime now);
-
-  /// Carries on every leave this device asked for, claiming no foreground.
-  /// Never throws.
-  Future<void> carryOnLeaves();
+  /// Carries on every leave this device asked for, claiming no foreground and
+  /// reading [sends] before each circle's call. Never throws.
+  Future<void> carryOnLeaves(BackgroundSendsRead sends);
 }
 
 /// How many further rounds of driver entries one teardown adopts after the
@@ -373,8 +382,9 @@ abstract class BurstMaintenance {
 /// work in flight — the runaway this cap stops, not a real backlog.
 const int _maxAdoptedRounds = 3;
 
-/// Starts a session directly into the burst asking for it.
-typedef BurstStart = Future<void> Function();
+/// Starts a session directly into the burst asking for it, told what that
+/// burst may send.
+typedef BurstStart = Future<void> Function(BackgroundSendsRead sends);
 
 /// The default `prepareStartIntoBurst`: no session may be started, so a burst
 /// that finds none publishes nothing.
@@ -436,6 +446,7 @@ class BackgroundBurstCoordinator implements BurstSink {
     required BurstPublisher publisher,
     required BurstMaintenance maintenance,
     required PublishStagger stagger,
+    required BackgroundSendsGate gate,
     required Future<void> Function() shutdownPublishPool,
     required bool Function() burstEnabled,
     required void Function(int consecutiveFailures) onOpenOutcome,
@@ -453,6 +464,7 @@ class BackgroundBurstCoordinator implements BurstSink {
       publisher: publisher,
       maintenance: maintenance,
       stagger: stagger,
+      gate: gate,
       shutdownPublishPool: shutdownPublishPool,
       burstEnabled: burstEnabled,
       onOpenOutcome: onOpenOutcome,
@@ -509,8 +521,10 @@ class BackgroundBurstCoordinator implements BurstSink {
         }).ignore();
       }
       _lane = _newLane(afterStrandedSeal: _strandedSeal != null);
-      debugPrint('[BackgroundBurst] stalled burst superseded: the next burst '
-          'runs on a fresh lane');
+      debugPrint(
+        '[BackgroundBurst] stalled burst superseded: the next burst '
+        'runs on a fresh lane',
+      );
     }
     if (firstReport) {
       // Constant text: no circle, key, relay or count (Rule 15).
@@ -531,6 +545,7 @@ class _BurstLane {
     required BurstPublisher publisher,
     required BurstMaintenance maintenance,
     required PublishStagger stagger,
+    required BackgroundSendsGate gate,
     required Future<void> Function() shutdownPublishPool,
     required bool Function() burstEnabled,
     required void Function(int consecutiveFailures) onOpenOutcome,
@@ -546,6 +561,7 @@ class _BurstLane {
        _publisher = publisher,
        _maintenance = maintenance,
        _stagger = stagger,
+       _gate = gate,
        _shutdownPublishPool = shutdownPublishPool,
        _burstEnabled = burstEnabled,
        _onOpenOutcome = onOpenOutcome,
@@ -561,6 +577,7 @@ class _BurstLane {
   final BurstPublisher _publisher;
   final BurstMaintenance _maintenance;
   final PublishStagger _stagger;
+  final BackgroundSendsGate _gate;
   final Future<void> Function() _shutdownPublishPool;
   final bool Function() _burstEnabled;
 
@@ -600,6 +617,11 @@ class _BurstLane {
   /// across a pause) and `_fullRestart` declines while paused, so the device
   /// receives nothing until the heal backstop's re-anchor gets to it.
   final bool Function() _foregrounded;
+
+  /// What the running burst's session was opened or started with, told again
+  /// at the burst's own settle and pause: another token than that one makes
+  /// them send nothing. `null` outside a burst, whose links read their own.
+  BackgroundSendsRead? _openedWith;
 
   /// Reports the receive plane after EVERY burst open: how many opens in a row
   /// have now failed, `0` when this one succeeded. Never throws.
@@ -721,6 +743,13 @@ class _BurstLane {
   /// back, or a later lane owns it.
   bool _handedOver() => _superseded || _foregrounded();
 
+  /// What one call of the running burst may send, read for that call, with
+  /// what is left of [budget] since [startedAt] as its window.
+  BackgroundSendsRead _sendsRead(Duration budget, DateTime startedAt) => () {
+    final left = budget - _now().difference(startedAt);
+    return _gate.read(window: left.isNegative ? Duration.zero : left);
+  };
+
   /// Whether this lane may still publish and fold: consent stands and no later
   /// lane owns the burst.
   bool _live() => !_superseded && _burstEnabled();
@@ -797,8 +826,10 @@ class _BurstLane {
       // stop arriving until the next re-anchor. The ticks are not lost: the
       // foreground publishes them directly, and the resume publishes at once.
       _due.clear();
-      debugPrint('[BackgroundBurst] queued burst dropped: the foreground owns '
-          'the engine');
+      debugPrint(
+        '[BackgroundBurst] queued burst dropped: the foreground owns '
+        'the engine',
+      );
       return;
     }
     if (!_burstEnabled()) {
@@ -835,14 +866,16 @@ class _BurstLane {
         if (receiveWithoutSession != null) {
           if (!await _receivedWithoutSession(receiveWithoutSession)) {
             _due.clear();
-            debugPrint('[BackgroundBurst] receive not completed: nothing '
-                'published');
+            debugPrint(
+              '[BackgroundBurst] receive not completed: nothing '
+              'published',
+            );
             return;
           }
         } else {
           switch (_engine.lifecycle()) {
             case LiveLifecycleFfi.noSession || LiveLifecycleFfi.stopped:
-              if (!await _startedIntoBurst(budget)) return;
+              if (!await _startedIntoBurst(budget, startedAt)) return;
               startedIntoBurst = true;
             case LiveLifecycleFfi.launched ||
                 LiveLifecycleFfi.foreground ||
@@ -868,13 +901,25 @@ class _BurstLane {
             // place as for a session found missing — within what the open
             // left of the one budget.
             if (!opened) {
-              switch (await _engine.openBackgroundBurstWithin(budget)) {
+              final sends = await _sendsRead(budget, startedAt)();
+              // Again, behind the wait: nothing is opened for a consent or
+              // an engine taken back during it.
+              if (_handedOver() || !_burstEnabled()) {
+                _due.clear();
+                return;
+              }
+              _openedWith = () async => sends;
+              switch (await _engine.openBackgroundBurstWithin(
+                budget,
+                sends: sends,
+              )) {
                 case BurstOpenFfi.opened:
                   break;
                 case BurstOpenFfi.noSession:
                   final left = budget - _now().difference(startedAt);
                   if (!await _startedIntoBurst(
                     left.isNegative ? Duration.zero : left,
+                    _now(),
                   )) {
                     return;
                   }
@@ -885,8 +930,10 @@ class _BurstLane {
           } on Object catch (e) {
             _openFailures++;
             // Rule 8: the type and a count. The FFI message is remote text.
-            debugPrint('[BackgroundBurst] open failed ($_openFailures in a '
-                'row): ${e.runtimeType}');
+            debugPrint(
+              '[BackgroundBurst] open failed ($_openFailures in a '
+              'row): ${e.runtimeType}',
+            );
           }
           _onOpenOutcome(_openFailures);
         }
@@ -898,8 +945,10 @@ class _BurstLane {
             // burst makes no promise about its epoch. Publish anyway — exactly
             // what the foreground does with a slow REQ, and the alternative is
             // a location gap for a relay problem.
-            debugPrint('[BackgroundBurst] backlog wait timed out — publishing '
-                'at the epoch we have');
+            debugPrint(
+              '[BackgroundBurst] backlog wait timed out — publishing '
+              'at the epoch we have',
+            );
           }
         }
         await _publishPass();
@@ -912,7 +961,7 @@ class _BurstLane {
         _receiving = false;
         _reportOverBudget(startedAt);
       }
-      if (_live()) await _foldMaintenance();
+      if (_live()) await _foldMaintenance(budget, startedAt);
     } finally {
       // Nested, because the flag must be cleared even when the teardown throws
       // — its handback and drive reads are caller-supplied closures.
@@ -946,8 +995,8 @@ class _BurstLane {
   /// open told to the health model unless the foreground or the consent took
   /// the burst back meanwhile, or the foreground took the engine back while
   /// it ran (its re-anchor, ordered behind this burst, takes the session).
-  Future<bool> _startedIntoBurst(Duration budget) async {
-    if (!await _startIntoBurst(budget)) {
+  Future<bool> _startedIntoBurst(Duration budget, DateTime startedAt) async {
+    if (!await _startIntoBurst(budget, startedAt)) {
       _due.clear();
       if (_handedOver() || !_burstEnabled()) return false;
       _openFailures++;
@@ -964,11 +1013,13 @@ class _BurstLane {
 
   /// Starts a session into this burst, if one may be started and the burst
   /// still owns the wake. Never throws.
-  Future<bool> _startIntoBurst(Duration budget) async {
+  Future<bool> _startIntoBurst(Duration budget, DateTime startedAt) async {
     try {
       final start = await _prepareStartIntoBurst(budget);
       if (start == null || _handedOver() || !_burstEnabled()) return false;
-      await start();
+      final sends = await _sendsRead(budget, startedAt)();
+      if (_handedOver() || !_burstEnabled()) return false;
+      await start(_openedWith = () async => sends);
       return true;
     } on Object catch (e) {
       // Rule 8: the type alone. The FFI message is remote text.
@@ -992,9 +1043,7 @@ class _BurstLane {
       // roster size — as is the bound, which is monotone in it. Either number
       // would put "how many circles this user is in" in the device log every
       // time a burst runs long.
-      debugPrint(
-        '[BackgroundBurst] burst over budget: ${elapsed.inSeconds}s',
-      );
+      debugPrint('[BackgroundBurst] burst over budget: ${elapsed.inSeconds}s');
     }
   }
 
@@ -1017,8 +1066,10 @@ class _BurstLane {
       final dropped = [for (final entry in _pendingCircles()) entry.circle];
       _due.clear();
       _publisher.recordBurstPublishSkipped(dropped);
-      debugPrint('[BackgroundBurst] a superseded burst is still sealing: '
-          'nothing published');
+      debugPrint(
+        '[BackgroundBurst] a superseded burst is still sealing: '
+        'nothing published',
+      );
       return;
     }
     BurstFix? fix;
@@ -1056,10 +1107,11 @@ class _BurstLane {
           // No gap before the burst's FIRST publish — freshness is not spent
           // on a separation nobody can observe — unless a superseded lane's
           // seal may have returned just before it.
-          await Future<void>.delayed(
-            _stagger.sampleGap(totalPublishes: total),
-          );
+          await Future<void>.delayed(_stagger.sampleGap(totalPublishes: total));
         }
+        // The latch's token BEFORE the consent, so a withdrawal in between
+        // stops the send.
+        final sendsEpoch = await _gate.readEpoch();
         // Consent is re-read immediately before the encrypt, not once per
         // pass: the previous publish and the stagger gap are each seconds
         // long, and a withdrawal inside either must stop the publish that
@@ -1082,7 +1134,11 @@ class _BurstLane {
         _encrypted.add(entry.key);
         _due.remove(entry.key);
         _gapBeforeFirstSeal = false;
-        final seal = _sealing = _publisher.publishInBurst(circle, fix);
+        final seal = _sealing = _publisher.publishInBurst(
+          circle,
+          fix,
+          sendsEpoch: sendsEpoch,
+        );
         try {
           await seal;
         } finally {
@@ -1113,37 +1169,41 @@ class _BurstLane {
     return pending;
   }
 
-  /// Folds the maintenance tasks that are DUE onto the burst's warm publish
-  /// pool, by direct call.
+  /// Runs the session's own maintenance in what is left of the burst, then
+  /// folds a DUE relay-list task and the leaves onto its warm publish pool, by
+  /// direct call.
   ///
   /// A provider invalidation would be the wrong mechanism here for the same
   /// reason `ref.watch` is: it schedules work for a rebuild that a paused app
   /// never performs.
   ///
-  /// Each link is guarded separately, for the reason [_closeBurst]'s are: the
-  /// two tasks are independent publishes of the user's own reachability, and a
-  /// `KeyPackage` relay that throws must not cost the relay list its fold —
-  /// which no one would see, because the next fold is 30 minutes away.
+  /// Each link is guarded separately, for the reason [_closeBurst]'s are: one
+  /// that throws must not cost the next its fold — which no one would see,
+  /// because the next relay-list fold is 30 minutes away.
   ///
   /// [_live] is re-read before each link: a lane superseded while one of them
   /// hung must not wake into the next and reopen publish sockets no teardown
   /// will close.
-  Future<void> _foldMaintenance() async {
-    final now = _now();
+  Future<void> _foldMaintenance(Duration budget, DateTime startedAt) async {
     try {
-      await _maintenance.runKeyPackageIfDue(now);
+      final sends = await _sendsRead(budget, startedAt)();
+      if (!_live()) return;
+      await _engine.runBurstMaintenance(sends: sends);
     } on Object catch (e) {
-      debugPrint('[BackgroundBurst] KeyPackage fold failed: ${e.runtimeType}');
+      debugPrint('[BackgroundBurst] maintenance failed: ${e.runtimeType}');
     }
     if (!_live()) return;
     try {
-      await _maintenance.runRelayListIfDue(now);
+      await _maintenance.runRelayListIfDue(
+        _now(),
+        _sendsRead(budget, startedAt),
+      );
     } on Object catch (e) {
       debugPrint('[BackgroundBurst] relay-list fold failed: ${e.runtimeType}');
     }
     if (!_live()) return;
     try {
-      await _maintenance.carryOnLeaves();
+      await _maintenance.carryOnLeaves(_sendsRead(budget, startedAt));
     } on Object catch (e) {
       debugPrint('[BackgroundBurst] leave carry-on failed: ${e.runtimeType}');
     }
@@ -1179,13 +1239,13 @@ class _BurstLane {
     try {
       if (_handedBack('settle')) return;
       try {
-        await _engine.settleBeforePause();
+        await _engine.settleBeforePause(burst: _openedWith);
       } on Object catch (e) {
         debugPrint('[BackgroundBurst] settle failed: ${e.runtimeType}');
       }
       if (_handedBack('pause')) return;
       try {
-        await _engine.pauseSubscriptions();
+        await _engine.pauseSubscriptions(burst: _openedWith);
       } on Object catch (e) {
         debugPrint('[BackgroundBurst] pause failed: ${e.runtimeType}');
       }
@@ -1200,6 +1260,7 @@ class _BurstLane {
       }
     } finally {
       _encrypted.clear();
+      _openedWith = null;
     }
   }
 
@@ -1207,13 +1268,17 @@ class _BurstLane {
   /// teardown stops before [link].
   bool _handedBack(String link) {
     if (_superseded) {
-      debugPrint('[BackgroundBurst] teardown stopped before the $link: the '
-          'engine belongs to a later burst');
+      debugPrint(
+        '[BackgroundBurst] teardown stopped before the $link: the '
+        'engine belongs to a later burst',
+      );
       return true;
     }
     if (!_foregrounded()) return false;
-    debugPrint('[BackgroundBurst] teardown stopped before the $link: the '
-        'foreground owns the engine now');
+    debugPrint(
+      '[BackgroundBurst] teardown stopped before the $link: the '
+      'foreground owns the engine now',
+    );
     return true;
   }
 
@@ -1254,8 +1319,10 @@ class _BurstLane {
         return;
       }
       if (commitCritical == null) return;
-      debugPrint('[BackgroundBurst] draining driver entries before the pool '
-          'shutdown');
+      debugPrint(
+        '[BackgroundBurst] draining driver entries before the pool '
+        'shutdown',
+      );
       try {
         await commitCritical;
       } on Object catch (e) {

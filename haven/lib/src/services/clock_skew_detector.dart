@@ -80,13 +80,35 @@ enum DeviceClockComplaint {
   unspecified,
 }
 
+/// What Haven sent when a relay judged this device's timestamp.
+///
+/// Each is judged by relays of its own, so an acceptance of one says nothing
+/// about a refusal of another.
+enum ClockedSend {
+  /// A location, sent to its circle's relays.
+  location,
+
+  /// A circle change, a leave or anything else a drive sends.
+  change,
+
+  /// The account's list of the relays that take its invitations.
+  inboxRelayList,
+
+  /// The account's list of the relays that hold its `KeyPackage`.
+  keyPackageRelayList,
+
+  /// The account's `KeyPackage`.
+  keyPackage,
+}
+
 /// Which signal, if any, is currently accusing the device clock.
 enum ClockSkewSignal {
   /// No evidence of clock skew.
   none,
 
-  /// No relay accepted a location, and at least one blamed the timestamp.
-  /// Location sharing is not working *right now*.
+  /// A relay blamed the timestamp of something Haven sent, and none has taken
+  /// one of that kind since: sharing, or being invited, is not working
+  /// *right now*.
   relayRejectedTimestamp,
 
   /// Independent, MLS-authenticated circle members consistently report times
@@ -104,6 +126,7 @@ class ClockSkewStatus {
     this.complaint,
     this.offsetSecs,
     this.corroboratingSources = 0,
+    this.withdrawn = false,
   });
 
   /// The all-clear.
@@ -125,6 +148,11 @@ class ClockSkewStatus {
   /// How many distinct MLS-authenticated members corroborated the peer signal.
   final int corroboratingSources;
 
+  /// No evidence is left only because what the last complaint was about is
+  /// gone ([ClockSkewDetector.withdrawComplaint]): nothing showed the clock to
+  /// be right.
+  final bool withdrawn;
+
   /// Whether the device clock is currently under suspicion.
   bool get isSkewed => signal != ClockSkewSignal.none;
 
@@ -134,11 +162,17 @@ class ClockSkewStatus {
       other.signal == signal &&
       other.complaint == complaint &&
       other.offsetSecs == offsetSecs &&
-      other.corroboratingSources == corroboratingSources;
+      other.corroboratingSources == corroboratingSources &&
+      other.withdrawn == withdrawn;
 
   @override
-  int get hashCode =>
-      Object.hash(signal, complaint, offsetSecs, corroboratingSources);
+  int get hashCode => Object.hash(
+    signal,
+    complaint,
+    offsetSecs,
+    corroboratingSources,
+    withdrawn,
+  );
 
   @override
   String toString() =>
@@ -170,7 +204,14 @@ class ClockSkewDetector {
   ///
   /// [now] is injectable so tests can drive the sample-expiry logic without
   /// sleeping.
-  ClockSkewDetector({DateTime Function() now = DateTime.now}) : _now = now;
+  ///
+  /// [onChangeRefused] hears each refusal of a [ClockedSend.change], whoever
+  /// recorded it.
+  ClockSkewDetector({
+    DateTime Function() now = DateTime.now,
+    void Function()? onChangeRefused,
+  }) : _now = now,
+       _onChangeRefused = onChangeRefused;
 
   /// Distinct MLS-authenticated members that must independently agree before
   /// the peer signal fires — whenever that many members are *available* to
@@ -199,11 +240,12 @@ class ClockSkewDetector {
   static const int maxTrackedSources = 64;
 
   final DateTime Function() _now;
+  final void Function()? _onChangeRefused;
   final Map<String, _PeerSample> _peerSamples = <String, _PeerSample>{};
   final StreamController<ClockSkewStatus> _changes =
       StreamController<ClockSkewStatus>.broadcast();
 
-  DeviceClockComplaint? _relayComplaint;
+  final Map<ClockedSend, DeviceClockComplaint> _relayComplaints = {};
   ClockSkewStatus _status = ClockSkewStatus.healthy;
 
   /// The current verdict.
@@ -218,57 +260,73 @@ class ClockSkewDetector {
   // -------------------------------------------------------------------------
 
   /// Records what the one send of a sealed location did, by variant: a send
-  /// a relay took clears the relay signal, and so does one every answering
-  /// relay refused for something other than its time (the relays judged the
-  /// event and blamed nothing about its clock); one no relay took with at
-  /// least one blaming its timestamp raises it in that direction; one no
-  /// relay was reached for, or that was not sent, says nothing either way.
+  /// a relay took clears a location's complaint; one no relay took with at
+  /// least one blaming its timestamp raises it in that direction. A refusal
+  /// for anything else judged no timestamp, and one no relay was reached for,
+  /// or that was not sent, says nothing either way.
   void recordLocationPublish(LocationPublishFfi publish) {
     switch (publish) {
-      case LocationPublishFfi.accepted || LocationPublishFfi.refused:
-        _setRelayComplaint(null);
+      case LocationPublishFfi.accepted:
+        recordRelayAccepted(ClockedSend.location);
       case LocationPublishFfi.clockAhead:
-        _setRelayComplaint(DeviceClockComplaint.ahead);
+        recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.ahead,
+        );
       case LocationPublishFfi.clockBehind:
-        _setRelayComplaint(DeviceClockComplaint.behind);
+        recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.behind,
+        );
       case LocationPublishFfi.clockUnspecified:
-        _setRelayComplaint(DeviceClockComplaint.unspecified);
-      case LocationPublishFfi.unreachable ||
+        recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.unspecified,
+        );
+      case LocationPublishFfi.refused ||
+          LocationPublishFfi.unreachable ||
           LocationPublishFfi.expired ||
-          LocationPublishFfi.superseded ||
-          LocationPublishFfi.ended ||
-          LocationPublishFfi.inFlight:
+          LocationPublishFfi.ended:
         break;
     }
   }
 
-  /// Records what a drive's relays blamed on this device's clock, by variant:
-  /// the core hands it over only when no relay took what the drive sent
-  /// (a seal's, a leave's, a change's, an ingest's or a resume's drives). A
-  /// drive that blamed nothing says nothing either way: it may have sent
-  /// nothing at all.
-  void recordDriveClockRejection(DeviceClockComplaintFfi complaint) {
-    _setRelayComplaint(switch (complaint) {
+  /// Records that a relay blamed this device's clock for refusing a [send].
+  /// The absence of one says nothing: nothing at all may have been sent.
+  void recordRelayRejection(
+    ClockedSend send,
+    DeviceClockComplaintFfi complaint,
+  ) {
+    _relayComplaints[send] = switch (complaint) {
       DeviceClockComplaintFfi.ahead => DeviceClockComplaint.ahead,
       DeviceClockComplaintFfi.behind => DeviceClockComplaint.behind,
       DeviceClockComplaintFfi.unspecified => DeviceClockComplaint.unspecified,
-    });
-  }
-
-  /// Records a change a relay acknowledged: a relay took this device's
-  /// timestamp, so the relay signal clears, as an answered location send
-  /// clears it — a clock that was fixed stops showing the banner even with
-  /// sharing off.
-  void recordDriveAccepted() => _setRelayComplaint(null);
-
-  void _setRelayComplaint(DeviceClockComplaint? complaint) {
-    if (_relayComplaint == complaint) {
-      _recompute();
-      return;
-    }
-    _relayComplaint = complaint;
+    };
+    if (send == ClockedSend.change) _onChangeRefused?.call();
     _recompute();
   }
+
+  /// Records that a relay took a [send] with this device's timestamp: it ends
+  /// that kind's complaint and no other's, since the relays that refused the
+  /// other kinds may refuse them still.
+  void recordRelayAccepted(ClockedSend send) {
+    _relayComplaints.remove(send);
+    _recompute();
+  }
+
+  /// Drops the complaint about a [send] whose subject is gone — the last
+  /// circle left, the location permission withdrawn, a list no longer
+  /// published or no longer naming the relay it was kept on — since nothing
+  /// sent later could end it. Where the subject is only changed, the next
+  /// refusal raises it again.
+  void withdrawComplaint(ClockedSend send) {
+    if (_relayComplaints.remove(send) != null) _recompute(withdrawn: true);
+  }
+
+  /// What the relays blamed on this device's clock when they last refused a
+  /// [send], while none has taken one since.
+  DeviceClockComplaint? complaintAbout(ClockedSend send) =>
+      _relayComplaints[send];
 
   // -------------------------------------------------------------------------
   // Signal 2 — corroborated peer timestamps (the *behind* direction).
@@ -334,7 +392,7 @@ class ClockSkewDetector {
   /// Forgets all accumulated evidence (identity deletion, sign-out, tests).
   void reset() {
     _peerSamples.clear();
-    _relayComplaint = null;
+    _relayComplaints.clear();
     _recompute();
   }
 
@@ -345,8 +403,11 @@ class ClockSkewDetector {
   // Verdict
   // -------------------------------------------------------------------------
 
-  void _recompute() {
-    final next = _evaluate();
+  void _recompute({bool withdrawn = false}) {
+    var next = _evaluate();
+    if (withdrawn && !next.isSkewed) {
+      next = const ClockSkewStatus(withdrawn: true);
+    }
     if (next == _status) return;
     _status = next;
     // log-scan-ok: signal/complaint are enum variant names, sources bucketed
@@ -359,10 +420,14 @@ class ClockSkewDetector {
   }
 
   ClockSkewStatus _evaluate() {
-    // The relay signal outranks the peer signal: it means location sharing is
-    // failing *right now*, whereas the peer signal means it is failing
+    // The relay signal outranks the peer signal: it means something Haven sent
+    // is failing *right now*, whereas the peer signal means it is failing
     // invisibly. Both are worth saying; the more urgent one wins the surface.
-    final relayComplaint = _relayComplaint;
+    // Of several complaints the first kind by [ClockedSend]'s order is shown.
+    final relayComplaint = ClockedSend.values
+        .map(complaintAbout)
+        .nonNulls
+        .firstOrNull;
     if (relayComplaint != null) {
       return ClockSkewStatus(
         signal: ClockSkewSignal.relayRejectedTimestamp,
@@ -410,8 +475,7 @@ class ClockSkewDetector {
     // `corroboratingSources == 1` and renders a hedged title and body that
     // name neither a culprit nor a loss. Anything that raises this signal on
     // one source without that branch is a user-visible false claim.
-    final soleSource =
-        liveSources == 1 && corroborating.length == 1;
+    final soleSource = liveSources == 1 && corroborating.length == 1;
     if (!soleSource && corroborating.length < minCorroboratingSources) {
       return ClockSkewStatus.healthy;
     }

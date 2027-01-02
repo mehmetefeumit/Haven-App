@@ -83,6 +83,7 @@ void main() {
       CircleService? circleServiceOverride,
       void Function(Circle circle)? onGroupUpdated,
       void Function(DeviceClockComplaintFfi complaint)? onClockRejected,
+      void Function()? onChangeNewlyAccepted,
     }) => LiveEventRouter(
       circleService: () => circleServiceOverride ?? circleService,
       circlesSnapshot: () async => circles,
@@ -98,6 +99,7 @@ void main() {
       onInvitationReceived: () => spy.invitationReceived++,
       onStatus: spy.statuses.add,
       onClockRejected: onClockRejected,
+      onChangeNewlyAccepted: onChangeNewlyAccepted,
     );
 
     setUp(() {
@@ -117,6 +119,7 @@ void main() {
           senderPubkey: 'peer',
           content: '{}',
           eventCreatedAtSecs: 100,
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.ingested.length, 1);
@@ -131,6 +134,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
           senderPubkey: 'peer',
           content: 'not-a-location',
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.ingested, isEmpty);
@@ -144,6 +148,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(const [9, 9, 9]), // not joined
           senderPubkey: 'peer',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.ingested, isEmpty);
@@ -173,6 +178,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(planted),
           senderPubkey: 'peer',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.ingested, isEmpty);
@@ -194,6 +200,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(const [4, 5, 6]),
           senderPubkey: 'peer',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.ingested, hasLength(1), reason: 'the fix was dropped');
@@ -216,6 +223,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(const [4, 5, 6]),
           senderPubkey: 'peer',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.ingested, hasLength(1));
@@ -232,10 +240,27 @@ void main() {
           FfiRelayEvent(
             kind: FfiRelayEventKind.status,
             clockRejected: complaint,
+            changeNewlyAccepted: false,
           ),
         );
       }
       expect(heard, DeviceClockComplaintFfi.values);
+      expect(spy.statuses, isEmpty);
+    });
+
+    test('a change a relay took is told, once per event that says so, and '
+        'never as a session status', () async {
+      var taken = 0;
+      final router = buildRouter(onChangeNewlyAccepted: () => taken++);
+      for (final said in [true, false, true]) {
+        await router.handleEvent(
+          FfiRelayEvent(
+            kind: FfiRelayEventKind.status,
+            changeNewlyAccepted: said,
+          ),
+        );
+      }
+      expect(taken, 2);
       expect(spy.statuses, isEmpty);
     });
 
@@ -252,6 +277,7 @@ void main() {
           const FfiRelayEvent(
             kind: FfiRelayEventKind.status,
             clockRejected: DeviceClockComplaintFfi.ahead,
+            changeNewlyAccepted: false,
           ),
         ),
         completes,
@@ -271,6 +297,7 @@ void main() {
         FfiRelayEvent(
           kind: FfiRelayEventKind.groupUpdate,
           nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.reconciled.length, 1);
@@ -283,6 +310,7 @@ void main() {
         const FfiRelayEvent(
           kind: FfiRelayEventKind.welcome,
           giftWrapJson: '{"kind":1059}',
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.secretFetches, 1);
@@ -319,6 +347,7 @@ void main() {
         const FfiRelayEvent(
           kind: FfiRelayEventKind.welcome,
           giftWrapJson: '{"kind":1059}',
+          changeNewlyAccepted: false,
         ),
       );
       expect(circleService.methodCalls, ['processGiftWrappedInvitation']);
@@ -329,6 +358,7 @@ void main() {
         const FfiRelayEvent(
           kind: FfiRelayEventKind.welcome,
           giftWrapJson: '{"kind":1059}',
+          changeNewlyAccepted: false,
         ),
       );
       // The router copies the (non-zero, 32×7) secret into a Uint8List, passes
@@ -347,6 +377,7 @@ void main() {
         const FfiRelayEvent(
           kind: FfiRelayEventKind.welcome,
           giftWrapJson: '{"kind":1059}',
+          changeNewlyAccepted: false,
         ),
       );
       final ref = circleService.processGiftWrappedInvitationSecretRef;
@@ -363,6 +394,7 @@ void main() {
         const FfiRelayEvent(
           kind: FfiRelayEventKind.status,
           statusReason: FfiSyncStatusReason.connected,
+          changeNewlyAccepted: false,
         ),
       );
       expect(spy.statuses, [FfiSyncStatusReason.connected]);
@@ -384,6 +416,7 @@ void main() {
     FfiRelayEvent wedge(List<int> nostrGroupId) => FfiRelayEvent(
       kind: FfiRelayEventKind.status,
       unrecoverableNostrGroupId: Uint8List.fromList(nostrGroupId),
+      changeNewlyAccepted: false,
     );
 
     test('the first unrecoverable nudge refreshes the circle', () async {
@@ -479,6 +512,7 @@ void main() {
             nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
             senderPubkey: 'peer',
             content: '{}',
+            changeNewlyAccepted: false,
           ),
         ),
         completes,

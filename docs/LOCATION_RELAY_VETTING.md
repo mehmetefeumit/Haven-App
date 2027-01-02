@@ -42,13 +42,10 @@ kind-445 older than 30 days.
   circle, it is inert — and inert silently: the members' fixes simply never
   arrive.
 * **Criterion (c) on write.** A relay that answers a kind-445 `auth-required:`
-  is sent the same event once more on a connection authenticated as the sender's
-  identity (owner decision D1c, Security Rule 13). It would then take the
-  write, but it would learn which identity sends into that circle's routing id,
-  when, and from which address — the linkage every other Haven-chosen relay is
-  denied — and each send would cost a second connection. So the pool admits no
-  such relay: the resend exists for circles another client made and relays a
-  user named, never as a reason to accept a gated relay here.
+  takes nothing from Haven: Haven never sends an event on an authenticated
+  connection, which would tell the relay which identity writes to that circle's
+  routing id (owner-directed 2026-12-19, Security Rule 13). Such a relay is dead
+  for every circle on it, so the pool admits none.
 * **L2 — a location-shaped kind-445 from a fresh key.** Every location goes out
   under a key generated for that one event (Security Rule 2), so a relay that
   refuses unknown authors refuses every Haven send. The read-back is the point:

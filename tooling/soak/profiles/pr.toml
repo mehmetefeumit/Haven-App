@@ -3,19 +3,18 @@
 # Four scenarios over one location relay, and one account relay that carries
 # every device's inbox and key package apart from it (O7 grades the split on
 # every PR); no profile relay. The set is pinned here rather than left to a run:
-# S01's single-relay outage alone carries the pool's own 123-second reconnect
-# ladder, and any S17 arm starts at the 684-second delivery-silence window.
+# S01's single-relay outage alone may wait out the product's own re-dial, and any S17 arm starts at the 684-second delivery-silence window.
 #
 # `run_budget_secs` is the work — the ARMS and the background nemesis phase the
 # driver walks before them, both priced at the product's own worst-case
-# constants by `tests/budget.rs`. It is a CEILING, not an expectation: a healthy
-# run measures about seventy seconds, because a bound is only paid when
-# something fails to happen. The four scenarios cost about 261 s of bound and
-# the background schedule about 1 070 s (one graded round per scheduled probe
+# constants by `tests/budget.rs`. It is a CEILING, not an expectation (what a
+# healthy run took is in docs/SOAK_LANE.md): a bound is only paid when
+# something fails to happen. The four scenarios cost about 216 s of bound and
+# the background schedule about 755 s (one graded round per scheduled probe
 # at the session's re-dial, one location sent into a fault, the read its
-# one read slot may make into a `REQ` fault, plus the teardown sweep), so
-# 1 380 s is the smallest whole minute that holds the priced run plus the
-# margin.
+# one read slot may make into a `REQ` fault, plus the teardown sweep), so the
+# priced run plus the margin is about 1 001 s. The budget above it is kept,
+# deliberately: it is one of three literals the lane's own caps are tied to.
 #
 # `deadline_secs` is the timeout the lane arms above it — the budget plus twice
 # the margin, as every profile here does — so a hung run is killed with time

@@ -31,7 +31,10 @@
 //! helpers compute `created_at = max(now, last_published_at + 1)`.
 
 use nostr::nips::nip01::Coordinate;
-use nostr::{nips::nip09::EventDeletionRequest, EventBuilder, EventId, Keys, Kind, Tag, Timestamp};
+use nostr::nips::nip09::EventDeletionRequest;
+use nostr::prelude::{
+    EventBuilder, EventId, FinalizeEvent, IntoEventBuilder, Keys, Kind, Tag, Timestamp,
+};
 
 use crate::circle::relay_prefs::RelayType;
 
@@ -120,7 +123,7 @@ pub(crate) fn dedup_key(url: &str) -> String {
 /// on the way in; this is the write that makes it public.
 fn refuse_undialable(urls: &[String]) -> PublisherResult<()> {
     let dialable = |url: &String| {
-        nostr::RelayUrl::parse(url).is_ok_and(|url| crate::relay::url_norm::may_dial(&url))
+        nostr::prelude::RelayUrl::parse(url).is_ok_and(|url| crate::relay::url_norm::may_dial(&url))
     };
     if urls.iter().all(dialable) {
         Ok(())
@@ -147,7 +150,7 @@ pub fn build_relay_list_event(
     relay_type: RelayType,
     urls: &[String],
     created_at: Option<i64>,
-) -> PublisherResult<nostr::Event> {
+) -> PublisherResult<nostr::prelude::Event> {
     refuse_undialable(urls)?;
     let tags: Vec<Tag> = urls
         .iter()
@@ -175,7 +178,7 @@ pub fn build_relay_list_event(
         builder = builder.custom_created_at(Timestamp::from_secs(ts));
     }
     builder
-        .sign_with_keys(keys)
+        .finalize(keys)
         .map_err(|e| PublisherError::Build(format!("sign: {e}")))
 }
 
@@ -200,7 +203,7 @@ pub fn build_nip65_relay_list_event(
     keys: &Keys,
     urls: &[String],
     created_at: Option<i64>,
-) -> PublisherResult<nostr::Event> {
+) -> PublisherResult<nostr::prelude::Event> {
     refuse_undialable(urls)?;
     let tags: Vec<Tag> = urls
         .iter()
@@ -216,7 +219,7 @@ pub fn build_nip65_relay_list_event(
         builder = builder.custom_created_at(Timestamp::from_secs(ts));
     }
     builder
-        .sign_with_keys(keys)
+        .finalize(keys)
         .map_err(|e| PublisherError::Build(format!("sign: {e}")))
 }
 
@@ -238,7 +241,7 @@ pub fn build_unpublish_event(
     keys: &Keys,
     relay_type: RelayType,
     last_published_at: Option<i64>,
-) -> PublisherResult<nostr::Event> {
+) -> PublisherResult<nostr::prelude::Event> {
     let created_at_secs = superseding_created_at(last_published_at);
     let created_at_u = u64::try_from(created_at_secs).unwrap_or(0);
     // Fail closed — see the rationale in `build_relay_list_event`. An unpublish
@@ -251,7 +254,7 @@ pub fn build_unpublish_event(
     })?;
     EventBuilder::new(kind, "")
         .custom_created_at(Timestamp::from_secs(created_at_u))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .map_err(|e| PublisherError::Build(format!("sign: {e}")))
 }
 
@@ -298,8 +301,8 @@ pub fn build_nip09_deletion(
     keys: &Keys,
     event_id: EventId,
     kind: Kind,
-) -> PublisherResult<nostr::Event> {
-    sign_nip09_deletion(keys, event_id, kind, EventBuilder::delete)
+) -> PublisherResult<nostr::prelude::Event> {
+    sign_nip09_deletion(keys, event_id, kind, IntoEventBuilder::into_event_builder)
 }
 
 /// [`build_nip09_deletion`] of an event created at `deleted_created_at`, dated
@@ -323,10 +326,11 @@ pub fn build_nip09_deletion_of(
     event_id: EventId,
     kind: Kind,
     deleted_created_at: i64,
-) -> PublisherResult<nostr::Event> {
+) -> PublisherResult<nostr::prelude::Event> {
     let created_at = now_secs().max(deleted_created_at);
     sign_nip09_deletion(keys, event_id, kind, |request| {
-        EventBuilder::delete(request)
+        request
+            .into_event_builder()
             .custom_created_at(Timestamp::from_secs(u64::try_from(created_at).unwrap_or(0)))
     })
 }
@@ -345,11 +349,13 @@ pub(crate) fn build_nip09_deletion_before(
     event_id: EventId,
     kind: Kind,
     successor_created_at: u64,
-) -> PublisherResult<nostr::Event> {
+) -> PublisherResult<nostr::prelude::Event> {
     let now = u64::try_from(now_secs()).unwrap_or(0);
     let created_at = now.min(successor_created_at.saturating_sub(1));
     sign_nip09_deletion(keys, event_id, kind, |request| {
-        EventBuilder::delete(request).custom_created_at(Timestamp::from_secs(created_at))
+        request
+            .into_event_builder()
+            .custom_created_at(Timestamp::from_secs(created_at))
     })
 }
 
@@ -384,13 +390,13 @@ fn sign_nip09_deletion(
     event_id: EventId,
     kind: Kind,
     builder: impl FnOnce(EventDeletionRequest) -> EventBuilder,
-) -> PublisherResult<nostr::Event> {
+) -> PublisherResult<nostr::prelude::Event> {
     let coordinate = Coordinate::new(kind, keys.public_key());
     let request = EventDeletionRequest::new()
         .ids(vec![event_id])
         .coordinate(coordinate);
     builder(request)
-        .sign_with_keys(keys)
+        .finalize(keys)
         .map_err(|e| PublisherError::Build(format!("sign deletion: {e}")))
 }
 
@@ -398,7 +404,7 @@ fn sign_nip09_deletion(
 mod tests {
     use super::*;
     use crate::circle::default_relays;
-    use nostr::Kind;
+    use nostr::prelude::Kind;
 
     fn keys() -> Keys {
         Keys::generate()
@@ -508,15 +514,11 @@ mod tests {
         assert_eq!(event.kind, Kind::RelayList);
         assert_eq!(event.content, "");
         // NIP-65 uses `r` tags, NOT the `relay` form of 10050/10051.
-        let r_tags: Vec<&Tag> = event
-            .tags
-            .iter()
-            .filter(|t| {
-                let s = t.as_slice();
-                !s.is_empty() && s[0] == "r"
-            })
-            .collect();
-        assert_eq!(r_tags.len(), 2);
+        let r_tags = event.tags.iter().filter(|t| {
+            let s = t.as_slice();
+            !s.is_empty() && s[0] == "r"
+        });
+        assert_eq!(r_tags.count(), 2);
         assert!(!event.tags.iter().any(|t| {
             let s = t.as_slice();
             !s.is_empty() && s[0] == "relay"
@@ -635,8 +637,8 @@ mod tests {
     #[test]
     fn a_deletion_is_never_older_than_what_it_deletes() {
         let k = keys();
-        let dummy = nostr::EventBuilder::new(Kind::TextNote, "")
-            .sign_with_keys(&k)
+        let dummy = nostr::prelude::EventBuilder::new(Kind::TextNote, "")
+            .finalize(&k)
             .unwrap();
         // Far enough ahead that no stall of a loaded runner reaches it.
         let ahead = crate::util::unix_now_secs() + 60;
@@ -661,8 +663,8 @@ mod tests {
 
     fn deletion_at(recorded_at: i64) -> i64 {
         let k = keys();
-        let stale = nostr::EventBuilder::new(Kind::TextNote, "")
-            .sign_with_keys(&k)
+        let stale = nostr::prelude::EventBuilder::new(Kind::TextNote, "")
+            .finalize(&k)
             .unwrap();
         let deletion =
             build_nip09_deletion_of(&k, stale.id, Kind::InboxRelays, recorded_at).unwrap();
@@ -728,8 +730,8 @@ mod tests {
     #[test]
     fn build_nip09_references_id_and_address_coordinate() {
         let k = keys();
-        let dummy = nostr::EventBuilder::new(Kind::TextNote, "")
-            .sign_with_keys(&k)
+        let dummy = nostr::prelude::EventBuilder::new(Kind::TextNote, "")
+            .finalize(&k)
             .unwrap();
         let deletion = build_nip09_deletion(&k, dummy.id, Kind::InboxRelays).unwrap();
         assert_eq!(deletion.kind, Kind::EventDeletion);

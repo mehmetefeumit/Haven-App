@@ -2,7 +2,7 @@
 //! text frame each way, and can stand in for the relay's side of a NIP-77
 //! session.
 //!
-//! `nostr-relay-builder` has no switch to turn NIP-77 off, and serves every
+//! nostr-sdk's local relay has no switch to turn NIP-77 off, and serves every
 //! session it is asked; the shapes a real relay takes that it does not — a
 //! relay that refuses NIP-77 outright, one that refuses one session, one that
 //! never answers the opening message — are staged here, frame-accurately, on
@@ -239,7 +239,8 @@ impl NegWire {
         self.opened.load(Ordering::SeqCst)
     }
 
-    /// Withholds the relay's `EOSE` for every by-id REQ from here on.
+    /// Withholds the end of every by-id answer from here on: the `EOSE`, and
+    /// a `CLOSED` behind it.
     pub fn leave_by_id_answers_unfinished(&self) {
         self.edits
             .lock()
@@ -249,8 +250,8 @@ impl NegWire {
 
     /// Holds the relay's `EOSE` for the `n`-th by-id REQ from here on (from
     /// 1, across connections) until the returned switch is set `true`; the
-    /// connection's other frames pass meanwhile. Never set, that answer
-    /// never finishes.
+    /// connection's other frames pass meanwhile, but for a `CLOSED` behind
+    /// that `EOSE`, which is dropped. Never set, that answer never finishes.
     pub fn hold_by_id_answer_end(&self, n: usize) -> tokio::sync::watch::Sender<bool> {
         let (release, released) = tokio::sync::watch::channel(false);
         self.edits
@@ -310,11 +311,20 @@ fn note_by_id_ask(
     }
 }
 
-/// The switch this relay frame waits for, when it is the `EOSE` of a by-id
+/// Whether this relay frame ends an answer: its `EOSE`, or the `CLOSED`
+/// nostr-sdk's local relay sends after it once a REQ by id was served whole.
+fn ends_an_answer(frame: &[serde_json::Value]) -> bool {
+    matches!(
+        frame.first().and_then(|verb| verb.as_str()),
+        Some("EOSE" | "CLOSED")
+    )
+}
+
+/// The switch this relay frame waits for, when it ends the answer of a by-id
 /// REQ [`NegWire::hold_by_id_answer_end`] holds.
 fn held_end(edits: &Mutex<Edits>, text: &str) -> Option<tokio::sync::watch::Receiver<bool>> {
     let frame = serde_json::from_str::<Vec<serde_json::Value>>(text).ok()?;
-    if frame.first().and_then(|verb| verb.as_str()) != Some("EOSE") {
+    if !ends_an_answer(&frame) {
         return None;
     }
     let edits = edits.lock().unwrap_or_else(PoisonError::into_inner);
@@ -358,9 +368,9 @@ fn stand_in_for_the_relay(policy: &NegPolicy, frame: &[serde_json::Value]) -> St
     }
 }
 
-/// Whether this relay frame is an `EOSE` for a by-id REQ that [`Edits`]
+/// Whether this relay frame ends the answer of a by-id REQ that [`Edits`]
 /// leave unfinished.
-fn withheld_eose(
+fn withheld_end(
     edits: &Mutex<Edits>,
     by_id_subs: &Mutex<Vec<serde_json::Value>>,
     text: &str,
@@ -375,7 +385,7 @@ fn withheld_eose(
     let Ok(frame) = serde_json::from_str::<Vec<serde_json::Value>>(text) else {
         return false;
     };
-    frame.first().and_then(|verb| verb.as_str()) == Some("EOSE")
+    ends_an_answer(&frame)
         && frame.get(1).is_some_and(|sub| {
             by_id_subs
                 .lock()
@@ -430,10 +440,15 @@ async fn serve(
                 from = from_relay.next() => {
                     let Some(Ok(mut message)) = from else { break };
                     if let Message::Text(text) = &message {
-                        if withheld_eose(&edits, &unanswered, text.as_str()) {
+                        if withheld_end(&edits, &unanswered, text.as_str()) {
                             continue;
                         }
                         if let Some(mut released) = held_end(&edits, text.as_str()) {
+                            // What is held is the `EOSE`; a `CLOSED` behind
+                            // it would overtake it.
+                            if text.as_str().starts_with("[\"CLOSED\"") {
+                                continue;
+                            }
                             let (late, text) = (late_tx.clone(), text.to_string());
                             tokio::spawn(async move {
                                 if released.wait_for(|open| *open).await.is_ok() {

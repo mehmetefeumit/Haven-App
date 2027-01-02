@@ -25,7 +25,13 @@ class _Notice implements ChangeNoticeFfi {
 /// A manager whose notices come from [notices], in turn, and whose
 /// acknowledgements answer [acks], in turn.
 class _Manager implements CircleManagerFfi {
-  _Manager({required this.notices, this.acks = const [true]});
+  _Manager({
+    required this.notices,
+    this.acks = const [true],
+    this.ackThrows = false,
+  });
+
+  final bool ackThrows;
 
   final List<ChangeNoticeFfi> notices;
   final List<bool> acks;
@@ -33,12 +39,13 @@ class _Manager implements CircleManagerFfi {
   int reads = 0;
 
   @override
-  ChangeNoticeFfi changeNotice({required List<int> mlsGroupId}) =>
+  Future<ChangeNoticeFfi> changeNotice({required List<int> mlsGroupId}) async =>
       notices[(reads++).clamp(0, notices.length - 1)];
 
   @override
-  bool acknowledgeShownNotice({required ChangeNoticeFfi notice}) {
+  Future<bool> acknowledgeShownNotice({required ChangeNoticeFfi notice}) async {
     acknowledged.add(notice);
+    if (ackThrows) throw StateError('the store did not answer');
     return acks[(acknowledged.length - 1).clamp(0, acks.length - 1)];
   }
 
@@ -58,7 +65,11 @@ void main() {
   final first = ChangeNoteFfi.values.first;
 
   test('a notice not shown is not acknowledged', () async {
-    final manager = _Manager(notices: [_Notice([first])]);
+    final manager = _Manager(
+      notices: [
+        _Notice([first]),
+      ],
+    );
     final shown = <List<ChangeNoteFfi>>[];
 
     await ChangeNotices(manager: () async => manager).showAndAcknowledge(
@@ -104,22 +115,46 @@ void main() {
     expect(manager.acknowledged, [same(stale), same(fresh)]);
   });
 
-  test('a notice with no note shows nothing and acknowledges nothing',
-      () async {
-    final manager = _Manager(notices: [_Notice(const [])]);
+  test('an acknowledgement that fails ends the showing, and is not asked '
+      'again', () async {
+    final manager = _Manager(
+      notices: [
+        _Notice([first]),
+      ],
+      ackThrows: true,
+    );
     var showings = 0;
 
-    await ChangeNotices(manager: () async => manager).showAndAcknowledge(
-      group,
-      (_) async {
-        showings++;
-        return true;
-      },
+    await expectLater(
+      ChangeNotices(
+        manager: () async => manager,
+      ).showAndAcknowledge(group, (_) async => ++showings < 5),
+      throwsStateError,
     );
 
-    expect(showings, 0);
-    expect(manager.acknowledged, isEmpty);
+    expect(showings, 1);
+    expect(manager.acknowledged, hasLength(1));
+    expect(manager.reads, 1);
   });
+
+  test(
+    'a notice with no note shows nothing and acknowledges nothing',
+    () async {
+      final manager = _Manager(notices: [_Notice(const [])]);
+      var showings = 0;
+
+      await ChangeNotices(manager: () async => manager).showAndAcknowledge(
+        group,
+        (_) async {
+          showings++;
+          return true;
+        },
+      );
+
+      expect(showings, 0);
+      expect(manager.acknowledged, isEmpty);
+    },
+  );
 
   test('only the change card asks for a notice to be shown and '
       'acknowledged', () {
@@ -137,9 +172,12 @@ void main() {
         callers.add('${file.path}: showAndAcknowledge');
       }
     }
-    expect(callers, unorderedEquals([
-      'lib/src/services/change_notices.dart',
-      'lib/src/widgets/circles/change_notice_card.dart: showAndAcknowledge',
-    ]));
+    expect(
+      callers,
+      unorderedEquals([
+        'lib/src/services/change_notices.dart',
+        'lib/src/widgets/circles/change_notice_card.dart: showAndAcknowledge',
+      ]),
+    );
   });
 }

@@ -18,6 +18,7 @@
 //! `check_soak_lane_reachable.sh`: a crate test that parsed a workflow would
 //! duplicate a guard and split its ownership.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use haven_soak::nemesis::generator::{Generator, READ_FAULTS};
@@ -32,6 +33,160 @@ use haven_soak::scenarios::{registry, Scenario};
 /// of the WORLD's shape, not of the draw — which is what makes a budget
 /// derivable from a profile at all.
 const PRICING_SEED: u64 = 0x5eed;
+
+/// Every profile, from the narrowest that runs an arm up.
+const PR: &[ProfileName] = &[ProfileName::Pr, ProfileName::Nightly, ProfileName::Weekly];
+const NIGHTLY: &[ProfileName] = &[ProfileName::Nightly, ProfileName::Weekly];
+const WEEKLY: &[ProfileName] = &[ProfileName::Weekly];
+
+/// Every arm this rig offered when its port to the current engine began, and
+/// the profiles that ran it. Frozen: an arm leaves this list never, and moves
+/// profile only by a decision of its own.
+const ORIGINAL: [(&str, &str, &[ProfileName]); 72] = [
+    ("S01", "all-relay-outage", NIGHTLY),
+    ("S01", "rolling-outage", NIGHTLY),
+    ("S01", "single-relay-outage", PR),
+    ("S02", "commit-class-only", NIGHTLY),
+    ("S02", "partitioned-receiver", NIGHTLY),
+    ("S03", "lost-commit-strands", NIGHTLY),
+    ("S03", "lost-commit-unnamed", WEEKLY),
+    ("S04", "offline-across-commits", NIGHTLY),
+    ("S04", "offline-across-removal", NIGHTLY),
+    ("S04", "offline-past-retention", NIGHTLY),
+    ("S04", "offline-quiet", NIGHTLY),
+    ("S05", "confirm-err-is-not-a-failure", NIGHTLY),
+    ("S05", "kill-receive-auto-commit", WEEKLY),
+    ("S05", "kill-send-plane", NIGHTLY),
+    ("S05", "kill-sweep-eviction", NIGHTLY),
+    ("S05", "negative-gates-silent", NIGHTLY),
+    ("S06", "stuck-row-sweep", PR),
+    ("S08", "buried-on-a-relay-without-negentropy", NIGHTLY),
+    ("S08", "buried-past-the-cap", NIGHTLY),
+    ("S08", "unpacked-control", NIGHTLY),
+    ("S09", "member-commit-past-expiration-applied", NIGHTLY),
+    ("S09", "past-expiration-dropped-by-the-relay-pool", NIGHTLY),
+    ("S09", "rewrap-created-at-binding", NIGHTLY),
+    ("S09", "standing-adversary", NIGHTLY),
+    ("S10", "ten-circle-roster", NIGHTLY),
+    ("S11", "quiet-circle-resume", PR),
+    ("S12", "kp-expired-rejected", NIGHTLY),
+    ("S12", "kp-rotation-slot", NIGHTLY),
+    ("S13", "hydration-quarantine", PR),
+    ("S14", "race-anchor-exhausted", NIGHTLY),
+    ("S14", "race-no-restart", NIGHTLY),
+    ("S14", "race-restart-after-confirm", NIGHTLY),
+    ("S14", "race-restart-before-confirm", NIGHTLY),
+    ("S16", "member-future-header-flood", NIGHTLY),
+    ("S16", "outsider-flood", NIGHTLY),
+    ("S16", "pending-window-flood", NIGHTLY),
+    ("S16", "processed-ids-growth", NIGHTLY),
+    ("S17", "closed-prefixes", NIGHTLY),
+    ("S17", "full-intake", WEEKLY),
+    ("S17", "notice", NIGHTLY),
+    ("S18", "location-resumes-after-the-ack", NIGHTLY),
+    ("S18", "swallowed-ok-founding-welcome", NIGHTLY),
+    ("S18", "swallowed-ok-location-send", NIGHTLY),
+    ("S18", "swallowed-ok-peers-online-converge", NIGHTLY),
+    ("S18", "swallowed-ok-relay-update", NIGHTLY),
+    ("S19", "commit-gap", NIGHTLY),
+    ("S19", "cross-sub-eose", NIGHTLY),
+    ("S19", "duplicate-replay", NIGHTLY),
+    ("S19", "reordered-pages", NIGHTLY),
+    ("S20", "clamped-limit", NIGHTLY),
+    ("S20", "cold-first-connect", NIGHTLY),
+    ("S20", "future-dated-page", NIGHTLY),
+    ("S20", "healthy-drain", NIGHTLY),
+    ("S20", "refused-page", NIGHTLY),
+    ("S20", "same-second-pile-up", NIGHTLY),
+    ("S20", "same-second-pile-up-without-negentropy", NIGHTLY),
+    ("S21", "removal-delivered-commit", NIGHTLY),
+    ("S21", "removal-lag", NIGHTLY),
+    ("S21", "removal-withheld-commit", NIGHTLY),
+    ("S22", "oversized-commit", NIGHTLY),
+    ("S22", "oversized-removal-wedges-the-circle", NIGHTLY),
+    ("S22", "oversized-welcome", NIGHTLY),
+    ("S22", "refusal-is-relay-count-invariant", NIGHTLY),
+    ("S23", "chained-commit-backlog", NIGHTLY),
+    ("S24", "collided-circles-leave-apart", NIGHTLY),
+    ("S25", "dead-and-silent-relays", WEEKLY),
+    ("S26", "identity-planes-under-faults", NIGHTLY),
+    ("S27", "gated-inbox-welcome", WEEKLY),
+    ("S28", "invite-across-an-offline-member", WEEKLY),
+    ("S28", "invite-commit-unacknowledged", WEEKLY),
+    ("S28", "invite-welcome-refused", WEEKLY),
+    ("S29", "large-roster", WEEKLY),
+];
+
+/// The arms of [`ORIGINAL`] the crate does not run yet. An arm leaves this
+/// list in the change that registers it, and the list goes with its last arm.
+const UNPORTED: [(&str, &str); 66] = [
+    ("S02", "commit-class-only"),
+    ("S02", "partitioned-receiver"),
+    ("S03", "lost-commit-strands"),
+    ("S03", "lost-commit-unnamed"),
+    ("S04", "offline-across-commits"),
+    ("S04", "offline-across-removal"),
+    ("S04", "offline-past-retention"),
+    ("S04", "offline-quiet"),
+    ("S05", "confirm-err-is-not-a-failure"),
+    ("S05", "kill-receive-auto-commit"),
+    ("S05", "kill-send-plane"),
+    ("S05", "kill-sweep-eviction"),
+    ("S05", "negative-gates-silent"),
+    ("S08", "buried-on-a-relay-without-negentropy"),
+    ("S08", "buried-past-the-cap"),
+    ("S08", "unpacked-control"),
+    ("S09", "member-commit-past-expiration-applied"),
+    ("S09", "past-expiration-dropped-by-the-relay-pool"),
+    ("S09", "rewrap-created-at-binding"),
+    ("S09", "standing-adversary"),
+    ("S10", "ten-circle-roster"),
+    ("S12", "kp-expired-rejected"),
+    ("S12", "kp-rotation-slot"),
+    ("S14", "race-anchor-exhausted"),
+    ("S14", "race-no-restart"),
+    ("S14", "race-restart-after-confirm"),
+    ("S14", "race-restart-before-confirm"),
+    ("S16", "member-future-header-flood"),
+    ("S16", "outsider-flood"),
+    ("S16", "pending-window-flood"),
+    ("S16", "processed-ids-growth"),
+    ("S17", "closed-prefixes"),
+    ("S17", "full-intake"),
+    ("S17", "notice"),
+    ("S18", "location-resumes-after-the-ack"),
+    ("S18", "swallowed-ok-founding-welcome"),
+    ("S18", "swallowed-ok-location-send"),
+    ("S18", "swallowed-ok-peers-online-converge"),
+    ("S18", "swallowed-ok-relay-update"),
+    ("S19", "commit-gap"),
+    ("S19", "cross-sub-eose"),
+    ("S19", "duplicate-replay"),
+    ("S19", "reordered-pages"),
+    ("S20", "clamped-limit"),
+    ("S20", "cold-first-connect"),
+    ("S20", "future-dated-page"),
+    ("S20", "healthy-drain"),
+    ("S20", "refused-page"),
+    ("S20", "same-second-pile-up"),
+    ("S20", "same-second-pile-up-without-negentropy"),
+    ("S21", "removal-delivered-commit"),
+    ("S21", "removal-lag"),
+    ("S21", "removal-withheld-commit"),
+    ("S22", "oversized-commit"),
+    ("S22", "oversized-removal-wedges-the-circle"),
+    ("S22", "oversized-welcome"),
+    ("S22", "refusal-is-relay-count-invariant"),
+    ("S23", "chained-commit-backlog"),
+    ("S24", "collided-circles-leave-apart"),
+    ("S25", "dead-and-silent-relays"),
+    ("S26", "identity-planes-under-faults"),
+    ("S27", "gated-inbox-welcome"),
+    ("S28", "invite-across-an-offline-member"),
+    ("S28", "invite-commit-unacknowledged"),
+    ("S28", "invite-welcome-refused"),
+    ("S29", "large-roster"),
+];
 
 /// The profile's tick period, which the quiescence bound pays for its stability
 /// window.
@@ -261,6 +416,50 @@ fn every_arm_of_every_registered_scenario_runs_in_at_least_one_profile() {
     }
 }
 
+/// No arm is lost on the way to the current engine: each of the original ones
+/// is either registered or named as not ported yet, never both, and a
+/// registered one runs in exactly the profiles it ran in.
+#[test]
+fn every_original_arm_is_registered_or_named_unported_and_keeps_its_profiles() {
+    let registered: BTreeSet<(&str, &str)> = registry()
+        .iter()
+        .flat_map(|scenario| scenario.arms().iter().map(|arm| (scenario.id(), arm.label)))
+        .collect();
+    let unported: BTreeSet<(&str, &str)> = UNPORTED.into_iter().collect();
+    let original: BTreeSet<(&str, &str)> = ORIGINAL
+        .iter()
+        .map(|&(scenario, arm, _)| (scenario, arm))
+        .collect();
+    assert!(
+        original.len() == ORIGINAL.len() && unported.len() == UNPORTED.len(),
+        "a list names one arm twice"
+    );
+    assert!(
+        registered.is_disjoint(&unported),
+        "an arm the crate runs is still listed as unported"
+    );
+    assert!(
+        registered
+            .union(&unported)
+            .copied()
+            .collect::<BTreeSet<_>>()
+            == original,
+        "an original arm is neither registered nor listed as unported"
+    );
+    for (scenario, arm, profiles) in ORIGINAL {
+        for name in ProfileName::ALL {
+            let runs = ProfileSpec::embedded(name)
+                .expect("an embedded profile")
+                .arms(scenario)
+                .is_some_and(|labels| labels.iter().any(|label| label == arm));
+            assert!(
+                runs == (registered.contains(&(scenario, arm)) && profiles.contains(&name)),
+                "{scenario}/{arm} runs in a profile it did not, or not in one it did"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_profiles_escalate_rather_than_diverge() {
     // pr ⊆ nightly ⊆ weekly: a nightly red must never be something the PR lane
@@ -308,15 +507,17 @@ fn every_profile_names_an_arm_that_exists_and_no_scenario_twice() {
 
 #[test]
 fn a_bigger_profile_costs_more_than_a_smaller_one() {
-    // The sums are only meaningful if they move with the set: three profiles
-    // with the same total would mean the deadlines are not being derived from
-    // the arms at all.
+    // The sums are only meaningful if they move with what is run: three
+    // profiles with the same total would mean the price is not derived from the
+    // arms and the world at all. The whole run, because the nightly and the
+    // weekly can hold the same arms and then differ in their world alone.
     let pr = ProfileSpec::embedded(ProfileName::Pr).expect("pr");
     let nightly = ProfileSpec::embedded(ProfileName::Nightly).expect("nightly");
     let weekly = ProfileSpec::embedded(ProfileName::Weekly).expect("weekly");
-    assert!(summed(&nightly) > summed(&pr), "nightly runs strictly more");
+    let price = |spec: &ProfileSpec| summed(spec) + nemesis_cost(spec);
+    assert!(price(&nightly) > price(&pr), "nightly runs strictly more");
     assert!(
-        summed(&weekly) > summed(&nightly),
+        price(&weekly) > price(&nightly),
         "weekly runs strictly more"
     );
 }

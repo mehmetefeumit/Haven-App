@@ -132,6 +132,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
@@ -141,6 +142,7 @@ import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/jittered_scheduler.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/mls_session_handover.dart' show appIsVisible;
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -170,19 +172,21 @@ List<Circle> filterPublishEligibleCircles(List<Circle> circles) {
 /// deterministic sequence.
 final locationPublishJitterSamplerProvider =
     Provider<int Function(int nominalSecs)>((ref) {
-  final service = LocationEventService();
-  return (nominalSecs) {
-    try {
-      return service
-          .jitteredPublishIntervalSecs(nominalSecs: BigInt.from(nominalSecs))
-          .toInt();
-    } on Object catch (_) {
-      // Fall back to the nominal interval on any FFI error — location sharing
-      // must stay live rather than silently halting.
-      return nominalSecs;
-    }
-  };
-});
+      final service = LocationEventService();
+      return (nominalSecs) {
+        try {
+          return service
+              .jitteredPublishIntervalSecs(
+                nominalSecs: BigInt.from(nominalSecs),
+              )
+              .toInt();
+        } on Object catch (_) {
+          // Fall back to the nominal interval on any FFI error — location
+          // sharing must stay live rather than silently halting.
+          return nominalSecs;
+        }
+      };
+    });
 
 /// Ceiling on a single chained tick before the chain moves on without it.
 ///
@@ -463,14 +467,16 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
       for (final target in burst)
         sink.onTick(circleKey: target.key, circle: target.circle),
     ];
-    return Future.wait(handovers).then<void>((_) {}).timeout(
-      _publishLinkTimeout,
-      onTimeout: () => debugPrint(
-        '[LocationPublishScheduler] background burst exceeded '
-        '${_publishLinkTimeout.inSeconds}s — reported, not cancelled: the '
-        'burst still owns its own settle, pause and socket close',
-      ),
-    );
+    return Future.wait(handovers)
+        .then<void>((_) {})
+        .timeout(
+          _publishLinkTimeout,
+          onTimeout: () => debugPrint(
+            '[LocationPublishScheduler] background burst exceeded '
+            '${_publishLinkTimeout.inSeconds}s — reported, not cancelled: the '
+            'burst still owns its own settle, pause and socket close',
+          ),
+        );
   }
 
   /// Publishes [burst] in a CSPRNG permutation, holding each circle a sampled
@@ -502,10 +508,9 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
       // itself and not a hint of it.
       gaps[0] = stagger.sampleGap(totalPublishes: order.length);
     }
-    final fix = await _openWindowAttributed(
-      [for (final target in order) target.circle],
-      generation,
-    );
+    final fix = await _openWindowAttributed([
+      for (final target in order) target.circle,
+    ], generation);
     if (fix == null) return;
     for (var i = 0; i < order.length; i++) {
       if (!_isCurrent(generation) || !_active) return;
@@ -551,7 +556,12 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     final circle = _circles[circleKey];
     if (circle == null) return;
     _lastChainPublishAt = DateTime.now();
-    await _publishCircle(circle, generation, fix: fix).timeout(
+    await _publishCircle(
+      circle,
+      generation,
+      fix: fix,
+      readSendsEpoch: () => ref.read(backgroundSendsGateProvider).readEpoch(),
+    ).timeout(
       _publishLinkTimeout,
       onTimeout: () => debugPrint(
         '[LocationPublishScheduler] per-circle publish exceeded '
@@ -599,15 +609,27 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     Circle circle,
     int generation, {
     required BurstFix fix,
+    required Future<BigInt?> Function() readSendsEpoch,
   }) async {
-    if (!_isCurrent(generation) || !_active) return;
     try {
+      // The latch's token before the check, so an end of the background's
+      // sends landing after it stops this one. Named whatever the lifecycle
+      // reads: a tick can fire while the app is on screen and not resumed.
+      final epoch = await readSendsEpoch();
+      if (!_isCurrent(generation) || !_active) return;
+      // Off screen, only under the choice that lets this device
+      // share there, read after the token: an unreadable one is a no.
+      if (!appIsVisible() &&
+          (epoch == null || !ref.read(backgroundSharingProvider))) {
+        return;
+      }
       final service = ref.read(locationSharingServiceProvider);
       final outcome = await service.publishLocation(
         mlsGroupId: circle.mlsGroupId,
         nostrGroupId: circle.nostrGroupId,
         latitude: fix.latitude,
         longitude: fix.longitude,
+        sendsEpoch: epoch,
       );
       switch (outcome) {
         // A send no relay took delivered nothing: recorded, so the
@@ -620,13 +642,15 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
         case LocationPublishDeferred():
           debugPrint('[LocationPublishScheduler] send held by the core');
           _recordDeferredSend(circle);
-        // Another send of the same location is under way: nothing to say.
-        case LocationPublishInFlight():
+        // Ended with the background's sends: no fault, and nothing to retry.
+        case LocationPublishStopped():
           break;
       }
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] per-circle publish failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] per-circle publish failed: '
+        '${e.runtimeType}',
+      );
       _recordPublishOutcome(circle, acked: false);
     }
   }
@@ -641,8 +665,10 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
           .read(sharingHealthProvider.notifier)
           .recordPublishOutcome(sharingCircleKey(circle), acked: acked);
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] health record failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] health record failed: '
+        '${e.runtimeType}',
+      );
     }
   }
 
@@ -657,8 +683,10 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
           .read(sharingHealthProvider.notifier)
           .recordDeferredSend(sharingCircleKey(circle));
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] deferred record failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] deferred record failed: '
+        '${e.runtimeType}',
+      );
     }
   }
 
@@ -668,9 +696,9 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
   void startScheduling() {
     if (_disposed) return;
     _active = true;
-    ref.read(circlesProvider).whenData(
-          (circles) => _syncCircles(circles, _generation),
-        );
+    ref
+        .read(circlesProvider)
+        .whenData((circles) => _syncCircles(circles, _generation));
   }
 
   /// Pauses recurring publishing (app backgrounded) so the background isolate
@@ -731,8 +759,10 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
     try {
       return await _openPublishWindow(generation).timeout(_publishLinkTimeout);
     } on Object catch (e) {
-      debugPrint('[LocationPublishScheduler] burst publish window failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationPublishScheduler] burst publish window failed: '
+        '${e.runtimeType}',
+      );
       for (final circle in circles) {
         _recordPublishOutcome(circle, acked: false);
       }
@@ -749,8 +779,18 @@ class LocationPublishSchedulerNotifier extends Notifier<void>
   }
 
   @override
-  Future<void> publishInBurst(Circle circle, BurstFix fix) =>
-      _publishCircle(circle, _generation, fix: fix);
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  }) => _publishCircle(
+    circle,
+    _generation,
+    fix: fix,
+    // The burst's own reading, made before its consent check: one it could not
+    // make is no leave to read a newer one here.
+    readSendsEpoch: () async => sendsEpoch,
+  );
 
   // --- Test seams (mirror MaintenanceSchedulerNotifier) --------------------
 

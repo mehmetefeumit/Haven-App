@@ -26,15 +26,15 @@
 
 use std::time::Duration;
 
-use haven_core::circle::CircleManager;
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::storage::{
     delete_openmls_group_state_for_test, is_session_live, openmls_group_keys_for_test,
     OpenMlsGroupKey, StorageConfig,
 };
+use haven_core::relay::fanout::{LocationPublish, LocationSeal};
 
 use crate::oracle::vacuity::{ExpectationFloor, Observed};
-use crate::oracle::{Invariant, Reach, Recovery};
+use crate::oracle::{bounds, Invariant, Reach, Recovery};
 use crate::rig::{poll_until, DeviceTag, LogDrain, RigError, Step, TimelineSink};
 use crate::scenarios::{
     closing_pairs, grade_round, round, Absence, Arm, ArmOutcome, ScenarioWorld, WithheldAcks,
@@ -149,23 +149,37 @@ pub(crate) async fn run<T: TimelineSink, L: LogDrain>(
 
     // 2. That group, and only that group, is frozen for the life of the
     //    session.
-    let quarantined = world
-        .device(victim)?
-        .session()?
-        .quarantined_group_ids()
-        .await;
     let sibling_group = world.circle(sibling)?.mls_group_id().clone();
-    if quarantined.contains(victim_circle.mls_group_id()) && !quarantined.contains(&sibling_group) {
+    let scoped = world
+        .device(victim)?
+        .manager()?
+        .host()
+        .read_groups(|groups| {
+            let quarantined = groups.quarantined_group_ids();
+            quarantined.contains(victim_circle.mls_group_id())
+                && !quarantined.contains(&sibling_group)
+        });
+    if scoped {
         canaries += 1;
     }
 
-    // 3. …and the sibling circle in the SAME store still sends.
-    let sends = world
-        .device(victim)?
-        .manager()?
-        .seal_location_for_test(&sibling_group, &LocationMessage::new(7.5, 8.25))
-        .await
-        .is_ok();
+    // 3. …and the sibling circle in the SAME store still sends, once the
+    //    reopened engine has taken in its REQs' stored replay.
+    let sent = world
+        .send_fix_unheld(
+            victim,
+            &sibling_group,
+            &LocationMessage::new(7.5, 8.25),
+            bounds::subscribe_ladder() + bounds::round_trip(Recovery::Undisturbed),
+        )
+        .await?;
+    let sends = matches!(
+        sent.seal,
+        LocationSeal::Sealed {
+            publish: LocationPublish::Accepted,
+            ..
+        }
+    );
     if sends {
         canaries += 1;
     }
@@ -217,12 +231,8 @@ async fn close<T: TimelineSink, L: LogDrain>(
 ) -> Result<(), RigError> {
     let db = world.device(device)?.session_db_path();
     let handle = world.device_mut(device)?;
-    if let Some(core) = handle.take_engine() {
-        let outcome = core.stop().await;
-        drop(core);
-        if outcome == haven_core::relay::live_sync::StopOutcome::TimedOut {
-            return Err(RigError::StopTimedOut);
-        }
+    if handle.engine().is_ok() {
+        handle.stop_engine().await?;
     }
     drop(handle.take_manager());
     poll_until(RELEASE_BOUND, RELEASE_POLL, || async {
@@ -241,9 +251,7 @@ async fn reopen<T: TimelineSink, L: LogDrain>(
     device: DeviceTag,
 ) -> Result<(), RigError> {
     let handle = world.device_mut(device)?;
-    let manager = CircleManager::new_unencrypted(handle.dir.path(), &handle.keys)
-        .map_err(|_| RigError::Core(Step::OpenStore))?;
-    handle.restore_manager(std::sync::Arc::new(manager));
+    handle.reopen_manager()?;
     let specs = handle.specs().to_vec();
     handle.start_engine(specs).await
 }

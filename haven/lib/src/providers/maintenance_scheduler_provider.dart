@@ -47,13 +47,12 @@
 ///
 /// ## Why Dart-timer-driven (not a Rust cron)
 ///
-/// The identity secret lives only in Dart (Flutter secure storage) and the two
-/// publishing tasks must sign (10050/10002/30443). A core-resident
-/// scheduler cannot sign, and threading the secret into a long-lived Rust task
-/// would violate Security Rule 9. So Dart owns the *cadence + secret*; Rust
-/// owns the *logic* (probe, live-material gate, stable-`d` seeding, sign,
-/// publish). Each publishing tick re-fetches the secret and scrubs it — see
-/// `MaintenanceService`. (The health tick needs no secret.)
+/// The relay-list task signs with the identity secret (10050/10002), which
+/// lives only in Dart (Flutter secure storage): threading it into a long-lived
+/// Rust task would violate Security Rule 9. So Dart owns the *cadence + that
+/// secret*; Rust owns the *logic*. The relay-list tick re-fetches the secret
+/// and scrubs it — see `MaintenanceService`. (The open session signs a
+/// `KeyPackage`, and the health tick needs no secret.)
 ///
 /// ## Engine-independence
 ///
@@ -109,21 +108,21 @@ library;
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/mls_session_handover.dart';
 import 'package:haven/src/constants/profile_refresh_tiers.dart';
+import 'package:haven/src/providers/circle_left_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
-import 'package:haven/src/providers/live_sync_provider.dart'
-    show liveSyncEnabled;
 import 'package:haven/src/providers/member_profile_refresh_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/leaver_backstop.dart' show LeaveCarryOn;
 import 'package:haven/src/services/pending_leave_service.dart';
 import 'package:haven/src/services/relay_service.dart';
@@ -166,6 +165,10 @@ const Duration reachabilityRetryMaxDelay = Duration(minutes: 5);
 /// Nominal relay-list maintenance interval (jittered ±25 % per tick).
 const Duration relayListMaintenanceInterval = Duration(minutes: 30);
 
+/// The soonest a drive's answer may bring the next one: MDK answers zero when
+/// work came due while the drive ran.
+const Duration maintenanceWakeFloor = Duration(seconds: 60);
+
 /// Nominal subscription-health interval (jittered ±25 % per tick). Engine-
 /// coupled; a cheap `SESSION`-read no-op while the live-sync engine is off.
 const Duration subscriptionHealthInterval = Duration(minutes: 15);
@@ -193,7 +196,8 @@ const Duration _profileAntiEntropyInitialDelay = Duration(minutes: 10);
 /// not stall maintenance forever).
 const Duration _loginPublishSettleTimeout = Duration(seconds: 60);
 
-/// Clock behind the deadline bookkeeping the background burst fold reads.
+/// Clock behind the deadlines a background burst's fold and the return to the
+/// foreground read.
 ///
 /// Injectable so a fold can be driven at an exact instant in tests instead of
 /// against the wall clock. `FakeAsync` fakes timers, not [DateTime.now], so
@@ -217,11 +221,17 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   Timer? _keyPackageTimer;
   Timer? _relayListTimer;
   Timer? _healthTimer;
+
+  /// The one wake for the work MDK's maintenance scheduled, and when it is
+  /// due: replaced by each drive's answer.
+  Timer? _maintenanceWake;
+  DateTime? _maintenanceWakeDueAt;
   Timer? _profileAntiEntropyTimer;
 
   bool _keyPackageInFlight = false;
   bool _relayListInFlight = false;
   bool _healthInFlight = false;
+  bool _driveInFlight = false;
   bool _profileAntiEntropyInFlight = false;
   bool _disposed = false;
 
@@ -251,11 +261,10 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   /// When the `KeyPackage` / relay-list tasks next come due.
   ///
   /// Recorded at every arm, whether or not a timer was actually armed for it —
-  /// both tasks stay un-armed while the app is backgrounded, and a background
-  /// burst folds them in at exactly the deadline the foreground timer would
-  /// have fired at. Without a deadline kept across the background window the
-  /// fold could only guess, and would either re-publish on every burst or
-  /// never publish at all.
+  /// both tasks stay un-armed while the app is backgrounded. A background burst
+  /// folds the relay list in at the deadline the foreground timer would have
+  /// fired at, and the return to the foreground runs an overdue `KeyPackage`
+  /// tick at once.
   DateTime? _keyPackageDueAt;
   DateTime? _relayListDueAt;
 
@@ -277,6 +286,8 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     _keyPackageInFlight = false;
     _relayListInFlight = false;
     _healthInFlight = false;
+    _driveInFlight = false;
+    _maintenanceWakeDueAt = null;
     _profileAntiEntropyInFlight = false;
     _awaitedLoginPublish = false;
     _relayListAwaitedLoginPublish = false;
@@ -295,6 +306,15 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       _disposed = true;
       _cancelAll();
     });
+
+    // A publisher's list pass that waited for the app to be back in front and
+    // ended after it was: the return re-armed before that was known.
+    ref.listen(
+      ownReachabilityProvider.select((own) => own.listsAwaitForeground),
+      (_, waits) {
+        if (waits && appIsResumed()) _armRelayList(Duration.zero, generation);
+      },
+    );
 
     // Fire-on-start: arm each task's first tick at its initial settle delay.
     _armKeyPackage(_keyPackageInitialDelay, generation);
@@ -321,6 +341,8 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     _relayListTimer = null;
     _healthTimer?.cancel();
     _healthTimer = null;
+    _maintenanceWake?.cancel();
+    _maintenanceWake = null;
     _profileAntiEntropyTimer?.cancel();
     _profileAntiEntropyTimer = null;
   }
@@ -337,8 +359,8 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   void _armKeyPackage(Duration delay, int generation) {
     _keyPackageTimer?.cancel();
     _keyPackageTimer = null;
-    // Before the foreground gate: the deadline outlives the timer, so a
-    // background burst can fold this task in when it comes due.
+    // Before the foreground gate: the deadline outlives the timer, so a tick
+    // overdue at the return to the foreground runs at once.
     _keyPackageDueAt = ref.read(maintenanceClockProvider)().add(delay);
     if (!_appIsForegrounded()) return;
     _keyPackageArmCount++;
@@ -355,7 +377,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     _relayListTimer = Timer(delay, () => _runRelayListTick(generation));
   }
 
-  /// Runs a `KeyPackage` tick if one is due at [now] — the background burst's
+  /// Runs a relay-list tick if one is due at [now] — the background burst's
   /// fold, on the burst's already-warm publish pool.
   ///
   /// Direct call, never a provider invalidation: an invalidation schedules
@@ -363,33 +385,27 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   /// would land at the next resume — which is exactly when the task is least
   /// needed.
   ///
-  /// Reuses [_runKeyPackageTick] wholesale, so the generation fence, the
+  /// Reuses [_runRelayListTick] wholesale, so the generation fence, the
   /// no-overlap guard, the retry ladder and the re-arm are the same ones the
   /// timer path gets. The re-arm records the next deadline and — being
   /// backgrounded — arms no timer, which is what keeps R14 true: the fold adds
-  /// no background Dart timer.
+  /// no background Dart timer. A burst is never the foreground, so the fold
+  /// asks no inbox relay for gift wraps.
   @override
-  Future<void> runKeyPackageIfDue(DateTime now) async {
-    if (_disposed) return;
-    final dueAt = _keyPackageDueAt;
-    if (dueAt == null || now.isBefore(dueAt)) return;
-    await _runKeyPackageTick(_generation);
-  }
-
-  /// Runs a relay-list tick if one is due at [now] — the relay-list half of
-  /// [runKeyPackageIfDue], with the same reasoning. A burst is never the
-  /// foreground, so the fold asks no inbox relay for gift wraps.
-  @override
-  Future<void> runRelayListIfDue(DateTime now) async {
+  Future<void> runRelayListIfDue(
+    DateTime now,
+    BackgroundSendsRead sends,
+  ) async {
     if (_disposed) return;
     final dueAt = _relayListDueAt;
     if (dueAt == null || now.isBefore(dueAt)) return;
-    await _runRelayListTick(_generation, burst: true);
+    await _runRelayListTick(_generation, burst: sends);
   }
 
   /// A burst's leave carry-on: a burst is never the foreground.
   @override
-  Future<void> carryOnLeaves() => carryOnLeavesNow();
+  Future<void> carryOnLeaves(BackgroundSendsRead sends) =>
+      _carryOn(background: sends);
 
   /// The carry-on in flight, which every caller landing meanwhile joins, and
   /// what its current pass was asked.
@@ -417,15 +433,31 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   /// background burst — and forgets each circle a leave ended for, clearing
   /// its selection. Single-flight: a caller landing while one runs joins it,
   /// and what a joiner asked beyond that pass runs once more after it, within
-  /// the lifecycle the carry-on began in. [inFront] is a foreground caller's
-  /// lifecycle read, `null` for a burst. Never throws.
+  /// the lifecycle the carry-on began in. [inFront] is the foreground caller's
+  /// lifecycle read; a burst comes through [carryOnLeaves]. Never throws.
   Future<void> carryOnLeavesNow({
+    required bool Function() inFront,
+    bool pastWaits = false,
+    bool migrateFirst = false,
+  }) => _carryOn(
+    inFront: inFront,
+    pastWaits: pastWaits,
+    migrateFirst: migrateFirst,
+  );
+
+  Future<void> _carryOn({
     bool Function()? inFront,
+    BackgroundSendsRead? background,
     bool pastWaits = false,
     bool migrateFirst = false,
   }) {
     if (_disposed) return Future<void>.value();
-    final ask = (inFront: inFront, pastWaits: pastWaits, migrate: migrateFirst);
+    final ask = (
+      inFront: inFront,
+      background: background,
+      pastWaits: pastWaits,
+      migrate: migrateFirst,
+    );
     final running = _carryingOn;
     if (running != null) {
       _owe(ask);
@@ -433,31 +465,33 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     }
     final generation = _generation;
     late final Future<void> flight;
-    return flight = _carryingOn = () async {
-      var next = ask;
-      while (true) {
-        _passAsk = next;
-        await _carryOnOnce(
-          inFront: next.inFront,
-          pastWaits: next.pastWaits,
-          migrate: next.migrate,
-        );
-        if (!_isCurrent(generation)) return;
-        final owed = _owedBack ?? _owedFront;
-        if (owed == null) return;
-        if (identical(owed, _owedBack)) {
-          _owedBack = null;
-        } else {
-          _owedFront = null;
-        }
-        next = owed;
-      }
-    }().whenComplete(() {
-      // A newer lifecycle's carry-on is its own.
-      if (!identical(_carryingOn, flight)) return;
-      _carryingOn = null;
-      _passAsk = null;
-    });
+    return flight = _carryingOn =
+        () async {
+          var next = ask;
+          while (true) {
+            _passAsk = next;
+            await _carryOnOnce(
+              inFront: next.inFront,
+              background: next.background,
+              pastWaits: next.pastWaits,
+              migrate: next.migrate,
+            );
+            if (!_isCurrent(generation)) return;
+            final owed = _owedBack ?? _owedFront;
+            if (owed == null) return;
+            if (identical(owed, _owedBack)) {
+              _owedBack = null;
+            } else {
+              _owedFront = null;
+            }
+            next = owed;
+          }
+        }().whenComplete(() {
+          // A newer lifecycle's carry-on is its own.
+          if (!identical(_carryingOn, flight)) return;
+          _carryingOn = null;
+          _passAsk = null;
+        });
   }
 
   /// Records what [ask] wants beyond the pass in flight.
@@ -473,6 +507,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     final owed = front ? _owedFront : _owedBack;
     final merged = (
       inFront: ask.inFront,
+      background: ask.background,
       pastWaits: ask.pastWaits || (owed?.pastWaits ?? false),
       migrate: ask.migrate || (owed?.migrate ?? false),
     );
@@ -485,46 +520,39 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
 
   Future<void> _carryOnOnce({
     required bool Function()? inFront,
+    required BackgroundSendsRead? background,
     required bool pastWaits,
     required bool migrate,
   }) async {
     final generation = _generation;
+    final forgetLeft = ref.read(forgetLeftCirclesProvider);
     try {
       if (migrate && inFront != null) {
-        await PendingLeaveService(
-          prefs: await SharedPreferences.getInstance(),
-        ).migrateToCore(
-          circleService: ref.read(circleServiceProvider),
-          inFront: inFront,
-        );
+        final left =
+            await PendingLeaveService(
+              prefs: await SharedPreferences.getInstance(),
+            ).migrateToCore(
+              circleService: ref.read(circleServiceProvider),
+              inFront: inFront,
+            );
+        if (!_isCurrent(generation)) return;
+        await forgetLeft(left);
         if (!_isCurrent(generation)) return;
       }
       final carried = await ref
           .read(maintenanceServiceProvider)
-          .carryOnLeaves(inFront: inFront, pastWaits: pastWaits);
+          .carryOnLeaves(
+            inFront: inFront,
+            background: background,
+            pastWaits: pastWaits,
+          );
       if (!_isCurrent(generation)) return;
       if (!carried.standing) {
         _unnamedFollowUp = LeaveCarryOn.unnamedWait;
       } else if (inFront != null) {
         _armLeaveFollowUp(carried, generation);
       }
-      if (carried.left.isEmpty) return;
-      final sharing = ref.read(locationSharingServiceProvider);
-      for (final circle in carried.left) {
-        await sharing.removeCircle(
-          mlsGroupId: circle.mlsGroupId,
-          nostrGroupId: circle.nostrGroupId,
-        );
-      }
-      if (!_isCurrent(generation)) return;
-      final selected = ref.read(selectedCircleIdProvider);
-      if (selected != null &&
-          carried.left.any((c) => listEquals(c.mlsGroupId, selected))) {
-        // In memory only: the store forgot the selection with the circle's
-        // row, and "none" was never the user's choice.
-        ref.read(selectedCircleIdProvider.notifier).state = null;
-      }
-      ref.invalidate(circlesProvider);
+      await forgetLeft(carried.left);
     } on Object catch (e) {
       debugPrint('[Maintenance] leave carry-on threw: ${e.runtimeType}');
     }
@@ -535,10 +563,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   void followUpLeave() {
     if (_disposed) return;
     _unnamedFollowUp = LeaveCarryOn.unnamedWait;
-    _armLeaveFollowUp(
-      const LeaveCarryOn(unnamedStanding: true),
-      _generation,
-    );
+    _armLeaveFollowUp(const LeaveCarryOn(unnamedStanding: true), _generation);
   }
 
   /// Arms the one follow-up — at the soonest wait the core named, or sooner
@@ -606,6 +631,8 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     _relayListTimer = null;
     _healthTimer?.cancel();
     _healthTimer = null;
+    _maintenanceWake?.cancel();
+    _maintenanceWake = null;
   }
 
   /// Re-evaluates the subscription-health arming on the mid-pause consent edge
@@ -636,15 +663,101 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
   /// open relay sockets unrelated to any send, and health (15 min) went on
   /// re-anchoring the whole session between background bursts.
   ///
-  /// Their NORMAL jittered delays, never the short initial settle: a resume
-  /// must not become a relay-probe burst, and a fixed post-resume delay would
-  /// be a Haven-shaped signature to a passive relay observer.
+  /// Relay list and health take their NORMAL jittered delays, never the short
+  /// initial settle: a resume must not become a relay-probe burst, and a fixed
+  /// post-resume delay would be a Haven-shaped signature to a passive relay
+  /// observer. A relay list that waited for this return runs now. The
+  /// `KeyPackage` tick and the maintenance wake keep the deadline they had:
+  /// nothing runs either while the app is away, so one overdue runs now.
   void rearmForForeground() {
     if (_disposed) return;
     final generation = _generation;
-    _armKeyPackage(_jittered(keyPackageMaintenanceInterval), generation);
-    _armRelayList(_jittered(relayListMaintenanceInterval), generation);
+    _armKeyPackage(_untilDue(_keyPackageDueAt), generation);
+    final wakeDueAt = _maintenanceWakeDueAt;
+    if (wakeDueAt != null) {
+      _startMaintenanceWake(_untilDue(wakeDueAt), generation);
+    }
+    _armRelayList(
+      ref.read(ownReachabilityProvider).listsAwaitForeground
+          ? Duration.zero
+          : _jittered(relayListMaintenanceInterval),
+      generation,
+    );
     _armHealth(_jittered(subscriptionHealthInterval), generation);
+  }
+
+  /// How long until [dueAt], zero once it has passed.
+  Duration _untilDue(DateTime? dueAt) {
+    if (dueAt == null) return Duration.zero;
+    final left = dueAt.difference(ref.read(maintenanceClockProvider)());
+    return left.isNegative ? Duration.zero : left;
+  }
+
+  /// Arms the wake for the work MDK's maintenance scheduled [after] from now,
+  /// or none for `null`, in place of the one armed before. Never sooner than
+  /// [maintenanceWakeFloor], in front of the user only, and beside the ticks:
+  /// it delays none of them.
+  void _armMaintenanceWake(Duration? after, int generation) {
+    _maintenanceWake?.cancel();
+    _maintenanceWake = null;
+    _maintenanceWakeDueAt = null;
+    if (after == null) return;
+    final delay = after < maintenanceWakeFloor ? maintenanceWakeFloor : after;
+    _maintenanceWakeDueAt = ref.read(maintenanceClockProvider)().add(delay);
+    if (appIsResumed()) _startMaintenanceWake(delay, generation);
+  }
+
+  /// Arms the wake for a repair the user has just scheduled: MDK makes it from
+  /// a drive once the circle has been quiet, and no drive's answer names it
+  /// yet. A wake armed for sooner stands, and its drive's answer names the
+  /// repair.
+  void wakeForRepair() {
+    if (_disposed) return;
+    final armedSooner =
+        (_maintenanceWake?.isActive ?? false) &&
+        _untilDue(_maintenanceWakeDueAt) <= maintenanceWakeFloor;
+    if (!armedSooner) _armMaintenanceWake(maintenanceWakeFloor, _generation);
+  }
+
+  void _startMaintenanceWake(Duration delay, int generation) {
+    _maintenanceWake?.cancel();
+    _maintenanceWake = Timer(delay, () {
+      // Still due: the return to the foreground arms it again.
+      if (appIsResumed()) unawaited(_driveOwed(generation));
+    });
+  }
+
+  /// One drive of all that is stored, in front of the user: a change no relay
+  /// has taken yet is sent again, the leaves asked for are carried on, and
+  /// the re-invites MDK owes are made, each on MDK's own schedule, so a drive
+  /// re-asks nothing that is not due. Then what it ended is forgotten, the
+  /// circles are read again, and the wake is armed from its answer. Never
+  /// throws.
+  Future<void> _driveOwed(int generation) async {
+    if (!_isCurrent(generation) || _driveInFlight) return;
+    _driveInFlight = true;
+    try {
+      // The strict read, at the call.
+      final driven = await ref
+          .read(maintenanceServiceProvider)
+          .driveOwed(inFront: appIsResumed);
+      // A logout during the drive: what follows would be the next identity's.
+      if (!_isCurrent(generation)) return;
+      if (driven != null) {
+        _armMaintenanceWake(driven.maintenanceAfter, generation);
+        await ref.read(forgetLeftCirclesProvider)(driven.left);
+        if (!_isCurrent(generation)) return;
+      }
+      // A removal that drive made is learnt from the circles alone (the
+      // location read filters on them), and no event re-reads them here.
+      ref.invalidate(circlesProvider);
+      // Every leave this device asked for, on the same foreground cadence.
+      await carryOnLeavesNow(inFront: appIsResumed);
+    } on Object catch (e) {
+      debugPrint('[Maintenance] drive threw: ${e.runtimeType}');
+    } finally {
+      if (_isCurrent(generation)) _driveInFlight = false;
+    }
   }
 
   /// Arms (or re-arms) the public-profile anti-entropy timer for [generation].
@@ -673,8 +786,10 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
           .read(keyPackagePublisherProvider.future)
           .timeout(_loginPublishSettleTimeout);
     } on Object catch (e) {
-      debugPrint('[Maintenance] login-publish settle wait ended: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[Maintenance] login-publish settle wait ended: '
+        '${e.runtimeType}',
+      );
     }
   }
 
@@ -692,6 +807,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
     // leaves the try block without setting it is a failure by definition, so
     // the reschedule below reads a null as one rather than as "fine".
     KeyPackageMaintenanceOutcome? outcome;
+    var begunInFront = false;
     try {
       if (!_awaitedLoginPublish) {
         _awaitedLoginPublish = true;
@@ -699,7 +815,10 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
         // Logout / re-login may have superseded us during the settle wait.
         if (!_isCurrent(generation)) return;
       }
-      outcome = await ref.read(maintenanceServiceProvider).maintainKeyPackage();
+      begunInFront = appIsResumed();
+      outcome = await ref
+          .read(maintenanceServiceProvider)
+          .maintainKeyPackage(foreground: appIsResumed());
       debugPrint('[Maintenance] KeyPackage tick: $outcome');
     } on Object catch (e) {
       // Defensive: the service is already best-effort, but a throw here would
@@ -716,10 +835,21 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       // is a no-op (build() already reset the flag for the new lifecycle).
       if (_isCurrent(generation)) {
         _keyPackageInFlight = false;
-        if (outcome != null) {
-          ref.read(ownReachabilityProvider.notifier).recordKeyPackage(outcome);
+        // A tick away from the user did nothing: it stays due, and the return
+        // to the foreground runs it ([rearmForForeground]) — unless that
+        // return came while this one was in flight, whose own run was skipped.
+        if (outcome is KeyPackageMaintenanceAwaitingForeground) {
+          if (!begunInFront && appIsResumed()) {
+            _armKeyPackage(Duration.zero, generation);
+          }
+        } else {
+          if (outcome != null) {
+            ref
+                .read(ownReachabilityProvider.notifier)
+                .recordKeyPackage(outcome);
+          }
+          _armKeyPackage(_nextKeyPackageDelay(outcome), generation);
         }
-        _armKeyPackage(_nextKeyPackageDelay(outcome), generation);
       }
     }
   }
@@ -745,7 +875,8 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       ) =>
         KeyPackageRetryDisposition.retryPromptly,
       KeyPackageMaintenanceHealthy() ||
-      KeyPackageMaintenancePublished() => null,
+      KeyPackageMaintenancePublished() ||
+      KeyPackageMaintenanceAwaitingForeground() => null,
       KeyPackageMaintenanceFailed(:final disposition) => disposition,
       null => KeyPackageRetryDisposition.retryLater,
     };
@@ -796,13 +927,19 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
 
   // --- Relay-list task ------------------------------------------------------
 
-  Future<void> _runRelayListTick(int generation, {bool burst = false}) async {
+  /// [burst] is a burst's read of what it may send; `null` for the timer's
+  /// tick, which claims from its lifecycle read alone.
+  Future<void> _runRelayListTick(
+    int generation, {
+    BackgroundSendsRead? burst,
+  }) async {
     if (!_isCurrent(generation)) return;
     if (_relayListInFlight) {
       return;
     }
     _relayListInFlight = true;
     RelayListMaintenanceResult? result;
+    var begunInFront = false;
     try {
       if (!_relayListAwaitedLoginPublish) {
         _relayListAwaitedLoginPublish = true;
@@ -813,9 +950,13 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
       // for the gift-wrap read's identity connections (P4); a burst's fold
       // claims nothing, whatever the lifecycle reads.
       final maintenance = ref.read(maintenanceServiceProvider);
-      result = burst
-          ? await maintenance.maintainRelayList(foreground: false)
-          : await maintenance.maintainRelayList(foreground: appIsResumed());
+      begunInFront = burst == null && appIsResumed();
+      result = burst != null
+          ? await maintenance.maintainRelayList(
+              inFront: neverInFront,
+              background: burst,
+            )
+          : await maintenance.maintainRelayList(inFront: appIsResumed);
       debugPrint(
         '[Maintenance] relay-list tick: inbox=${result.inbox.action.name}, '
         'keyPackage=${result.keyPackage.action.name}',
@@ -829,8 +970,35 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
         _relayListInFlight = false;
         if (result != null) {
           ref.read(ownReachabilityProvider.notifier).recordRelayLists(result);
+          _withdrawUnpublishedLists(result);
         }
-        _armRelayList(_nextRelayListDelay(result), generation);
+        // One that waited is run by the return ([rearmForForeground]), or now
+        // if that came while it was in flight. Until then a burst asks at the
+        // nominal pace, since what it may send can change.
+        final waited = result?.awaitsForeground ?? false;
+        _armRelayList(
+          !waited
+              ? _nextRelayListDelay(result)
+              : !begunInFront && appIsResumed()
+              ? Duration.zero
+              : _jittered(relayListMaintenanceInterval),
+          generation,
+        );
+      }
+    }
+  }
+
+  /// Drops the clock complaint about a list this account no longer publishes:
+  /// no relay will be sent one that could end it.
+  void _withdrawUnpublishedLists(RelayListMaintenanceResult result) {
+    final detector = ref.read(clockSkewDetectorProvider);
+    for (final (send, list) in [
+      (ClockedSend.inboxRelayList, result.inbox),
+      (ClockedSend.keyPackageRelayList, result.keyPackage),
+    ]) {
+      if (list.action == RelayListMaintenanceAction.suppressed ||
+          list.action == RelayListMaintenanceAction.nothingConfigured) {
+        detector.withdrawComplaint(send);
       }
     }
   }
@@ -922,28 +1090,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
         case SubscriptionHealthAction.awaitingForeground:
           break;
       }
-      // The re-invites MDK owes, on the same foreground cadence: each lookup
-      // keeps MDK's own schedule, so a tick re-asks nothing that is not due.
-      // The strict read again, at the call.
-      await ref
-          .read(maintenanceServiceProvider)
-          .reinviteOwed(foreground: appIsResumed());
-      // A logout during the re-invites: what follows would be the next
-      // identity's.
-      if (!_isCurrent(generation)) return;
-      // With no live plane, nothing else drives the stored records: a change
-      // a relay has not taken yet is sent again from here.
-      if (!liveSyncEnabled) {
-        await ref
-            .read(maintenanceServiceProvider)
-            .resumeDrive(foreground: appIsResumed());
-        if (!_isCurrent(generation)) return;
-        // A removal that drive made is learnt from the roster alone (the
-        // location read filters on it), and no event re-reads it here.
-        ref.invalidate(circlesProvider);
-      }
-      // Every leave this device asked for, on the same foreground cadence.
-      await carryOnLeavesNow(inFront: appIsResumed);
+      await _driveOwed(generation);
     } on Object catch (e) {
       debugPrint('[Maintenance] health tick threw: ${e.runtimeType}');
     } finally {
@@ -1029,8 +1176,7 @@ class MaintenanceSchedulerNotifier extends Notifier<void>
 
   /// [visibleForTesting] — runs a relay-list tick immediately.
   @visibleForTesting
-  Future<void> triggerRelayListTickForTest() =>
-      _runRelayListTick(_generation);
+  Future<void> triggerRelayListTickForTest() => _runRelayListTick(_generation);
 
   /// [visibleForTesting] — runs a subscription-health tick immediately.
   @visibleForTesting
@@ -1096,10 +1242,12 @@ final maintenanceSchedulerProvider =
       MaintenanceSchedulerNotifier.new,
     );
 
-/// What a leave carry-on was asked: a foreground caller's lifecycle read, or
-/// none (a burst's); whether past the waits; whether to migrate first.
+/// What a leave carry-on was asked: a foreground caller's lifecycle read, or a
+/// burst's read of what it may send; whether past the waits; whether to migrate
+/// first.
 typedef _CarryOnAsk = ({
   bool Function()? inFront,
+  BackgroundSendsRead? background,
   bool pastWaits,
   bool migrate,
 });

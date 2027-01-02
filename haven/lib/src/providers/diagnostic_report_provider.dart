@@ -515,6 +515,7 @@ String _cause(CircleRecoveryCause cause) => switch (cause) {
   CircleRecoveryCause.routingCollision => 'routing-collision',
   CircleRecoveryCause.leaving => 'leaving',
   CircleRecoveryCause.stalled => 'stalled',
+  CircleRecoveryCause.relaysRequireAuth => 'relays-require-auth',
   CircleRecoveryCause.removalUnmade => 'removal-unmade',
   CircleRecoveryCause.departureDue => 'departure-due',
   CircleRecoveryCause.awaitsForeground => 'awaits-foreground',

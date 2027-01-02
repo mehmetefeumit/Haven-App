@@ -124,12 +124,8 @@ KeyPackageData _invitee(String pubkey) => KeyPackageData(
 );
 
 /// Provider overrides shared by every "create flow" test.
-///
-/// [identityNotifier] replaces [_FakeIdentityNotifier] for the tests that
-/// need the secret read itself to fail.
 List<Override> _overrides({
   required MockCircleService mockCircle,
-  IdentityNotifier Function()? identityNotifier,
   MockProfileService? profileService,
   MemberDirectory? directory,
 }) {
@@ -143,9 +139,7 @@ List<Override> _overrides({
     circleServiceProvider.overrideWithValue(mockCircle),
     identityServiceProvider.overrideWithValue(const _MockIdentityService()),
     identityProvider.overrideWith((_) async => _testIdentity),
-    identityNotifierProvider.overrideWith(
-      identityNotifier ?? _FakeIdentityNotifier.new,
-    ),
+    identityNotifierProvider.overrideWith(_FakeIdentityNotifier.new),
     // Stub inbox relay list — prevents InboxRelaysNotifier from hitting SQLite.
     inboxRelaysProvider.overrideWith(_StubInboxRelays.new),
     // Stub circles so invalidate() after confirm doesn't reach Rust.
@@ -589,6 +583,163 @@ void main() {
         container.read(joinWatcherProvider.notifier).cancel();
       },
     );
+
+    // Neither is sent again, so "Haven keeps sending" would be false of
+    // both; and too large comes first, since adding that person again as
+    // things stand ends the same.
+    for (final (tooLarge, reinvite) in [
+      (true, false),
+      (true, true),
+      (false, true),
+    ]) {
+      testWidgets('an invitation that is not sent again (too large: '
+          '$tooLarge, re-invite owed: $reinvite) says its own remedy, in full '
+          'and aloud, never that it is sent so far', (tester) async {
+        final mockCircle = MockCircleService()
+          ..createCircleResult = CircleCreationResult(
+            circle: TestCircleFactory.createCircle(displayName: 'Family'),
+            welcomesSent: 1,
+            welcomesTotal: 2,
+            reinviteOwed: reinvite,
+            welcomeTooLarge: tooLarge,
+          );
+        final container = ProviderContainer(
+          overrides: _overrides(mockCircle: mockCircle),
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          _buildNavApp(
+            container: container,
+            observer: _PopCountingNavigatorObserver(),
+            memberKeyPackages: [_invitee('a'), _invitee('b')],
+          ),
+        );
+        final said = captureAccessibilityAnnouncements(tester);
+        final l10n = await _createCircle(tester, name: 'Family');
+        final isolated = bidiIsolate('Family');
+
+        final (shown, spoken) = tooLarge
+            ? (l10n.changeNoteWelcomeTooLarge, l10n.changeNoteWelcomeTooLarge)
+            : (
+                l10n.addMemberReinviteNeeded(isolated),
+                l10n.addMemberReinviteNeeded('Family'),
+              );
+        expect(find.text(shown), findsOneWidget);
+        expect(said, contains(spoken));
+        expect(
+          find.text(l10n.nameCircleCreatedSentSoFarSnack(isolated, 1, 2)),
+          findsNothing,
+        );
+        if (tooLarge) {
+          expect(
+            find.text(l10n.addMemberReinviteNeeded(isolated)),
+            findsNothing,
+          );
+        }
+        for (final snack in tester.widgetList<SnackBar>(
+          find.byType(SnackBar),
+        )) {
+          expect(snack.persist, isTrue, reason: 'a remedy stays until read');
+          expect(snack.action, isNotNull, reason: 'and can be closed');
+        }
+        container.read(joinWatcherProvider.notifier).cancel();
+      });
+    }
+
+    for (final tooLarge in [true, false]) {
+      testWidgets('with several invitees, an invitation that is not sent again '
+          '(${tooLarge ? 'too large' : 're-invite owed'}) offers who it was '
+          'for', (tester) async {
+        final missed = 'npub1${'b' * 58}';
+        final container = ProviderContainer(
+          overrides: _overrides(
+            mockCircle: MockCircleService()
+              ..createCircleResult = CircleCreationResult(
+                circle: TestCircleFactory.createCircle(displayName: 'Family'),
+                welcomesSent: 2,
+                welcomesTotal: 3,
+                unsentNpubs: [missed],
+                reinviteOwed: !tooLarge,
+                welcomeTooLarge: tooLarge,
+              ),
+          ),
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          _buildNavApp(
+            container: container,
+            observer: _PopCountingNavigatorObserver(),
+            memberKeyPackages: [_invitee('a'), _invitee('b'), _invitee('c')],
+          ),
+        );
+        final l10n = await _createCircle(tester, name: 'Family');
+        await tester.pump(const Duration(seconds: 1));
+
+        await tester.tap(find.text(l10n.missedInvitationsShowWho));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        Finder inDialog(String text) => find.descendant(
+          of: find.byType(MissedInvitationsDialog),
+          matching: find.text(text),
+        );
+        expect(
+          inDialog(bidiIsolate(NpubValidator.shortenForDisplay(missed))),
+          findsOneWidget,
+        );
+        expect(
+          inDialog(
+            tooLarge
+                ? l10n.changeNoteWelcomeTooLarge
+                : l10n.addMemberReinviteNeeded(bidiIsolate('Family')),
+          ),
+          findsOneWidget,
+          reason: 'the remedy goes with the name',
+        );
+        container.read(joinWatcherProvider.notifier).cancel();
+      });
+    }
+
+    for (final tooLarge in [true, false]) {
+      testWidgets('with several unsent, the remedy for one '
+          '(${tooLarge ? 'too large' : 're-invite owed'}) names nobody: one '
+          'invitation may only still be going out', (tester) async {
+        final container = ProviderContainer(
+          overrides: _overrides(
+            mockCircle: MockCircleService()
+              ..createCircleResult = CircleCreationResult(
+                circle: TestCircleFactory.createCircle(displayName: 'Family'),
+                welcomesSent: 1,
+                welcomesTotal: 3,
+                unsentNpubs: ['npub1${'b' * 58}', 'npub1${'c' * 58}'],
+                reinviteOwed: !tooLarge,
+                welcomeTooLarge: tooLarge,
+              ),
+          ),
+        );
+        addTearDown(container.dispose);
+        await tester.pumpWidget(
+          _buildNavApp(
+            container: container,
+            observer: _PopCountingNavigatorObserver(),
+            memberKeyPackages: [_invitee('a'), _invitee('b'), _invitee('c')],
+          ),
+        );
+        final l10n = await _createCircle(tester, name: 'Family');
+        await tester.pump(const Duration(seconds: 1));
+
+        expect(
+          find.text(
+            tooLarge
+                ? l10n.changeNoteWelcomeTooLarge
+                : l10n.addMemberReinviteNeeded(bidiIsolate('Family')),
+          ),
+          findsOneWidget,
+          reason: 'the remedy is still told',
+        );
+        expect(find.text(l10n.missedInvitationsShowWho), findsNothing);
+        container.read(joinWatcherProvider.notifier).cancel();
+      });
+    }
 
     testWidgets(
       'partial sending to several people says the count and offers who was '
@@ -1052,14 +1203,9 @@ void main() {
     Future<AppLocalizations> pumpFailedCreate(
       WidgetTester tester, {
       required MockCircleService mockCircle,
-      IdentityNotifier Function()? identityNotifier,
-      int invitees = 1,
     }) async {
       final container = ProviderContainer(
-        overrides: _overrides(
-          mockCircle: mockCircle,
-          identityNotifier: identityNotifier,
-        ),
+        overrides: _overrides(mockCircle: mockCircle),
       );
       addTearDown(container.dispose);
 
@@ -1067,9 +1213,7 @@ void main() {
         _buildNavApp(
           container: container,
           observer: _PopCountingNavigatorObserver(),
-          memberKeyPackages: [
-            for (final c in 'ab'.split('').take(invitees)) _invitee(c),
-          ],
+          memberKeyPackages: [_invitee('a')],
         ),
       );
       return _createCircle(tester, name: 'Announce me');
@@ -1137,48 +1281,6 @@ void main() {
       handle.dispose();
     });
 
-    // One person or several: only several can be helped by starting with
-    // fewer, so each count shows its own copy and never the other's.
-    for (final several in [false, true]) {
-      testWidgets('a circle that has no room for '
-          '${several ? 'everyone chosen' : 'the one person chosen'} gets its '
-          'own fixed copy as a live region, with no retry, never the generic '
-          'error or the raw one', (tester) async {
-        final handle = tester.ensureSemantics();
-        final capture = LogCapture.install();
-        final mockCircle = _FullCircleService();
-        final l10n = await pumpFailedCreate(
-          tester,
-          mockCircle: mockCircle,
-          invitees: several ? 2 : 1,
-        );
-        expect(mockCircle.staged, [if (several) 2 else 1]);
-        final (shown, other) = several
-            ? (
-                l10n.circleCreateRefusedCircleFull,
-                l10n.circleCreateRefusedCircleFullOne,
-              )
-            : (
-                l10n.circleCreateRefusedCircleFullOne,
-                l10n.circleCreateRefusedCircleFull,
-              );
-        expectAnnounced(tester, shown);
-        expect(find.text(other), findsNothing);
-        expect(find.text(l10n.nameCircleCreateError), findsNothing);
-        expect(find.textContaining('try again'), findsNothing);
-        expect(
-          find.textContaining(const CircleFullException().message),
-          findsNothing,
-          reason: 'Rule 8: the exception text never reaches the screen',
-        );
-        capture
-          ..restore()
-          ..assertContains('[CircleCreate] circle full')
-          ..assertNoNeedles(['Announce me']);
-        handle.dispose();
-      });
-    }
-
     testWidgets('the roster-bound refusal is a live region', (tester) async {
       // Disposed explicitly, not via addTearDown: the end-of-test
       // semantics-handle verification runs before tearDowns.
@@ -1228,8 +1330,8 @@ void main() {
 
       final l10n = await pumpFailedCreate(
         tester,
-        mockCircle: MockCircleService(),
-        identityNotifier: _FailingIdentityNotifier.new,
+        // The session's own open is what reads the identity now.
+        mockCircle: _NoIdentityCircleService(),
       );
       expectAnnounced(tester, l10n.nameCircleIdentityError);
       handle.dispose();
@@ -1437,7 +1539,6 @@ void main() {
 class _RosterFullCircleService extends MockCircleService {
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -1454,7 +1555,6 @@ class _RosterFullCircleService extends MockCircleService {
 class _UnreachableInviteeCircleService extends MockCircleService {
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -1471,7 +1571,6 @@ class _UnreachableInviteeCircleService extends MockCircleService {
 class _NoLocationRelayCircleService extends MockCircleService {
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -1483,15 +1582,11 @@ class _NoLocationRelayCircleService extends MockCircleService {
   }
 }
 
-/// A circle service whose create the core refuses: a founding invitation
-/// would be larger than a relay takes. Records how many people each create
-/// carried.
-class _FullCircleService extends MockCircleService {
-  final staged = <int>[];
-
+/// A circle service whose session cannot be opened: the identity it opens
+/// with cannot be read.
+class _NoIdentityCircleService extends MockCircleService {
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -1499,8 +1594,7 @@ class _FullCircleService extends MockCircleService {
     List<String>? relays,
   }) async {
     methodCalls.add('createCircle');
-    staged.add(memberKeyPackages.length);
-    throw const CircleFullException();
+    throw const IdentityServiceException('No identity');
   }
 }
 
@@ -1509,7 +1603,6 @@ class _FullCircleService extends MockCircleService {
 class _FailingCircleService extends MockCircleService {
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -1521,17 +1614,6 @@ class _FailingCircleService extends MockCircleService {
   }
 }
 
-/// An [IdentityNotifier] whose secret read fails — the page's
-/// `IdentityServiceException` branch, reached before the service is called.
-class _FailingIdentityNotifier extends IdentityNotifier {
-  @override
-  Future<Identity?> build() async => _testIdentity;
-
-  @override
-  Future<List<int>> getSecretBytes() async =>
-      throw const IdentityServiceException('secret unavailable');
-}
-
 /// A circle service whose create finishes only when the test says.
 class _GatedCreateCircleService extends MockCircleService {
   _GatedCreateCircleService(this.gate);
@@ -1540,7 +1622,6 @@ class _GatedCreateCircleService extends MockCircleService {
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,

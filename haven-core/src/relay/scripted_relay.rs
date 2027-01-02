@@ -2,7 +2,7 @@
 //! and every published event with the verdict a test scripted for it.
 //!
 //! Compiled only with `test-utils`. It exists for the forged-event tests: a
-//! NIP-01 relay, and `nostr-relay-builder`'s, will neither serve two events
+//! NIP-01 relay, and nostr-sdk's local relay, will neither serve two events
 //! under one id nor send an `EVENT` under a subscription the client never
 //! opened, and a relay that lies about an event needs both. The fanout
 //! transport's tests need what a real relay also will not do on request: keep
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::{SinkExt, StreamExt};
-use nostr::{Event, Filter};
+use nostr::prelude::{Event, Filter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
@@ -84,6 +84,7 @@ struct Script {
     offers: AtomicUsize,
     connections: AtomicUsize,
     accepts_auth: AtomicBool,
+    dials: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     /// The filters of every `REQ` answered, in arrival order.
     reqs: tokio::sync::watch::Sender<Vec<Vec<Filter>>>,
 }
@@ -210,6 +211,16 @@ impl ScriptedRelay {
         self.script.offers.load(Ordering::SeqCst)
     }
 
+    /// Answers no socket's `WebSocket` handshake from here on until `open`
+    /// reads `true`: a relay that is slow to connect.
+    pub fn hold_dials(&self, open: tokio::sync::watch::Receiver<bool>) {
+        *self
+            .script
+            .dials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(open);
+    }
+
     /// How many sockets clients have opened here.
     #[must_use]
     pub fn connections(&self) -> usize {
@@ -241,6 +252,14 @@ async fn accept(listener: TcpListener, script: Arc<Script>) {
 }
 
 async fn serve(tcp: TcpStream, script: Arc<Script>) {
+    let held = script
+        .dials
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(mut open) = held {
+        let _ = open.wait_for(|open| *open).await;
+    }
     let Ok(mut socket) = tokio_tungstenite::accept_async(tcp).await else {
         return;
     };
@@ -414,10 +433,8 @@ impl Script {
             .iter()
         {
             let coordinate = |e: &Event| {
-                (e.kind.is_replaceable() || e.kind.is_addressable()).then(|| {
-                    let d = e.tags.identifier().map(str::to_owned);
-                    (e.kind, e.pubkey, d)
-                })
+                (e.kind.is_replaceable() || e.kind.is_addressable())
+                    .then(|| (e.kind, e.pubkey, e.tags.identifier()))
             };
             match coordinate(event).and_then(|at| {
                 newest

@@ -15,5 +15,8 @@ mod test_keyring;
 // Re-export location types from haven-core
 pub use haven_core::location;
 
+#[cfg(test)]
+mod ffi_enum_round_trip_tests;
+
 mod frb_generated;
 pub use frb_generated::*;

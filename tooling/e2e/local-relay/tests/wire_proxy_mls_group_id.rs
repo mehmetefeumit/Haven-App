@@ -30,7 +30,7 @@ use futures_util::{SinkExt, StreamExt};
 use haven_local_relay::frame::{MLS_GROUP_ID_ACK_VERB, MLS_GROUP_ID_VERB};
 use haven_local_relay::journal::WireJournal;
 use haven_local_relay::proxy::{MlsGroupIdSink, Proxy, ProxyConfig, Route};
-use nostr_relay_builder::prelude::*;
+use nostr_sdk::local_relay::LocalRelay;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -77,10 +77,10 @@ async fn start_relay() -> (LocalRelay, String) {
 
 /// An upstream that answers every TEXT message with `["ECHO", <the message>]`.
 ///
-/// A real relay ignores an unknown verb in silence, so "did the proxy forward
-/// the declaration?" would be unanswerable against it — and answering it is
-/// the whole point of this file. The echo server makes a forwarded message
-/// directly observable at the client.
+/// A relay's answer to an unknown verb does not say which frame it answers,
+/// so "did the proxy forward the declaration?" would be unanswerable against
+/// it — and answering it is the whole point of this file. The echo server
+/// makes a forwarded message directly observable at the client.
 async fn start_echo_upstream() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
         .await

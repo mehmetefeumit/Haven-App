@@ -1400,6 +1400,191 @@ fn a_close_must_name_a_subscription_of_its_relay_and_a_neg_continuation_one_of_i
     );
 }
 
+fn neg_open(sub: &str) -> Frame {
+    frame(
+        &json!(["NEG-OPEN", sub, {"kinds": [445], "#h": [hx()], "since": 1, "until": 2, "limit": 16384}, "6100000200"]),
+    )
+}
+
+fn neg_close(sub: &str) -> Frame {
+    frame(&json!(["NEG-CLOSE", sub]))
+}
+
+fn close(sub: &str) -> Frame {
+    frame(&json!(["CLOSE", sub]))
+}
+
+/// An id as the SDK makes one: 32 lower-case hex digits.
+fn generated(byte: u8) -> String {
+    format!("{byte:02x}").repeat(16)
+}
+
+/// The indexes of the frames refused as unknown, each sent to `relay` on
+/// `conn`; any other finding fails.
+fn unknown(w: &World, frames: &[(RelayIx, u64, Frame)]) -> Vec<usize> {
+    judge(
+        &w.table,
+        frames.iter().map(|(relay, conn, frame)| Observed {
+            relay: *relay,
+            conn: *conn,
+            sender: None,
+            at: 7_788,
+            frame,
+        }),
+    )
+    .expect("usable")
+    .findings
+    .iter()
+    .map(|found| {
+        assert_eq!(found.class, Class::UnknownFrame);
+        found.index
+    })
+    .collect()
+}
+
+/// [`unknown`], every frame on the one location relay.
+fn unknown_on_location(w: &World, frames: impl IntoIterator<Item = (u64, Frame)>) -> Vec<usize> {
+    let frames: Vec<_> = frames
+        .into_iter()
+        .map(|(conn, frame)| (w.loc_x, conn, frame))
+        .collect();
+    unknown(w, &frames)
+}
+
+/// The SDK closes a NIP-77 session that failed or was dropped with a `CLOSE`
+/// for a random id no `REQ` opened, then the session's `NEG-CLOSE`.
+#[test]
+fn a_cut_neg_session_excuses_one_close_of_a_generated_id_on_its_connection() {
+    let w = world();
+    let (one, two) = (generated(0x0f), generated(0x1e));
+    let cut = [(0, neg_open("a")), (0, close(&one)), (0, neg_close("a"))];
+    assert!(unknown_on_location(&w, cut).is_empty());
+    let both = [
+        (0, neg_open("a")),
+        (0, neg_open("b")),
+        (0, close(&one)),
+        (0, close(&two)),
+        (0, neg_close("a")),
+        (0, neg_close("b")),
+    ];
+    assert!(unknown_on_location(&w, both).is_empty());
+
+    assert_eq!(
+        unknown_on_location(&w, [(0, close(&one))]),
+        [0],
+        "no session"
+    );
+    assert_eq!(
+        unknown_on_location(&w, [(0, neg_open("a")), (1, close(&one))]),
+        [1],
+        "another connection's session"
+    );
+    assert_eq!(
+        unknown_on_location(&w, [(0, neg_open("a")), (0, close(&one)), (0, close(&two))]),
+        [2],
+        "a second id for one session"
+    );
+    assert_eq!(
+        unknown_on_location(
+            &w,
+            [(0, neg_open("a")), (0, neg_close("a")), (0, close(&one))]
+        ),
+        [2],
+        "a session already closed"
+    );
+}
+
+/// An id an account relay holds, named to a circle's relay, links the two: no
+/// cut session excuses it.
+#[test]
+fn a_cut_neg_session_never_excuses_an_id_another_relay_holds() {
+    let w = world();
+    let read = generated(0x2d);
+    let inbox = frame(&json!(["REQ", read, {"kinds": [1059], "#p": [alice()]}]));
+    let crossed = [
+        (w.a_inbox, 0, inbox),
+        (w.loc_x, 1, neg_open("a")),
+        (w.loc_x, 1, close(&read)),
+        (w.loc_x, 1, neg_close("a")),
+    ];
+    assert_eq!(unknown(&w, &crossed), [2]);
+}
+
+#[test]
+fn an_excused_id_is_refused_wherever_it_is_named_again() {
+    let w = world();
+    let id = generated(0x3c);
+    let cut = || {
+        vec![
+            (w.loc_x, 0, neg_open("a")),
+            (w.loc_x, 0, close(&id)),
+            (w.loc_x, 0, neg_close("a")),
+        ]
+    };
+    let mut reused = cut();
+    let inbox = frame(&json!(["REQ", id, {"kinds": [1059], "#p": [alice()]}]));
+    reused.push((w.a_inbox, 1, inbox));
+    assert_eq!(unknown(&w, &reused), [3], "in a REQ on another relay");
+    let mut reused = cut();
+    reused.push((w.loc_x, 0, neg_open(&id)));
+    assert_eq!(unknown(&w, &reused), [3], "in a NEG-OPEN");
+    let twice = [
+        (0, neg_open("a")),
+        (0, neg_open("b")),
+        (0, close(&id)),
+        (0, close(&id)),
+    ];
+    assert_eq!(unknown_on_location(&w, twice), [3], "in a second CLOSE");
+}
+
+#[test]
+fn a_cut_neg_session_never_excuses_its_own_id() {
+    let w = world();
+    let own = generated(0x4b);
+    let frames = [(0, neg_open(&own)), (0, close(&own)), (0, neg_close(&own))];
+    assert_eq!(unknown_on_location(&w, frames), [1]);
+}
+
+#[test]
+fn a_cut_neg_session_excuses_no_id_the_sdk_does_not_make() {
+    let w = world();
+    let id = generated(0x5a);
+    for near_miss in [
+        "sub-never".to_owned(),
+        "0123456789abcdef_group_dyn".to_owned(),
+        id[..31].to_owned(),
+        format!("{id}5"),
+        format!("{}A", &id[..31]),
+        format!("{}g", &id[..31]),
+    ] {
+        let frames = [(0, neg_open("a")), (0, close(&near_miss))];
+        assert_eq!(unknown_on_location(&w, frames), [1], "{near_miss}");
+    }
+}
+
+#[test]
+fn a_neg_session_closed_normally_leaves_no_close_to_excuse() {
+    let w = world();
+    let (one, two) = (generated(0x69), generated(0x78));
+    let normal = [
+        (0, neg_open("a")),
+        (0, neg_open("b")),
+        (0, neg_close("a")),
+        (0, neg_close("b")),
+        (0, close(&one)),
+    ];
+    assert_eq!(unknown_on_location(&w, normal), [4]);
+    let mixed = [
+        (0, neg_open("a")),
+        (0, neg_open("b")),
+        (0, neg_close("a")),
+        (0, close(&one)),
+        (0, neg_close("b")),
+        (0, close(&two)),
+    ];
+    assert_eq!(unknown_on_location(&w, mixed), [5]);
+}
+
 #[test]
 fn a_neg_open_must_open_with_the_empty_set_on_one_circle() {
     let w = world();

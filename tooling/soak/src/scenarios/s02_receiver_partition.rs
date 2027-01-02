@@ -73,7 +73,7 @@ use std::time::Duration;
 
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::live_sync::group_cursor_stream;
-use nostr::{Event, EventId};
+use nostr::prelude::{Event, EventId};
 
 use crate::nemesis::types::{DropClass, Fault};
 use crate::oracle::vacuity::{Canaries, ExpectationFloor, Observed};

@@ -14,12 +14,15 @@ library;
 
 import 'dart:typed_data';
 
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_service.dart';
@@ -27,6 +30,7 @@ import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/profile_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/app_in_front.dart';
 import '../mocks/mock_circle_service.dart';
 import '../mocks/mock_profile_service.dart';
 import '../mocks/mock_relay_service.dart';
@@ -57,6 +61,7 @@ MemberLocation _makeLoc(String pubkey, {double latitude = 37}) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  keepAppInFront();
 
   // ---------------------------------------------------------------------------
   // Helper: build a ProviderContainer with controlled dependencies.
@@ -596,7 +601,8 @@ void main() {
         expect(
           mock.methodCalls,
           contains('sealLocation'),
-          reason: 'anti-vacuity: the burst must have reached the publish loop, '
+          reason:
+              'anti-vacuity: the burst must have reached the publish loop, '
               'or the 0 below would prove nothing',
         );
         expect(
@@ -611,6 +617,121 @@ void main() {
         );
       },
     );
+
+    test('a circle whose seal the end of the background sends stopped is '
+        'neither published nor a fault', () async {
+      SharedPreferences.setMockInitialValues({
+        kLocationDisclosureAcceptedKey: true,
+      });
+      final circle = TestCircleFactory.createCircle(
+        mlsGroupId: const [1],
+        nostrGroupId: const [10],
+        members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+      );
+      final mock = MockCircleService(circles: [circle])..stopSeals = true;
+      final spy = _SpyHealthNotifier();
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(
+            _MockIdentityService(identity: _gateIdentity),
+          ),
+          locationServiceProvider.overrideWithValue(_FixedLocationService()),
+          circleServiceProvider.overrideWithValue(mock),
+          sharingHealthProvider.overrideWith(() => spy),
+          locationSharingServiceProvider.overrideWithValue(
+            LocationSharingService(
+              circleService: mock,
+              relayService: MockRelayService(),
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      expect(await container.read(locationPublisherProvider.future), 0);
+      expect(mock.methodCalls, contains('sealLocation'), reason: 'premise');
+      expect(mock.methodCalls, isNot(contains('publishSealedLocation')));
+      expect(spy.records, isEmpty);
+    });
+
+    for (final (how, through, sharing, latch, sealed) in [
+      (
+        'on screen without the focus, background sharing off',
+        AppLifecycleState.inactive,
+        false,
+        MockRelayService.new,
+        1,
+      ),
+      (
+        'off screen, background sharing off',
+        AppLifecycleState.hidden,
+        false,
+        MockRelayService.new,
+        0,
+      ),
+      (
+        'off screen, a token that cannot be read',
+        AppLifecycleState.hidden,
+        true,
+        () => MockRelayService()..latchThrows = StateError('latch'),
+        0,
+      ),
+      (
+        'off screen, both read and sharing on',
+        AppLifecycleState.hidden,
+        true,
+        MockRelayService.new,
+        1,
+      ),
+    ]) {
+      test(
+        '$how: $sealed location is sealed, and its verdict recorded',
+        () async {
+          SharedPreferences.setMockInitialValues({
+            kLocationDisclosureAcceptedKey: true,
+            kLocationDisclosureBackgroundAcceptedKey: true,
+            kBackgroundSharingKey: sharing,
+          });
+          final circle = TestCircleFactory.createCircle(
+            mlsGroupId: const [1],
+            nostrGroupId: const [10],
+            members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+          );
+          final mock = MockCircleService(circles: [circle]);
+          final spy = _SpyHealthNotifier();
+          final container = ProviderContainer(
+            overrides: [
+              relayServiceProvider.overrideWithValue(latch()),
+              identityServiceProvider.overrideWithValue(
+                _MockIdentityService(identity: _gateIdentity),
+              ),
+              locationServiceProvider.overrideWithValue(
+                _FixedLocationService(),
+              ),
+              circleServiceProvider.overrideWithValue(mock),
+              sharingHealthProvider.overrideWith(() => spy),
+              locationSharingServiceProvider.overrideWithValue(
+                LocationSharingService(
+                  circleService: mock,
+                  relayService: MockRelayService(),
+                ),
+              ),
+            ],
+          );
+          addTearDown(container.dispose);
+          await container.read(backgroundSharingLoadedProvider.future);
+          enterLifecycle(through);
+
+          await container.read(locationPublisherProvider.future);
+
+          expect(
+            mock.methodCalls.where((c) => c == 'sealLocation'),
+            hasLength(sealed),
+          );
+          expect(spy.records, List.filled(sealed, 'publish'));
+        },
+      );
+    }
 
     test(
       'returns 0 and never calls getCurrentLocation when disclosure flag is absent',
@@ -788,9 +909,7 @@ void main() {
             identityServiceProvider.overrideWithValue(
               _MockIdentityService(identity: gateIdentity),
             ),
-            locationServiceProvider.overrideWithValue(
-              _FixedLocationService(),
-            ),
+            locationServiceProvider.overrideWithValue(_FixedLocationService()),
             circleServiceProvider.overrideWithValue(mockCircle),
             locationSharingServiceProvider.overrideWithValue(locationService),
           ],
@@ -807,7 +926,8 @@ void main() {
         expect(
           mockCircle.methodCalls.where((m) => m == 'sealLocation').length,
           1,
-          reason: 'a quarantined circle has no group state to encrypt with, '
+          reason:
+              'a quarantined circle has no group state to encrypt with, '
               'so it must never reach the seal',
         );
       },
@@ -880,9 +1000,7 @@ void main() {
             identityServiceProvider.overrideWithValue(
               _MockIdentityService(identity: gateIdentity),
             ),
-            locationServiceProvider.overrideWithValue(
-              _FixedLocationService(),
-            ),
+            locationServiceProvider.overrideWithValue(_FixedLocationService()),
             circleServiceProvider.overrideWithValue(mockCircle),
             locationSharingServiceProvider.overrideWithValue(locationService),
           ],
@@ -906,81 +1024,77 @@ void main() {
   // ---------------------------------------------------------------------------
 
   group('memberLocationsProvider — commit-gap replay', () {
-    test(
-      "surfaces a location that arrived ONLY in a drive's replay, under "
-      'either live-sync setting',
-      () async {
-        // The one event the poll fetches folds NO result of its own: the
-        // peer's fix exists only in the buffer the engine replays when the
-        // driver's own drive confirms a staged commit, and it comes back in
-        // the ingest's outcome. Written to hold under BOTH compile-time
-        // branches of `liveSyncEnabled` — the flag-on read takes
-        // `cachedLocations`, the flag-off read re-polls and returns the same
-        // cache — because the flag is a `bool.fromEnvironment` const and the
-        // coverage gate runs the suite in both configurations.
-        final peerFix = DecryptedLocation(
-          senderPubkey: _otherPubkey,
-          latitude: 51.5,
-          longitude: -0.12,
-          geohash: 'gcpv',
-          timestamp: DateTime.now(),
-          expiresAt: DateTime.now().add(const Duration(hours: 1)),
-        );
-        final selectedCircle = TestCircleFactory.createCircle();
-        final mockRelay = MockRelayService(
-          groupMessages: const [
-            '{"id":"evtStaging","kind":445,"content":"enc"}',
+    test("surfaces a location that arrived ONLY in a drive's replay, under "
+        'either live-sync setting', () async {
+      // The one event the poll fetches folds NO result of its own: the
+      // peer's fix exists only in the buffer the engine replays when the
+      // driver's own drive confirms a staged commit, and it comes back in
+      // the ingest's outcome. Written to hold under BOTH compile-time
+      // branches of `liveSyncEnabled` — the flag-on read takes
+      // `cachedLocations`, the flag-off read re-polls and returns the same
+      // cache — because the flag is a `bool.fromEnvironment` const and the
+      // coverage gate runs the suite in both configurations.
+      final peerFix = DecryptedLocation(
+        senderPubkey: _otherPubkey,
+        latitude: 51.5,
+        longitude: -0.12,
+        geohash: 'gcpv',
+        timestamp: DateTime.now(),
+        expiresAt: DateTime.now().add(const Duration(hours: 1)),
+      );
+      final selectedCircle = TestCircleFactory.createCircle();
+      final mockRelay = MockRelayService(
+        groupMessages: const ['{"id":"evtStaging","kind":445,"content":"enc"}'],
+      );
+      final mockCircle = MockCircleService()
+        ..decryptLocationResults = [
+          [
+            LocationEventResult(
+              kind: LocationEventKind.location,
+              location: peerFix,
+              mlsGroupId: selectedCircle.mlsGroupId,
+              epoch: 0,
+            ),
           ],
-        );
-        final mockCircle = MockCircleService()
-          ..decryptLocationResults = [
-            [
-              LocationEventResult(
-                kind: LocationEventKind.location,
-                location: peerFix,
-                mlsGroupId: selectedCircle.mlsGroupId,
-                epoch: 0,
-              ),
-            ],
-          ];
+        ];
 
-        final locationService = LocationSharingService(
-          circleService: mockCircle,
-          relayService: mockRelay,
-        );
-        // The receive pass whose ingest hands the replay back. It runs on the
-        // service, not in the provider.
-        await locationService.fetchMemberLocations(circle: selectedCircle);
+      final locationService = LocationSharingService(
+        circleService: mockCircle,
+        relayService: mockRelay,
+      );
+      // The receive pass whose ingest hands the replay back. It runs on the
+      // service, not in the provider.
+      await locationService.fetchMemberLocations(circle: selectedCircle);
 
-        final container = ProviderContainer(
-          overrides: [
-            identityServiceProvider.overrideWithValue(
-              _MockIdentityService(
-                identity: Identity(
-                  pubkeyHex: _selfPubkey,
-                  npub: 'npub1self',
-                  createdAt: DateTime(2025),
-                ),
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(
+            _MockIdentityService(
+              identity: Identity(
+                pubkeyHex: _selfPubkey,
+                npub: 'npub1self',
+                createdAt: DateTime(2025),
               ),
             ),
-            locationSharingServiceProvider.overrideWithValue(locationService),
-            selectedCircleProvider.overrideWithValue(selectedCircle),
-            profileServiceProvider.overrideWithValue(MockProfileService()),
-          ],
-        );
-        addTearDown(container.dispose);
+          ),
+          locationSharingServiceProvider.overrideWithValue(locationService),
+          selectedCircleProvider.overrideWithValue(selectedCircle),
+          profileServiceProvider.overrideWithValue(MockProfileService()),
+        ],
+      );
+      addTearDown(container.dispose);
 
-        final result = await container.read(memberLocationsProvider.future);
+      final result = await container.read(memberLocationsProvider.future);
 
-        expect(
-          result.map((loc) => loc.pubkey),
-          [_otherPubkey],
-          reason: 'the engine delivers a buffered message once; a replay the '
-              'provider never sees is a pin that never appears',
-        );
-        expect(result.single.latitude, 51.5);
-      },
-    );
+      expect(
+        result.map((loc) => loc.pubkey),
+        [_otherPubkey],
+        reason:
+            'the engine delivers a buffered message once; a replay the '
+            'provider never sees is a pin that never appears',
+      );
+      expect(result.single.latitude, 51.5);
+    });
   });
 }
 
@@ -1091,11 +1205,8 @@ class _RecordingLocationService implements LocationService {
 /// after recording).
 class _FixedLocationService implements LocationService {
   @override
-  Future<Position> getCurrentLocation() async => Position(
-    latitude: 37,
-    longitude: -122,
-    timestamp: DateTime.now(),
-  );
+  Future<Position> getCurrentLocation() async =>
+      Position(latitude: 37, longitude: -122, timestamp: DateTime.now());
 
   @override
   Future<Position> getCurrentLocationFresh() async => getCurrentLocation();
@@ -1114,4 +1225,20 @@ class _FixedLocationService implements LocationService {
   @override
   Future<LocationPermissionStatus> checkPermission() async =>
       LocationPermissionStatus.always;
+}
+
+/// Counts what a publish tells the sharing-health model.
+class _SpyHealthNotifier extends SharingHealthNotifier {
+  final List<String> records = [];
+
+  @override
+  SharingHealth build() => SharingHealth.healthy;
+
+  @override
+  void recordPublishOutcome(String circleKey, {required bool acked}) =>
+      records.add('publish');
+
+  @override
+  void recordDeferredSend(String circleKey, {bool byUser = false}) =>
+      records.add('deferred');
 }

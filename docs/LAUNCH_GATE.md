@@ -1133,14 +1133,19 @@ release keeps them (`session-v2.sqlite` and `circles-v2.db`, SQLCipher-encrypted
 under fixed test keys, the MLS key read through the keyring as the app reads
 it), its founder's stores, and the three events the member had not yet seen —
 a location in its epoch, a commit removing the third member, a location in
-the next epoch. The test opens them with the current code through
-`CircleManager::new`, the production opener, so every migration and
-first-open pass runs, and requires: both stores opened, not re-created (each
-file's SQLCipher salt is unchanged) and no storage reset run; the circle
-listed, live, with its roster and epoch; the peer's last-known fix, a
-petname, an unsent profile edit and an added inbox relay still there; the
-three events decrypted and applied in order; and a location the updated
-member seals read by the founder's store, opened the same way. The same
+the next epoch. The test opens them with the current code through the open
+`CircleManager::new` is — the same stores, keys and storage options — with
+clocks and a relay map the test sets
+(`CircleManager::new_as_shipped_for_test`), so every migration and first-open
+pass runs, and requires: both stores opened, not re-created (each file's
+SQLCipher salt is unchanged), no storage reset run and no hold of the session
+left refused; the circle listed, live, with its roster, epoch and relay; the
+peer's last-known fix, a petname, an unsent profile edit and an added inbox
+relay still there; then, in that same session, the three events decrypted and
+applied in order, and a location sealed and acknowledged by the circle's
+relay, which was sent it once and no other relay at all; and that event, as
+the relay holds it, read by the founder's store, opened the same way. Each
+relay a store names is a loopback relay of the test's process. The same
 checks run on a world the current code builds, so the generator
 (`haven-core/tests/upgrade_world/mod.rs`) cannot rot.
 
@@ -1213,15 +1218,15 @@ the founder's identity, already a member, and this build's member is no
 admin, so an older release joining a circle this build creates or invites it
 to is not proved. A fixture's locations pass their NIP-40
 `expiration` minutes after it is written, and expiration is no receive screen;
-the test takes each event in with the drive's clock reading the instant it was
-made (`upgrade_world::receive`) and reads the last-known store at the
-fixture's own instant, so the calendar cannot age a fixture (it passes run
-three years ahead under `faketime`). A receive change that judged events by
-the wall clock or by MDK's own clock, which no host can set, would fail it at
-the first location: fix that change, never the fixture.
+the test takes each event in with the member's own clock reading the instant it
+was made (`upgrade_world::Member::receive`), steps MDK's convergence clock
+instead of waiting for it, and reads the last-known store at the fixture's own
+instant, so the calendar cannot age a fixture. A receive change that judged
+events by the system's clock would fail it at the first location: fix that
+change, never the fixture.
 
 **Which releases must survive.** Every release from v0.1.13 on keeps its
-stores under the MDK v0.10.4 names (`session-v2.sqlite`, `circles-v2.db`),
+stores under the names Haven uses today (`session-v2.sqlite`, `circles-v2.db`),
 which the one-time storage reset (`haven-core/src/storage_reset.rs`,
 `hard_reset_first_open.rs`) never touches: an update from any of them must
 keep every circle. Only installs from before v0.1.13 are reset on purpose.
@@ -1259,13 +1264,13 @@ The build directory must be the tag's own: cargo names a path crate's
 artifact by its place in its workspace, so a `CARGO_TARGET_DIR` shared with
 another checkout links whichever `haven-core` was built there last.
 
-If the tag predates the generator, copy `haven-core/tests/upgrade_world/` and
-`haven-core/examples/upgrade_fixture.rs` from this tree into the worktree
-first, adapting them to that tag's API (keep the change small and commit it
-beside the fixture). Copy the output to
+If the tag predates the generator, copy `haven-core/tests/upgrade_world/`,
+`haven-core/tests/helpers/` and `haven-core/examples/upgrade_fixture.rs` from
+this tree into the worktree first, adapting them to that tag's API (keep the
+change small and commit it beside the fixture). Copy the output to
 `haven-core/tests/fixtures/upgrade/vX.Y.Z/` with a `README.md` naming the tag,
-its commit, the command, the generator source used and each file's SHA-256,
-as `v0.1.19/README.md` does. Never regenerate a committed fixture with newer
+its commit, the command, the generator source used and each file's SHA-256, as
+`v0.1.19/README.md` does. Never regenerate a committed fixture with newer
 code: that would test the new code against itself.
 
 Write its `release_peer.env` as `v0.1.19/release_peer.env` is written: the

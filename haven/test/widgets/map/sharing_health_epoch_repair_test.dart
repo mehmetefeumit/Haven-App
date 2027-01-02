@@ -188,12 +188,13 @@ void main() {
       expect(find.byKey(WidgetKeys.sharingHealthRepairButton), findsNothing);
     });
 
-    testWidgets('a successful repair says it was sent, not that it worked', (
-      tester,
-    ) async {
-      await pumpWith(tester, const EpochRepairApplied());
-      expect(find.text(l10n.sharingHealthRepairSent), findsOneWidget);
-    });
+    testWidgets(
+      'an accepted repair shows the repair answer and not another one',
+      (tester) async {
+        await pumpWith(tester, const EpochRepairScheduled());
+        expect(find.text(l10n.sharingHealthRepairScheduled), findsOneWidget);
+      },
+    );
 
     testWidgets('a retryable skip still says something', (tester) async {
       // A tap that produces no visible change reads as a broken button. These
@@ -228,12 +229,12 @@ void main() {
 
   group('copy accuracy', () {
     testWidgets('no repair string claims forward secrecy', (tester) async {
-      await pumpWith(tester, const EpochRepairApplied());
+      await pumpWith(tester, const EpochRepairScheduled());
       // The repair gives this circle new keys, and promises nothing about
       // what was sent before.
       const forbidden = ['forward secrecy', 'perfect forward'];
       final strings = [
-        l10n.sharingHealthRepairSent,
+        l10n.sharingHealthRepairScheduled,
         l10n.sharingHealthBodyUnrecoverable,
         l10n.sharingHealthRepairHintAnyMember,
       ];
@@ -251,7 +252,7 @@ void main() {
     testWidgets('the Repair hint names no role and keeps its "may"', (
       tester,
     ) async {
-      await pumpWith(tester, const EpochRepairApplied(), tap: false);
+      await pumpWith(tester, const EpochRepairScheduled(), tap: false);
       final hint = l10n.sharingHealthRepairHintAnyMember;
       expect(
         hint.toLowerCase(),
@@ -278,7 +279,7 @@ void main() {
     testWidgets('the success copy does not promise instant recovery', (
       tester,
     ) async {
-      await pumpWith(tester, const EpochRepairApplied());
+      await pumpWith(tester, const EpochRepairScheduled());
       // Peers apply the commit when they next receive it, so delivery does
       // not resume the moment this returns.
       const overclaims = [
@@ -287,7 +288,7 @@ void main() {
         'fixed',
         'now receiving',
       ];
-      final copy = l10n.sharingHealthRepairSent.toLowerCase();
+      final copy = l10n.sharingHealthRepairScheduled.toLowerCase();
       for (final needle in overclaims) {
         expect(
           copy.contains(needle),
@@ -334,7 +335,7 @@ void main() {
       for (final outcome in const [
         EpochRepairSkipped(SkipReasonFfi.epochUnrecoverable),
         EpochRepairSkipped(SkipReasonFfi.rotatedRecently),
-        EpochRepairApplied(),
+        EpochRepairScheduled(),
       ]) {
         await pumpWith(tester, outcome, health: _publishFailing);
         expect(_remedy, findsNothing, reason: '$outcome against a send fault');

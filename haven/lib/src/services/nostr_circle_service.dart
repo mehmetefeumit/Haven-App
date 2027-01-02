@@ -34,6 +34,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/rust/api.dart' as frb_api;
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_change_driver.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/fresh_secret.dart';
@@ -72,6 +73,7 @@ class NostrCircleService implements CircleService {
     bool Function()? isForegrounded,
     CircleChangeDriver? changeDriver,
     Future<void> Function()? settleForeground,
+    BackgroundSendsRead backgroundSends = unreadBackgroundSends,
     Future<CircleNamesPreviewFfi> Function({required String dataDir})?
     circleNamesReader,
   }) : _relayService = relayService,
@@ -81,6 +83,7 @@ class NostrCircleService implements CircleService {
                ? relayService as CircleChangeDriver
                : null),
        _appInFront = appIsResumed,
+       _backgroundSends = backgroundSends,
        _readCircleNames = circleNamesReader ?? frb_api.circleNamesPreview,
        _settleForeground = settleForeground,
        _sessionHandover = sessionHandover,
@@ -110,6 +113,7 @@ class NostrCircleService implements CircleService {
     required RelayService relayService,
     required CircleManagerFfi injectedManager,
     CircleChangeDriver? changeDriver,
+    BackgroundSendsRead backgroundSends = unreadBackgroundSends,
     @visibleForTesting bool Function()? appInFront,
     @visibleForTesting Future<void> Function()? settleForeground,
   }) : _relayService = relayService,
@@ -122,6 +126,7 @@ class NostrCircleService implements CircleService {
        // change it could ask for is refused by the engine, whatever the
        // binding of the isolate reads.
        _appInFront = appInFront ?? _neverInFront,
+       _backgroundSends = backgroundSends,
        _settleForeground = settleForeground,
        _dataDirectoryProvider = const PathProviderDataDirectory(),
        _keyringInitializer = initKeyringStore,
@@ -155,6 +160,9 @@ class NostrCircleService implements CircleService {
   final bool Function() _appInFront;
 
   static bool _neverInFront() => false;
+
+  /// What an event's ingest may send away from the foreground.
+  final BackgroundSendsRead _backgroundSends;
 
   /// Lets the app's own live session settle its foreground claim.
   final Future<void> Function()? _settleForeground;
@@ -488,8 +496,9 @@ class NostrCircleService implements CircleService {
       CircleManagerFfi manager;
       try {
         manager = await open();
-      } on Object {
-        // The open can fail because another isolate in this process holds the
+      } on OpenFailureFfi catch (e) {
+        if (e.kind != OpenFailureKindFfi.sessionHeld) rethrow;
+        // The open failed because another isolate in this process holds the
         // Rule-14 guard — in practice the Android foreground service, which can
         // win the race on a cold auto-restart before any Activity exists.
         // Retrying alone never helps: every retry hits the same held guard, and
@@ -622,8 +631,10 @@ class NostrCircleService implements CircleService {
     final ForceReleaseOutcomeFfi outcome;
     try {
       outcome = await forceRelease();
-      debugPrint('[CircleService] orphaned live session released: '
-          '${outcome.name}');
+      debugPrint(
+        '[CircleService] orphaned live session released: '
+        '${outcome.name}',
+      );
     } on Object catch (e) {
       debugPrint('[CircleService] force release failed: ${e.runtimeType}');
       return false;
@@ -783,7 +794,6 @@ class NostrCircleService implements CircleService {
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -800,15 +810,6 @@ class NostrCircleService implements CircleService {
     await _refuseIfRosterFull();
 
     try {
-      // Validate identity secret bytes length
-      if (identitySecretBytes.length != 32) {
-        // Never the actual length (Security Rule 6: no key-material
-        // exposure, and a wrong secret length is itself a fact about it).
-        throw const CircleServiceException(
-          'Invalid identity secret bytes length',
-        );
-      }
-
       // Convert KeyPackageData to MemberKeyPackageFfi
       final members = memberKeyPackages
           .map(
@@ -824,7 +825,6 @@ class NostrCircleService implements CircleService {
 
       final outcome = await _driver('Failed to create circle').createCircle(
         circle: manager,
-        identitySecretBytes: identitySecretBytes,
         members: members,
         name: name,
         description: description,
@@ -845,13 +845,10 @@ class NostrCircleService implements CircleService {
         if (outcome.refusal == RefusalFfi.noLocationRelay) {
           throw const CircleNoLocationRelayException();
         }
-        if (outcome.refusal == RefusalFfi.circleFull) {
-          throw const CircleFullException();
-        }
         throw const CircleServiceException('Failed to create circle');
       }
 
-      // Founded is canonical on return (MDK v0.10.4 `FoundingGroupCreated`).
+      // Founded is canonical on return (MDK's `FoundingGroupCreated`).
       // Each founding Welcome has its own delivery record: one no relay took
       // during the call is sent again from it by later foreground drives.
       final circle = Circle(
@@ -871,6 +868,8 @@ class NostrCircleService implements CircleService {
         welcomesSent: outcome.welcomesSent,
         welcomesTotal: outcome.welcomesTotal,
         unsentNpubs: unsentNpubs(outcome.unsentRecipients, memberKeyPackages),
+        reinviteOwed: outcome.reinviteOwed,
+        welcomeTooLarge: outcome.welcomeTooLarge,
       );
     } on CircleServiceException {
       rethrow;
@@ -1067,6 +1066,8 @@ class NostrCircleService implements CircleService {
         throw const InvitationNeedsNewInviteException();
       case AcceptFailureFfi.rejoinConfirmationRequired:
         throw const InvitationRejoinConfirmationRequiredException();
+      case AcceptFailureFfi.ownChangeUnresolved:
+        throw const InvitationOwnChangeUnresolvedException();
       case null:
         return;
     }
@@ -1117,11 +1118,9 @@ class NostrCircleService implements CircleService {
       // Torn down (logout) after `manager` was captured: no intent is written
       // on the wiped handle.
       if (_wiped) throw const CircleServiceException('Failed to leave circle');
-      final outcome = await _driver('Failed to leave circle').leave(
-        circle: manager,
-        mlsGroupId: mlsGroupId,
-        foreground: await _foreground(),
-      );
+      final outcome = await _driver(
+        'Failed to leave circle',
+      ).leave(circle: manager, mlsGroupId: mlsGroupId);
       final delivery = leaveDeliveryOf(outcome.status);
       debugPrint('[Leave] ${outcome.status.name}');
       return delivery;
@@ -1129,17 +1128,6 @@ class NostrCircleService implements CircleService {
       rethrow;
     } on Object catch (e) {
       debugPrint('[Leave] failed: ${e.runtimeType}');
-      throw const CircleServiceException('Failed to leave circle');
-    }
-  }
-
-  @override
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId}) async {
-    final manager = await _ensureInitialized();
-    try {
-      await manager.completeLeave(mlsGroupId: Uint8List.fromList(mlsGroupId));
-    } on Object catch (e) {
-      debugPrint('[Leave] disbanded circle: ${e.runtimeType}');
       throw const CircleServiceException('Failed to leave circle');
     }
   }
@@ -1206,6 +1194,7 @@ class NostrCircleService implements CircleService {
         welcomesDelivered: outcome.welcomesDelivered,
         welcomesTotal: outcome.welcomesTotal,
         reinviteOwed: outcome.reinviteOwed,
+        welcomeTooLarge: outcome.welcomeTooLarge,
       );
     } on CircleServiceException {
       rethrow;
@@ -1294,10 +1283,18 @@ class NostrCircleService implements CircleService {
     // is more work than strictly needed and exactly the drain we want, and it
     // is the seam that already exists rather than a second fetch path.
     try {
-      await _relayService.runCatchup(
-        circle: manager,
-        ownPubkeyHex: selfPubkeyHex,
+      final sends = await sweepSendsInFront(
+        _relayService,
+        inFront: _appInFront,
+        window: const Duration(seconds: kSweepSecs),
       );
+      if (sends != null) {
+        await _relayService.runCatchup(
+          circle: manager,
+          ownPubkeyHex: selfPubkeyHex,
+          sends: sends,
+        );
+      }
     } on Object catch (e) {
       debugPrint('[EpochRepair] pre-fetch failed: ${e.runtimeType}');
     }
@@ -1326,17 +1323,8 @@ class NostrCircleService implements CircleService {
         return EpochRepairSkipped(skipped);
       case RepairKindFfi.deferred_:
         return const EpochRepairDeferred();
-      case RepairKindFfi.rotated:
-        final rotated = outcome.rotated;
-        if (rotated == null) break;
-        switch (_delivered(rotated)) {
-          case ChangeDelivery.applied:
-            return const EpochRepairApplied();
-          case ChangeDelivery.awaitingRelays:
-            return const EpochRepairAwaitingRelays();
-          case ChangeDelivery.rejected:
-            break;
-        }
+      case RepairKindFfi.scheduled:
+        return const EpochRepairScheduled();
       case RepairKindFfi.refused:
         // A routing collision holds the circle as a send gate does.
         if (outcome.refusal == RefusalFfi.routingCollision) {
@@ -1374,6 +1362,7 @@ class NostrCircleService implements CircleService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async {
     final manager = await _ensureInitialized();
     try {
@@ -1382,7 +1371,8 @@ class NostrCircleService implements CircleService {
         mlsGroupId: mlsGroupId,
         latitude: latitude,
         longitude: longitude,
-        foreground: _appInFront(),
+        inFront: _appInFront,
+        sendsEpoch: sendsEpoch,
       );
       if (outcome.errored) {
         debugPrint('[Circle] seal drive ended on an error');
@@ -1390,6 +1380,9 @@ class NostrCircleService implements CircleService {
       final replayed = absorbReplayed(outcome.replayed);
       final sealed = outcome.sealed;
       if (sealed != null) return LocationSealed(sealed, replayed: replayed);
+      if (outcome.heldBy == SendHeldFfi.stopped) {
+        return LocationSendStopped(replayed: replayed);
+      }
       return LocationSendHeld(replayed: replayed);
     } on CircleServiceException {
       rethrow;
@@ -1401,12 +1394,10 @@ class NostrCircleService implements CircleService {
 
   @override
   Future<LocationPublishFfi> publishSealedLocation(LocationSealed seal) async {
-    final manager = await _ensureInitialized();
     try {
-      return await _driver('Failed to publish location').publishLocation(
-        circle: manager,
-        sealed: seal.sealed,
-      );
+      return await _driver(
+        'Failed to publish location',
+      ).publishLocation(sealed: seal.sealed);
     } on CircleServiceException {
       rethrow;
     } on Object catch (e) {
@@ -1431,10 +1422,8 @@ class NostrCircleService implements CircleService {
     return switch (kind) {
       LocationMessageResultKindFfi.location => LocationEventKind.location,
       LocationMessageResultKindFfi.joined => LocationEventKind.joined,
-      LocationMessageResultKindFfi.groupUpdate =>
-        LocationEventKind.groupUpdate,
-      LocationMessageResultKindFfi.invalidated =>
-        LocationEventKind.invalidated,
+      LocationMessageResultKindFfi.groupUpdate => LocationEventKind.groupUpdate,
+      LocationMessageResultKindFfi.invalidated => LocationEventKind.invalidated,
       LocationMessageResultKindFfi.unrecoverable =>
         LocationEventKind.unrecoverable,
     };
@@ -1447,7 +1436,8 @@ class NostrCircleService implements CircleService {
       final outcome = await _driver('Failed to decrypt location').ingest(
         circle: manager,
         eventJson: eventJson,
-        foreground: _appInFront(),
+        inFront: _appInFront,
+        background: _backgroundSends,
       );
       if (outcome.errored) {
         debugPrint('[Circle] ingest drive ended on an error');
@@ -1456,9 +1446,7 @@ class NostrCircleService implements CircleService {
         results: outcome.replayed.map(_convertLocationEventResult).toList(),
         held: switch (outcome.verdict) {
           ReceiveVerdictFfi.deferred_ => true,
-          ReceiveVerdictFfi.applied ||
-          ReceiveVerdictFfi.noEvidence ||
-          ReceiveVerdictFfi.stranded => false,
+          ReceiveVerdictFfi.applied || ReceiveVerdictFfi.noEvidence => false,
         },
       );
     } on CircleServiceException {
@@ -1848,7 +1836,7 @@ class NostrCircleService implements CircleService {
   Future<List<String>> unmadeRemovalMembers(List<int> mlsGroupId) async {
     final manager = await _ensureInitialized();
     try {
-      return manager.unmadeRemovalMembers(mlsGroupId: mlsGroupId);
+      return await manager.unmadeRemovalMembers(mlsGroupId: mlsGroupId);
     } on Object catch (e) {
       debugPrint('[Recovery] removal read failed: ${e.runtimeType}');
       throw const CircleServiceException('Failed to read the circle');

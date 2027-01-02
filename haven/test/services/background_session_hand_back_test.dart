@@ -37,6 +37,7 @@ import 'package:haven/src/services/subscription_service.dart'
     show LiveSyncStopOutcome;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/background_task_fakes.dart';
 
@@ -354,11 +355,7 @@ void main() {
       // The foreground has held the session since: what its drives left
       // stored is not what that wait was named for.
       final relay = FakeNostrRelayService()
-        ..driveOutcome = ResumeOutcomeFfi(
-          withdrawn: const [],
-          requeued: const [],
-          replayed: const [],
-          errored: false,
+        ..nextDrive = driveOutcome(
           retryAfterMs: BigInt.from(const Duration(hours: 1).inMilliseconds),
         );
       final harness = await holdingService(relay: relay);
@@ -561,11 +558,21 @@ void main() {
         reason: 'premise: the cycle is inside its stored-record drive',
       );
       await _stampForeground();
+      final ended = harness.relay.sendsEnded;
       harness.handler.onReceiveData(kForegroundResumedSignal);
+      expect(
+        harness.relay.sendsEnded,
+        ended + 1,
+        reason:
+            'the drive holding the session sends nothing more, and at '
+            'once: the foreground makes the rest',
+      );
       await pumpEventQueue();
 
       expect(registry.released, isEmpty);
 
+      // What the core answers a drive the resume cut short.
+      harness.relay.nextDrive = driveOutcome(cutShort: true);
       harness.relay.driveGate!.complete();
       await cycle;
       await harness.handler.handingBackForTest;

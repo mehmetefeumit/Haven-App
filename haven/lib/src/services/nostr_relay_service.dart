@@ -27,8 +27,10 @@ import 'package:haven/src/rust/api.dart';
 // function can be called from the identically-named method below without
 // shadowing/recursion.
 import 'package:haven/src/rust/api.dart' as rust_ffi;
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_change_driver.dart';
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/relay_service.dart';
 import 'package:meta/meta.dart' show useResult;
 
@@ -39,48 +41,6 @@ import 'package:meta/meta.dart' show useResult;
 export 'package:haven/src/services/data_directory_provider.dart'
     show DataDirectoryProvider, PathProviderDataDirectory;
 
-/// Turns a Rust `KeyPackage` maintenance tick's counters into the three-way
-/// [KeyPackageMaintenanceOutcome].
-///
-/// A top-level function rather than a private method because it is the whole
-/// of the health verdict, and it must stay provable without an FFI bridge:
-/// `KpMaintenanceOutcomeFfi` is a plain generated value type, so every branch
-/// here is reachable from a host `flutter test`.
-///
-/// **The Rust action alone is NOT the verdict.** It names the branch the tick
-/// took, not what that branch achieved, and several of its values are
-/// ambiguous about whether anything actually landed. Before this function
-/// existed, every one of those ambiguities resolved to "healthy":
-///
-/// - `alreadyHealthy` is also what the tick reports when it probed nothing.
-///   `decide_kp_maintenance` fails closed on an empty responder set ("we cannot
-///   confirm a drop, so do nothing"), which is right as a *decision* and wrong
-///   as a *verdict*: a tick that reached no relay confirmed no canonical
-///   either. Only `respondersProbed > 0` makes it health. The same shape is
-///   returned when the account has no `KeyPackage` relays configured at all —
-///   `relaysTargeted` is the only field that separates those two, and their
-///   remedies are opposite (retry the network vs. add a relay), so the split
-///   is made here rather than left to each caller.
-/// - `republishedStableD` / `republishedFreshD` / the two `rotated*` values are
-///   all picked by `RelayManagerFfi::republish_key_package` *before* it knows
-///   whether the write was acked; the ack is reported separately, through
-///   `relaysHealed` — which is `0` when `publish_event` returned
-///   `AllRelaysFailed`. That counter is the one the pre-fix Dart result type
-///   dropped, so a `KeyPackage` that reached no relay arrived in Dart labelled
-///   "republished" and the login publisher scored it as success.
-/// - `expiredInitKeyPurged` is set on any tick that deleted the tracked
-///   package's private `init_key` at `Lifetime.not_after`. It fires
-///   independently of the action — including on ticks where no relay was even
-///   contacted — and once it is set the account cannot be invited through that
-///   package at all, whatever else the tick reports.
-/// - `retiredMalformedSlot` marks a tick that COMPLETED the one-time retirement
-///   of a pre-width-fix `d` slot. It rides on whichever verdict that tick's own
-///   relay work earned — a re-point is a publish and reports as one, an
-///   adoption or a retraction-only run is health — because completing the
-///   migration is not by itself evidence that a relay is serving anything.
-///
-/// Reads only counters, booleans and a closed enum; carries nothing that could
-/// leak (Security Rule 4/6/8).
 /// Maps the FFI subscription-health action to the service enum.
 ///
 /// A top-level function rather than a private method for the same reason
@@ -161,6 +121,8 @@ RelayListCategoryResult mapRelayListCategory(RelayListCategoryOutcomeFfi c) {
       RelayListMaintenanceAction.nothingConfigured,
     RelayListActionFfi.unacknowledged =>
       RelayListMaintenanceAction.unacknowledged,
+    RelayListActionFfi.awaitingForeground =>
+      RelayListMaintenanceAction.awaitingForeground,
   };
   return RelayListCategoryResult(
     action: action,
@@ -172,23 +134,56 @@ RelayListCategoryResult mapRelayListCategory(RelayListCategoryOutcomeFfi c) {
             action == RelayListMaintenanceAction.unacknowledged),
     respondersProbed: c.respondersProbed,
     relayErrors: c.relayErrors,
+    clockRejected: c.clockRejected,
   );
 }
 
+/// Turns a Rust `KeyPackage` maintenance tick's counters into a
+/// [KeyPackageMaintenanceOutcome].
+///
+/// A top-level function rather than a private method because it is the whole
+/// of the health verdict, and it must stay provable without an FFI bridge:
+/// `KpMaintenanceOutcomeFfi` is a plain generated value type, so every branch
+/// here is reachable from a host `flutter test`.
+///
+/// **The Rust action alone is NOT the verdict.** It names the branch the tick
+/// took, not what that branch achieved, and several of its values are
+/// ambiguous about whether anything actually landed. Before this function
+/// existed, every one of those ambiguities resolved to "healthy":
+///
+/// - `alreadyHealthy` is also what the tick reports when it probed nothing.
+///   MDK decides whether the package is replaced; the core's
+///   `KpMaintenanceOutcome::of_tick` only reports the tick, as
+///   `alreadyHealthy` whenever it seeded no slot, replaced nothing and no
+///   relay took anything. That is no *verdict*: a tick that reached no relay
+///   confirmed no canonical either. Only `respondersProbed > 0` makes it
+///   health. The same shape is returned when the account has no `KeyPackage`
+///   relays configured at all — `relaysTargeted` is the only field that
+///   separates those two, and their remedies are opposite (retry the network
+///   vs. add a relay), so the split is made here rather than left to each
+///   caller.
+/// - `republishedStableD` / `rotatedExpiringMaterial` name the branch, not the
+///   answer: `relaysHealed` says whether a relay took the package.
+/// - `expiredInitKeyPurged` is true on every tick while the last package a
+///   relay took has ended, its private key deleted, and no relay has taken a
+///   replacement. It is independent of the action, and while it holds nobody
+///   can invite this account, whatever else the tick reports.
+///
+/// `awaitingForeground` is no verdict at all: the tick did nothing, away from
+/// the user's front.
+///
+/// Reads only counters, booleans and a closed enum; carries nothing that could
+/// leak (Security Rule 4/6/8).
 @visibleForTesting
 KeyPackageMaintenanceOutcome classifyKeyPackageMaintenance(
   KpMaintenanceOutcomeFfi r,
 ) {
   switch (r.action) {
+    case KpMaintenanceActionFfi.awaitingForeground:
+      return const KeyPackageMaintenanceAwaitingForeground();
     case KpMaintenanceActionFfi.republishedStableD:
-    case KpMaintenanceActionFfi.republishedFreshD:
-    // A lifetime rotation is a publish like any other, so it reads the same
-    // way: the action names the branch that ran, `relaysHealed` says whether a
-    // relay acked it. `isFreshSlotMinted` stays false below — a rotation
-    // re-mints the MATERIAL into the SAME `d` (the transport binding forbids a
-    // fresh slot for a routine replacement), so it is not a new slot.
+    // A replacement is a publish like any other, so it reads the same way.
     case KpMaintenanceActionFfi.rotatedExpiringMaterial:
-    case KpMaintenanceActionFfi.rotatedUnreadableLifetime:
       // "Sent" is not "acked" (Security Rule 13's principle, applied to the
       // reachability plane).
       if (r.relaysHealed == 0) {
@@ -201,29 +196,29 @@ KeyPackageMaintenanceOutcome classifyKeyPackageMaintenance(
               : KeyPackageFailureKind.publishNotAcked,
           relayErrors: r.relayErrors,
           expiredInitKeyPurged: r.expiredInitKeyPurged,
+          clockRejected: r.clockRejected,
         );
       }
       return KeyPackageMaintenancePublished(
         relaysAcked: r.relaysHealed,
-        isFreshSlotMinted: r.action == KpMaintenanceActionFfi.republishedFreshD,
         respondersProbed: r.respondersProbed,
         relayErrors: r.relayErrors,
         expiredInitKeyPurged: r.expiredInitKeyPurged,
-        isMalformedSlotRetired: r.retiredMalformedSlot,
         publishedCurrent: r.publishedCurrent,
+        clockRejected: r.clockRejected,
       );
     case KpMaintenanceActionFfi.alreadyHealthy:
     case KpMaintenanceActionFfi.seededD:
-      // The purge bound fires ahead of (and independently of) the relay work,
-      // so it can arrive on a no-publish action — including the
-      // no-relays-configured early return. The engine no longer holds the
-      // private half of whatever is on those relays, so nothing here can be
-      // health, however many canonicals the probe saw.
+      // Independent of the relay work, the no-relays-configured early return
+      // included: this device no longer holds the private half of whatever is
+      // on those relays, so nothing here can be health, however many
+      // canonicals the probe saw.
       if (r.expiredInitKeyPurged) {
         return KeyPackageMaintenanceFailed(
           KeyPackageFailureKind.initKeyPurgedUnreplaced,
           relayErrors: r.relayErrors,
           expiredInitKeyPurged: true,
+          clockRejected: r.clockRejected,
         );
       }
       // Nothing was probed, or nothing was found: either way this tick has no
@@ -241,11 +236,18 @@ KeyPackageMaintenanceOutcome classifyKeyPackageMaintenance(
         // telling the user to configure a relay that evidently exists.
         final nothingConfigured =
             r.relaysTargeted == 0 && r.respondersProbed == 0;
+        // Only a read that finished proves absence: `respondersProbed` counts
+        // completed handshakes, `relayErrors` those that then never answered.
+        final provenAbsent =
+            r.canonicalOnRelays == 0 && r.respondersProbed > r.relayErrors;
         return KeyPackageMaintenanceFailed(
           nothingConfigured
               ? KeyPackageFailureKind.noRelaysConfigured
+              : provenAbsent
+              ? KeyPackageFailureKind.missingOnRelays
               : KeyPackageFailureKind.noRelayResponded,
           relayErrors: r.relayErrors,
+          clockRejected: r.clockRejected,
         );
       }
       return KeyPackageMaintenanceHealthy(
@@ -253,8 +255,8 @@ KeyPackageMaintenanceOutcome classifyKeyPackageMaintenance(
         respondersProbed: r.respondersProbed,
         isStableSlotSeeded: r.action == KpMaintenanceActionFfi.seededD,
         relayErrors: r.relayErrors,
-        isMalformedSlotRetired: r.retiredMalformedSlot,
         publishedCurrent: r.publishedCurrent,
+        clockRejected: r.clockRejected,
       );
     case KpMaintenanceActionFfi.awaitingResetAcknowledgement:
       return KeyPackageMaintenanceFailed(
@@ -281,17 +283,18 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   /// [openPool] opens a pool; a test seam, [RelayManagerFfi.newInstance]
   /// unless given.
   ///
-  /// [onClockRejected] hears every driver entry's clock evidence: what the
-  /// relays of the drives it made blamed on this device's clock;
-  /// [onRelayAccepted], each change a relay acknowledged.
+  /// [onClockRejected] hears what the relays blamed on this device's clock,
+  /// by what was sent; [onRelayAccepted], each send a relay took. A location's
+  /// own verdict goes through neither: its caller reads it.
   ///
   /// [fixOf] builds the fix a seal takes; a test seam, built through
   /// [HavenCore] unless given.
   NostrRelayService({
     Future<CircleManagerFfi> Function()? circleManagerFactory,
     Future<RelayManagerFfi> Function()? openPool,
-    void Function(DeviceClockComplaintFfi complaint)? onClockRejected,
-    void Function()? onRelayAccepted,
+    void Function(ClockedSend send, DeviceClockComplaintFfi complaint)?
+    onClockRejected,
+    void Function(ClockedSend send)? onRelayAccepted,
     Future<LocationMessage> Function(double latitude, double longitude)? fixOf,
   }) : _circleManagerFactory = circleManagerFactory,
        _openPool = openPool ?? RelayManagerFfi.newInstance,
@@ -306,6 +309,7 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     RelayManagerFfi manager, {
     Future<CircleManagerFfi> Function()? circleManagerFactory,
   }) : _manager = manager,
+       _latchHandle = manager,
        _circleManagerFactory = circleManagerFactory,
        _openPool = RelayManagerFfi.newInstance,
        _onClockRejected = null,
@@ -315,26 +319,37 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
 
   final Future<CircleManagerFfi> Function()? _circleManagerFactory;
   final Future<RelayManagerFfi> Function() _openPool;
-  final void Function(DeviceClockComplaintFfi complaint)? _onClockRejected;
-  final void Function()? _onRelayAccepted;
+  final void Function(ClockedSend send, DeviceClockComplaintFfi complaint)?
+  _onClockRejected;
+  final void Function(ClockedSend send)? _onRelayAccepted;
   final Future<LocationMessage> Function(double latitude, double longitude)?
   _fixOf;
 
-  /// Hands a drive's clock evidence to [_onClockRejected], then [outcome].
-  T _heard<T>(T outcome, DeviceClockComplaintFfi? complaint) {
-    if (complaint != null) _onClockRejected?.call(complaint);
-    return outcome;
+  /// Tells what became of a [send]: the relays' [complaint] about this
+  /// device's clock, or, with none, that a relay [accepted] it. A complaint is
+  /// the later word where both are given.
+  void _hear(
+    ClockedSend send, {
+    required DeviceClockComplaintFfi? complaint,
+    bool accepted = false,
+  }) {
+    if (complaint != null) {
+      _onClockRejected?.call(send, complaint);
+    } else if (accepted) {
+      _onRelayAccepted?.call(send);
+    }
   }
 
-  /// As [_heard], for a change: one a relay acknowledged (`confirmed`) also
-  /// tells [_onRelayAccepted], since a relay took this device's timestamp —
-  /// not one the core found already so, which no relay was asked about.
-  T _heardChange<T>(T outcome, EvolutionOutcomeFfi? change) {
-    if (change?.status == PublishStatusFfi.confirmed &&
-        change?.alreadySo != true) {
-      _onRelayAccepted?.call();
-    }
-    return _heard(outcome, change?.clockRejected);
+  /// Hands a drive's clock evidence on, then [outcome]: its [complaint], and
+  /// whether a relay took a change ([accepted], its `changeNewlyAccepted`).
+  /// The core says the latter once, so every outcome that has it comes here.
+  T _heard<T>(
+    T outcome, {
+    required DeviceClockComplaintFfi? complaint,
+    required bool accepted,
+  }) {
+    _hear(ClockedSend.change, complaint: complaint, accepted: accepted);
+    return outcome;
   }
 
   final _DriveRegistry _drives = _DriveRegistry();
@@ -378,24 +393,22 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   /// Hands [complaint] to where this service's drives' clock evidence goes,
   /// as a drive would: what proves the provider's wiring.
   @visibleForTesting
-  void hearClockEvidenceForTest(DeviceClockComplaintFfi complaint) =>
-      _heard(null, complaint);
+  void hearClockEvidenceForTest(
+    ClockedSend send,
+    DeviceClockComplaintFfi complaint,
+  ) => _hear(send, complaint: complaint);
 
-  /// Reports one acknowledged change where this service reports them, as a
-  /// change a relay acknowledged would: what proves the provider's wiring.
+  /// Reports one [send] a relay took where this service reports them: what
+  /// proves the provider's wiring.
   @visibleForTesting
-  void hearRelayAcceptedForTest() => _heardChange(
-    null,
-    const EvolutionOutcomeFfi(
-      status: PublishStatusFfi.confirmed,
-      welcomesDelivered: 0,
-      welcomesTotal: 0,
-      reinviteOwed: false,
-      replayed: [],
-    ),
-  );
+  void hearRelayAcceptedForTest(ClockedSend send) =>
+      _hear(send, complaint: null, accepted: true);
 
   RelayManagerFfi? _manager;
+
+  /// The last pool opened, kept past [shutdown]: the latch it reads and moves
+  /// is the process's, and moving it must not wait for a pool to open.
+  RelayManagerFfi? _latchHandle;
   bool _initialized = false;
   Completer<void>? _initCompleter;
 
@@ -424,7 +437,7 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     // waiter through its own await, so nobody else needs it reported.
     _initCompleter = Completer<void>()..future.ignore();
     try {
-      _manager = await _openPool();
+      _manager = _latchHandle = await _openPool();
       _initialized = true;
       _initCompleter!.complete();
       _initCompleter = null;
@@ -468,6 +481,34 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   /// stop reads reaches no relay; never the iOS burst plane, which shuts its
   /// pool between bursts and opens it again.
   void latch() => _latched = true;
+
+  @override
+  Future<BigInt> backgroundSendsEpoch() async =>
+      (_latchHandle ?? await _ensureInitialized()).backgroundSendsEpoch();
+
+  @override
+  void endBackgroundSends() {
+    final handle = _latchHandle;
+    if (handle == null) {
+      unawaited(_openAndEndBackgroundSends());
+      return;
+    }
+    try {
+      handle.endBackgroundSends();
+    } on Object catch (e) {
+      debugPrint('[BackgroundSends] end failed: ${e.runtimeType}');
+    }
+  }
+
+  /// For an end asked for before this service opened anything: another
+  /// isolate of the process may still have a drive under way.
+  Future<void> _openAndEndBackgroundSends() async {
+    try {
+      (await _ensureInitialized()).endBackgroundSends();
+    } on Object catch (e) {
+      debugPrint('[BackgroundSends] end failed: ${e.runtimeType}');
+    }
+  }
 
   /// Converts FFI RelayRejection to service RelayRejection.
   RelayRejection _convertRejection(RelayRejectionFfi ffiRejection) {
@@ -593,7 +634,8 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
-    int maxDurationSecs = 20,
+    required BackgroundSendsFfi sends,
+    int maxDurationSecs = kSweepSecs,
   }) async {
     // Best-effort: a background/resume sweep must never throw into its caller.
     try {
@@ -601,6 +643,7 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       final r = await manager.runCatchupAllCircles(
         circle: circle,
         maxDurationSecs: BigInt.from(maxDurationSecs),
+        sends: sends,
       );
       return CatchupResult(
         circlesSwept: r.circlesSwept,
@@ -619,13 +662,18 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async {
     try {
       final manager = await _ensureInitialized();
+      final sends = inFront() ? null : await background();
       final r = await manager.runRefusedRefetch(
         circle: circle,
         maxDurationSecs: BigInt.from(maxDurationSecs),
+        foreground: inFront(),
+        background: sends,
       );
       return CatchupResult(
         circlesSwept: r.circlesSwept,
@@ -645,15 +693,22 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   @useResult
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async {
     // Best-effort: a scheduled maintenance tick must never throw into its
-    // caller. The secret bytes are consumed + zeroized Rust-side.
+    // caller.
     try {
       final manager = await _ensureInitialized();
       final r = await manager.maintainKeyPackage(
         circle: circle,
-        identitySecretBytes: identitySecretBytes,
+        foreground: foreground,
+      );
+      _hear(
+        ClockedSend.keyPackage,
+        complaint: r.clockRejected,
+        // `publishedCurrent` is no acceptance: it stays true while a
+        // replacement is refused.
+        accepted: r.newlyAccepted || r.relaysHealed > 0,
       );
       return classifyKeyPackageMaintenance(r);
     } on Object catch (e) {
@@ -668,16 +723,29 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
     // Best-effort: never throws. Secret bytes consumed + zeroized Rust-side.
     try {
       final manager = await _ensureInitialized();
+      final sends = inFront() ? null : await background();
       final r = await manager.maintainRelayList(
         circle: circle,
         identitySecretBytes: identitySecretBytes,
-        foreground: foreground,
+        foreground: inFront(),
+        background: sends,
       );
+      for (final (send, list) in [
+        (ClockedSend.inboxRelayList, r.inbox),
+        (ClockedSend.keyPackageRelayList, r.keyPackage),
+      ]) {
+        _hear(
+          send,
+          complaint: list.clockRejected,
+          accepted: list.action == RelayListActionFfi.republished,
+        );
+      }
       return RelayListMaintenanceResult(
         inbox: mapRelayListCategory(r.inbox),
         keyPackage: mapRelayListCategory(r.keyPackage),
@@ -815,7 +883,6 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   @override
   Future<CircleCreationOutcomeFfi> createCircle({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     required String circleType,
@@ -825,7 +892,6 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   }) => _driving(
     () async => (await _ensureInitialized()).createCircleDriven(
       circle: circle,
-      identitySecretBytes: identitySecretBytes,
       members: members,
       name: name,
       description: description,
@@ -848,7 +914,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       members: members,
       foreground: foreground,
     );
-    return _heardChange(outcome, outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -864,7 +934,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       memberPubkeys: memberPubkeys,
       foreground: foreground,
     );
-    return _heardChange(outcome, outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -880,7 +954,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       relays: relays,
       foreground: foreground,
     );
-    return _heardChange(outcome, outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -896,7 +974,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       successor: successor,
       foreground: foreground,
     );
-    return _heardChange(outcome, outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -910,7 +992,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
       mlsGroupId: mlsGroupId,
       foreground: foreground,
     );
-    return _heardChange(outcome, outcome);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
@@ -918,14 +1004,13 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
-  }) => _driving(() async {
-    final outcome = await (await _ensureInitialized()).repairRotationDriven(
+  }) => _driving(
+    () async => (await _ensureInitialized()).repairRotationDriven(
       circle: circle,
       mlsGroupId: mlsGroupId,
       foreground: foreground,
-    );
-    return _heardChange(outcome, outcome.rotated);
-  });
+    ),
+  );
 
   @override
   Future<RecoveryCauseFfi?> circleRecovery({
@@ -944,38 +1029,43 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   Future<IngestOutcomeFfi> ingest({
     required CircleManagerFfi circle,
     required String eventJson,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) => _driving(() async {
-    final outcome = await (await _ensureInitialized()).ingestDriven(
+    final manager = await _ensureInitialized();
+    final sends = inFront() ? null : await background();
+    final outcome = await manager.ingestDriven(
       circle: circle,
       eventJson: eventJson,
-      foreground: foreground,
+      foreground: inFront(),
+      background: sends,
     );
-    return _heard(outcome, outcome.clockRejected);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
 
   @override
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) => _driving(() async {
-    final outcome = await (await _ensureInitialized()).resumeDriven(
+    final manager = await _ensureInitialized();
+    final sends = inFront() ? null : await background();
+    final outcome = await manager.resumeDriven(
       circle: circle,
-      foreground: foreground,
+      foreground: inFront(),
+      background: sends,
     );
-    return _heard(outcome, outcome.clockRejected);
+    return _heard(
+      outcome,
+      complaint: outcome.clockRejected,
+      accepted: outcome.changeNewlyAccepted,
+    );
   });
-
-  @override
-  Future<ReinviteDrivenFfi> reinvite({
-    required CircleManagerFfi circle,
-    required bool foreground,
-  }) => _driving(
-    () async => (await _ensureInitialized()).reinviteDriven(
-      circle: circle,
-      foreground: foreground,
-    ),
-  );
 
   @override
   Future<SealOutcomeFfi> sealLocation({
@@ -983,18 +1073,33 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
-    required bool foreground,
+    required bool Function() inFront,
+    required BigInt? sendsEpoch,
   }) => _driving(location: true, () async {
     final manager = await _ensureInitialized();
     final fix = await (_fixOf ?? _coreFix)(latitude, longitude);
     try {
+      // After every await above: a foreground caller's own choice ends only
+      // what was under way before it, and one the user has left behind by now
+      // has only the token it named.
+      final epoch = inFront() ? manager.backgroundSendsEpoch() : sendsEpoch;
+      if (epoch == null) {
+        throw const RelayServiceException('No sends token for a location');
+      }
       final outcome = await manager.sealLocationDriven(
         circle: circle,
         mlsGroupId: mlsGroupId,
         location: fix,
-        foreground: foreground,
+        foreground: inFront(),
+        sendsEpoch: epoch,
       );
-      return _heard<SealOutcomeFfi>(outcome, outcome.clockRejected);
+      // A sealed fix was sent too, so the complaint may be the location's,
+      // whose verdict [publishLocation] tells: one another relay took is none.
+      return _heard<SealOutcomeFfi>(
+        outcome,
+        complaint: outcome.sealed == null ? outcome.clockRejected : null,
+        accepted: outcome.changeNewlyAccepted,
+      );
     } finally {
       // The exact coordinates: held no longer than the seal that read them.
       fix.dispose();
@@ -1012,14 +1117,11 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
 
   @override
   Future<LocationPublishFfi> publishLocation({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
   }) => _driving(
     location: true,
-    () async => (await _ensureInitialized()).publishLocationDriven(
-      circle: circle,
-      sealed: sealed,
-    ),
+    () async =>
+        (await _ensureInitialized()).publishLocationDriven(sealed: sealed),
   );
 
   /// The leave presses and carry-ons in flight, by MLS group id: one of
@@ -1034,48 +1136,60 @@ class NostrRelayService implements RelayService, CircleChangeDriver {
   Future<LeaveOutcomeFfi> leave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   }) {
     final key = mlsGroupId.join(',');
     final carryOn = _leaveCarryOns[key];
-    return _leavePresses[key] ??= _driving(() async {
-      if (carryOn != null) {
-        try {
-          await carryOn;
-        } on Object catch (_) {
-          // That carry-on's failure is its caller's; the press goes on.
-        }
-      }
-      final outcome = await (await _ensureInitialized()).leaveDriven(
-        circle: circle,
-        mlsGroupId: mlsGroupId,
-        foreground: foreground,
-      );
-      return _heard(outcome, outcome.clockRejected);
-    }).whenComplete(() {
-      _leavePresses.remove(key);
-    });
+    return _leavePresses[key] ??=
+        _driving(() async {
+          if (carryOn != null) {
+            try {
+              await carryOn;
+            } on Object catch (_) {
+              // That carry-on's failure is its caller's; the press goes on.
+            }
+          }
+          final outcome = await (await _ensureInitialized()).leaveDriven(
+            circle: circle,
+            mlsGroupId: mlsGroupId,
+          );
+          return _heard(
+            outcome,
+            complaint: outcome.clockRejected,
+            accepted: outcome.changeNewlyAccepted,
+          );
+        }).whenComplete(() {
+          _leavePresses.remove(key);
+        });
   }
 
   @override
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) {
     final key = mlsGroupId.join(',');
     final press = _leavePresses[key];
     if (press != null) return press;
-    return _leaveCarryOns[key] ??= _driving(() async {
-      final outcome = await (await _ensureInitialized()).resumeLeaveDriven(
-        circle: circle,
-        mlsGroupId: mlsGroupId,
-        foreground: foreground,
-      );
-      return _heard(outcome, outcome.clockRejected);
-    }).whenComplete(() {
-      _leaveCarryOns.remove(key);
-    });
+    return _leaveCarryOns[key] ??=
+        _driving(() async {
+          final manager = await _ensureInitialized();
+          final sends = inFront() ? null : await background();
+          final outcome = await manager.resumeLeaveDriven(
+            circle: circle,
+            mlsGroupId: mlsGroupId,
+            foreground: inFront(),
+            background: sends,
+          );
+          return _heard(
+            outcome,
+            complaint: outcome.clockRejected,
+            accepted: outcome.changeNewlyAccepted,
+          );
+        }).whenComplete(() {
+          _leaveCarryOns.remove(key);
+        });
   }
 
   @override

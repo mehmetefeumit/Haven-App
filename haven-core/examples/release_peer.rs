@@ -22,34 +22,13 @@ mod peer_protocol;
 #[path = "../tests/upgrade_world/mod.rs"]
 mod upgrade_world;
 
-use haven_core::circle::CircleManager;
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
-use haven_core::relay::fanout::scripted::FixedClock;
-use haven_core::relay::fanout::{DriveMode, EvolutionStatus, Publishing};
-use nostr::{Event, JsonUtil as _, Keys};
+use nostr::prelude::{Event, Keys};
 use peer_protocol::{or_fail, Changed, Pinned, Point, Received, Taken};
-use upgrade_world::{accepting, driver, install_keyring, open, send_fix, Fix, Outbox, World};
+use upgrade_world::{hold_time, install_keyring, Fix, Member, Relays, World};
 
 const USAGE: &str = "usage: release_peer <world.json> <data dir> (receive <events.json> | seal <latitude> <longitude> | relays <url>...)";
-
-/// Takes `event` in as the poll plane does, on a clock reading the instant it
-/// was made, so the calendar never ages a fixture; the generator a tag
-/// carries may predate that clock in its own `receive`.
-async fn take_in(circle: &CircleManager, event: &Event) -> Vec<LocationMessageResult> {
-    let (transport, outbox) = (accepting(), Outbox::default());
-    let made = FixedClock(event.created_at.as_secs() * 1000);
-    or_fail(
-        Publishing {
-            clock: &made,
-            ..driver(&transport, &outbox, &DriveMode::FinishOnly)
-        }
-        .ingest_for_poll(circle, event)
-        .await,
-        "the event is taken in",
-    )
-    .replayed
-}
 
 fn taken(result: &LocationMessageResult) -> Taken {
     match result {
@@ -75,16 +54,13 @@ fn taken(result: &LocationMessageResult) -> Taken {
     }
 }
 
-async fn epoch(circle: &CircleManager, group: &GroupId) -> u64 {
-    or_fail(circle.session().epoch(group).await, "epoch")
-}
-
 fn print(value: &impl serde::Serialize) {
     println!("{}", or_fail(serde_json::to_string(value), "json"));
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn main() {
+    let _time = hold_time();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [world, dir, command, rest @ ..] = args.as_slice() else {
         panic!("{USAGE}");
@@ -100,7 +76,13 @@ async fn main() {
         "32 bytes",
     );
     install_keyring(&world.mls_key_hex);
-    let circle = open(std::path::Path::new(dir), &keys, &world.circles_key_hex);
+    let founder = Member::open(
+        std::path::Path::new(dir),
+        &keys,
+        &world.circles_key_hex,
+        &Relays::default(),
+    )
+    .await;
 
     match (command.as_str(), rest) {
         ("receive", [events]) => {
@@ -116,23 +98,17 @@ async fn main() {
                     each.push(vec![Taken::Unverified]);
                     continue;
                 }
-                each.push(take_in(&circle, event).await.iter().map(taken).collect());
+                each.push(founder.receive(event).await.iter().map(taken).collect());
             }
-            let mut roster = or_fail(circle.session().member_pubkeys(&group).await, "roster");
-            roster.sort();
-            let mut relays = or_fail(circle.get_circles().await, "the circles are read")
-                .into_iter()
-                .find(|listed| listed.circle.mls_group_id == group)
-                .map(|listed| listed.circle.relays)
-                .unwrap_or_default();
-            relays.sort();
             let at = events
                 .iter()
                 .map(|event| event.created_at.as_secs().cast_signed())
                 .max()
                 .unwrap_or_default();
             let last_known = or_fail(
-                circle.snapshot_last_known_for_circle(&nostr_group_id, at),
+                founder
+                    .circle()
+                    .snapshot_last_known_for_circle(&nostr_group_id, at),
                 "the last-known store is read",
             )
             .into_iter()
@@ -146,9 +122,9 @@ async fn main() {
             .collect();
             print(&Received {
                 taken: each,
-                epoch: epoch(&circle, &group).await,
-                roster,
-                relays,
+                epoch: founder.epoch(&group),
+                roster: founder.roster(&group),
+                relays: founder.relays(&group),
                 last_known,
             });
         }
@@ -157,23 +133,14 @@ async fn main() {
                 latitude: or_fail(latitude.parse(), "a latitude"),
                 longitude: or_fail(longitude.parse(), "a longitude"),
             };
-            print(&send_fix(&circle, &group, fix).await);
+            print(&founder.send_fix(&group, fix, &founder.relays(&group)).await);
         }
         ("relays", urls) if !urls.is_empty() => {
-            let (transport, outbox) = (accepting(), Outbox::default());
-            let outcome = or_fail(
-                driver(&transport, &outbox, &DriveMode::Full)
-                    .update_relays(&circle, &group, urls)
-                    .await,
-                "the relay change is made",
-            );
+            let (confirmed, commit) = founder.change_relays(&group, urls).await;
             print(&Changed {
-                confirmed: outcome.status == EvolutionStatus::Confirmed,
-                commit: transport
-                    .calls()
-                    .first()
-                    .map(|call| or_fail(Event::from_json(&call.payload), "the commit")),
-                epoch: epoch(&circle, &group).await,
+                confirmed,
+                commit: Some(commit),
+                epoch: founder.epoch(&group),
             });
         }
         _ => panic!("{USAGE}"),

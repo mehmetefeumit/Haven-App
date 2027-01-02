@@ -1,7 +1,7 @@
 //! The group-event processor — the receive engine's ingest loop.
 //!
 //! For each incoming `kind:445`, the processor feeds the transport message to
-//! the Dark Matter engine (`SessionManager::process_event`), which owns
+//! the engine in a hold of the session host ([`ingest`]), which owns
 //! convergence, out-of-order sequencing (buffering future-epoch messages), and
 //! stale/duplicate rejection. The processor then drains the engine's emitted
 //! `GroupEvent`s onto the fan-out bus.
@@ -55,31 +55,38 @@
 //! circle's un-applied commit.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use nostr::{Event, JsonUtil, RelayUrl, SubscriptionId};
+use nostr::prelude::{Event, RelayUrl, SubscriptionId};
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
-use crate::circle::{CircleManager, DecryptedIngest, DirectoryReconcile};
+use cgka_traits::{FanoutMlsState, StorageProvider as _, TransportDeliveryPlane};
+
+use crate::circle::{CircleManager, DirectoryReconcile};
 use crate::log_alias::bucket;
 use crate::nostr::mls::types::{
-    EpochState, FanoutId, GroupId, IngestOutcome, LocationMessageResult, PublishWork,
-    ScreenedIngest, SessionEffects,
+    AccountDeviceEffects, EpochState, GroupEvent, GroupId, IngestOutcome, LocationMessageResult,
+    ScreenedIngest,
 };
-use crate::nostr::mls::{PlaneStanding, SessionManager};
-use crate::nostr::NostrError;
+use crate::nostr::mls::{
+    fold_effects, groups_owing_advance, groups_owing_service, ingest, order_for_ingest, Drive,
+    HoldGate, Receive, ReceiveState, SessionHost, DEFERRED_PEEL_DRAIN_BUDGET,
+};
 pub(super) use crate::relay::fanout::BurstEnd;
 use crate::relay::fanout::{
-    Counted, DriveMode, FanoutClock, InFlight, ModeSource, Publishing, ResumeOutcome, Still,
-    WallClock, BUSY_RETRY_MS, RESUME_BUDGET_MS,
+    Counted, FanoutClock, InFlight, ModeSource, BUSY_RETRY_MS, RESUME_BUDGET_MS,
 };
-use crate::relay::retick::{next_receive_retick, owe_unfinished, MAX_CONVERGENCE_RETICKS};
+use crate::relay::retick::{
+    begin_hold, next_receive_retick, owe_unfinished, MAX_CONVERGENCE_RETICKS,
+};
+use crate::relay::runtime_transport::{BackgroundSends, DriveMode};
+use crate::relay::{DeviceClockComplaint, VerifiedEvent};
 
 use super::anchor::{CursorAnchors, InboxAnchor};
-use super::drive::{Leash, Leashed, LeashedPublisher, Lifecycle, LifecycleCell, LiveDriver};
+use super::drive::{Leash, Lifecycle, LifecycleCell, LiveDriver};
 use super::event::{LiveSyncEvent, SyncStatusReason};
 use super::event_bus::EventBus;
 use super::repair::RepairKey;
@@ -103,10 +110,11 @@ pub enum GroupProcessOutcome {
     /// outstanding at this event's position, so it holds nothing back.
     Applied,
     /// The engine terminally handled the message without applying anything new
-    /// (`IngestOutcome::Stale` / `Ignored` / `Rejected` / `LocalState` —
-    /// duplicate, stale epoch, not-for-us, refused admission, a removed or
-    /// quarantined copy). Holds nothing back: holding here would let one forged
-    /// event pin the circle's cursor for the session.
+    /// (`IngestOutcome::Stale` / `Ignored` / `Rejected` / `LocalState` /
+    /// `InboxSealed` / `GroupRecovery` — duplicate, stale epoch, not-for-us,
+    /// refused admission, a removed or quarantined copy, account control this
+    /// device does not act on). Holds nothing back: holding here would let one
+    /// forged event pin the circle's cursor for the session.
     Stale,
     /// The engine RETAINED an object it cannot yet peel
     /// (`IngestOutcome::TransportDeferred`) and owns its retry: a later epoch
@@ -125,13 +133,6 @@ pub enum GroupProcessOutcome {
     /// holds this generation's advance at or below its `created_at`; the engine
     /// also persists it durably, so nothing is lost across a restart.
     Buffered,
-    /// The engine answered from a row it holds STRANDED — the event as it
-    /// arrived, unopened, in a circle that holds no commit of this device's
-    /// own pending — which Haven could not take over to hand back
-    /// (`relay::catchup::ReceiveOnlyOutcome::Stranded`). Un-applied, and it
-    /// holds nothing back: the answer is the stored row's and no redelivery
-    /// changes it. Its circle is told.
-    Stranded,
     /// Haven's local receiver-side screen rejected the event BEFORE any MLS
     /// authentication (see [`crate::nostr::mls::types::ScreenedIngest`]) — an
     /// envelope the pure pre-engine transport parse could not read at all.
@@ -140,10 +141,8 @@ pub enum GroupProcessOutcome {
     /// for, and letting it hold would sell an attacker a stall for the price of
     /// one forged event.
     RejectedBeforeAuth,
-    /// The engine was not asked ([`NostrError::EngineHeld`]): a commit an
-    /// earlier rollback rewound is not yet retired, and no engine call is
-    /// made until it is; or the event's circle still holds stranded input
-    /// the hand-back has not reached, and nothing new of it is taken ahead.
+    /// The engine was not asked: the session host refused the hold
+    /// ([`Held`](crate::nostr::mls::Held)) while the open's pass over the store is unfinished.
     /// Nothing about this event was decided — it is not an ingest verdict
     /// and nothing was published or failed — so it holds this generation's
     /// advance at or below its `created_at` and is asked for again.
@@ -160,9 +159,65 @@ pub enum GroupProcessOutcome {
     Unprocessable,
 }
 
+impl GroupProcessOutcome {
+    /// Whether this outcome holds its generation's EOSE advance at or below
+    /// the event's `created_at`.
+    #[must_use]
+    pub const fn holds_the_anchor(self) -> bool {
+        match self {
+            Self::Refused | Self::Buffered | Self::Held | Self::Unprocessable => true,
+            Self::Applied | Self::Stale | Self::Deferred | Self::RejectedBeforeAuth => false,
+        }
+    }
+}
+
+/// The verdict on an ingested event, from the engine's outcome, whether it
+/// kept no durable trace of the object, and — for a buffered one — whether
+/// the drain after it carried its group past the buffered epoch.
+///
+/// The hold-back gate. NOT a cursor advance: no verdict writes a cursor,
+/// because no engine verdict binds the envelope's `created_at` to what it
+/// authenticated. `#[deny(clippy::wildcard_enum_match_arm)]`: a wildcard arm
+/// is how a future `IngestOutcome` variant would silently inherit "nothing
+/// outstanding here".
+#[deny(clippy::wildcard_enum_match_arm)]
+const fn ingest_verdict(
+    outcome: &IngestOutcome,
+    left_object_unpersisted: bool,
+    moved_past: bool,
+) -> GroupProcessOutcome {
+    // A group-recovery control the runtime answers itself: with recovery
+    // off it does not accept one and reports it unpersisted (`marmot-session`
+    // `runtime.rs` 7654-7660), an answer no redelivery changes, so the arm
+    // after it would hold the cursor for good. Matched first.
+    if matches!(outcome, IngestOutcome::GroupRecovery { .. }) {
+        return GroupProcessOutcome::Stale;
+    }
+    // An object the engine kept no trace of is Rule 12's case: relay
+    // redelivery is its only way back, so it holds — unless the engine's
+    // verdict is an `Ignored` exclusion (an unknown route is dropped without
+    // a trace by design), which no redelivery can change here.
+    if left_object_unpersisted && !matches!(outcome, IngestOutcome::Ignored { .. }) {
+        return GroupProcessOutcome::Refused;
+    }
+    match outcome {
+        IngestOutcome::Buffered { .. } if moved_past => GroupProcessOutcome::Applied,
+        IngestOutcome::Buffered { .. } => GroupProcessOutcome::Buffered,
+        IngestOutcome::ResourceRefused { .. } => GroupProcessOutcome::Refused,
+        IngestOutcome::Processed => GroupProcessOutcome::Applied,
+        IngestOutcome::TransportDeferred { .. } => GroupProcessOutcome::Deferred,
+        IngestOutcome::GroupRecovery { .. }
+        | IngestOutcome::InboxSealed
+        | IngestOutcome::Stale { .. }
+        | IngestOutcome::Ignored { .. }
+        | IngestOutcome::Rejected { .. }
+        | IngestOutcome::LocalState { .. } => GroupProcessOutcome::Stale,
+    }
+}
+
 /// When each live REQ last delivered ANYTHING — an event, or the relay's `EOSE`.
 ///
-/// The liveness signal relay connection state cannot give. nostr-relay-pool
+/// The liveness signal relay connection state cannot give. The pool
 /// deletes a subscription on most `CLOSED` reasons and never re-issues it, so a
 /// relay can keep the socket open — reading `Connected` to every connectivity
 /// check — while the REQ that carried this device's circles no longer exists.
@@ -248,7 +303,7 @@ impl DeliveryLog {
 pub const EOSE_WAIT: Duration = Duration::from_secs(super::config::BURST_BACKLOG_WAIT_SECS);
 
 /// The least time, on the driver's clock, between two network returns that
-/// each make every unreachable relay of a pending record due at once
+/// each make every relay a stored fanout still owes due at once
 /// ([`EngineProcessor::network_back`]).
 pub const NETWORK_BACK_FLOOR_MS: u64 = 60_000;
 
@@ -407,6 +462,15 @@ impl EoseCoverage {
             .and_then(|coverage| coverage.since.get(&key.relay_url).copied())
     }
 
+    /// Whether no relay owes `sub_id`'s REQ an `EOSE`.
+    fn owes_none(&self, sub_id: &SubscriptionId) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(sub_id)
+            .is_none_or(Coverage::complete)
+    }
+
     /// When the first REQ still owed an `EOSE` will have waited `bound`.
     fn next_release(&self, bound: Duration) -> Option<Instant> {
         self.inner
@@ -532,6 +596,10 @@ pub enum BacklogOutcome {
 /// itself: what a drive answers when a relay it wanted was not free.
 const DRIVE_TIMER_FLOOR_MS: u64 = BUSY_RETRY_MS;
 
+/// The least it sleeps before a drive it wakes for an invitation's copy: MDK's
+/// maintenance names one time for all it has to do, down to a second.
+const COPY_TIMER_FLOOR_MS: u64 = 60_000;
+
 /// One REQ's held events, each with the routing id it came under.
 pub(super) type StoredBatch = Vec<(Vec<u8>, Event)>;
 
@@ -541,8 +609,8 @@ pub(super) type StoredBatch = Vec<(Vec<u8>, Event)>;
 #[derive(Default)]
 pub(super) struct StoredReplay {
     by_req: HashMap<SubscriptionId, StoredBatch>,
-    /// The circles each REQ holds events of, each held unread on the
-    /// session meanwhile ([`SessionManager::holds_unread_input`]).
+    /// The circles each REQ holds events of, each held unread meanwhile
+    /// ([`ReceiveState::holds_unread_input`]).
     circles: HashMap<SubscriptionId, HashSet<GroupId>>,
     held: usize,
     bytes: usize,
@@ -612,14 +680,25 @@ impl StoredReplay {
     }
 }
 
+/// What the session is held to outside the foreground, and how often the app
+/// has left it.
+#[derive(Default)]
+struct Front {
+    /// The token every hold outside the foreground is held to, as the last
+    /// burst's opener ([`EngineProcessor::set_burst_token`]) or the caller
+    /// that said the app is not in front ([`EngineProcessor::leave_front`])
+    /// read it; `None` in the foreground, and for a burst opened with none.
+    token: Option<u64>,
+    /// How many times a caller has said the app is not in front.
+    departures: u64,
+}
+
 /// The receive engine's group/inbox event processor.
 ///
 /// Holds the single MLS-state owner ([`CircleManager`], whose one process-global
-/// [`SessionManager`] satisfies Rule 14) and the fan-out bus.
+/// [`SessionHost`] satisfies Rule 14) and the fan-out bus.
 pub struct EngineProcessor {
     circle: Arc<CircleManager>,
-    /// This plane's number among the planes of the process.
-    plane: u64,
     bus: EventBus,
     /// Per-circle cursor anchors: one of the only two things in this module that
     /// may move a sync cursor forward, and it moves it to a local clock reading.
@@ -672,15 +751,16 @@ pub struct EngineProcessor {
     /// Which relays each live GROUP REQ still owes an `EOSE` before its circles
     /// may advance their cursors. See [`EoseCoverage`].
     eose_coverage: EoseCoverage,
-    /// The relay calls of this plane's passes under way: a drive's, each
-    /// from just before its mark to its answer, and a NIP-77 pass's, from
-    /// its dial to its end.
+    /// The calls of this plane that may send, each under way: every runtime
+    /// call of a hold of the session host, with what the hold owed first
+    /// ([`Self::hold`]), and a NIP-77 pass's relay work, from its dial to its
+    /// end.
     ///
     /// Counted BEFORE the call reads the lifecycle, and given back by a drop
     /// guard. A pause MUST NOT close a socket while this is non-zero: a
     /// commit between SEND and OK would be cut, stored possibly exposed
-    /// (Security Rule 13). Only the calls: a pass stalled in local work
-    /// holds no pause, and so no lifecycle lock.
+    /// (Security Rule 13). Only the calls: a pass stalled in local work, or
+    /// waiting out a deadline, holds no pause, and so no lifecycle lock.
     in_flight: InFlight,
     /// The drive and NIP-77 passes under way, each from its start to its
     /// end: what a settle waits for, within the wake, so a confirm due on an
@@ -690,16 +770,15 @@ pub struct EngineProcessor {
     ///
     /// Written by [`super::LiveSyncCore`]: from the typed `BurstKind` every
     /// open decides, by `start`, by a pause and a stop, and by a claim. It
-    /// is the ONLY input to how this processor takes in what the engine
-    /// hands it — recorded and driven, or settled with no commit made — and
-    /// to whether and how it drives what is stored, so "a background burst makes no commit" is a
+    /// is the ONLY input to the mode of the holds this processor takes —
+    /// a full one, or one that makes no commit — and to whether and how it
+    /// drives what is stored, so "a background burst makes no commit" is a
     /// state read rather than a convention: one processor serves every
     /// lifecycle over the same engine, and nothing else about a burst
     /// distinguishes them.
     lifecycle: LifecycleCell,
-    /// What the session's drives are sent through. `None` for a processor
-    /// with no transport: in the foreground it still records what it
-    /// stages, and leaves each record for a plane that has one.
+    /// The clock the session's drives are paced on. `None` for a processor
+    /// that runs no drive: what the runtime sends in its holds still goes.
     driver: Option<LiveDriver>,
     /// The owning session's cancellation, so a drive gives its relays up
     /// when the session is stopped.
@@ -712,6 +791,9 @@ pub struct EngineProcessor {
     /// Whether a foreground entry is owed its one NIP-77 pass
     /// ([`Self::owe_negentropy`]).
     negentropy_owed: AtomicBool,
+    /// Whether a foreground entry is owed its one retry of the convergence
+    /// passes MDK parked ([`Self::owe_parked_retry`]).
+    parked_retry_owed: AtomicBool,
     /// How many foreground passes the drive task has begun waiting for, and
     /// how many it has then run or given up (tests only).
     #[cfg(any(test, feature = "test-utils"))]
@@ -723,18 +805,24 @@ pub struct EngineProcessor {
     /// How many drives the drive task has ended, and its signal at each
     /// (tests only).
     #[cfg(any(test, feature = "test-utils"))]
-    drives_ended: (AtomicU64, Notify),
-    /// Proposals staged in the foreground that no record could be written
-    /// for, each awaiting its one publish by the next drive.
-    unrecorded: Mutex<Vec<Event>>,
+    drives_ended: (std::sync::atomic::AtomicU64, Notify),
+    /// When the burst under way ends, as its opener measured it
+    /// ([`Self::set_burst_end`]); `None` outside a burst and for one whose
+    /// opener gave no budget.
+    burst_end: Mutex<Option<BurstEnd>>,
+    /// What the session is held to outside the foreground. Held across each
+    /// write of the foreground lifecycle, so an entry asked before the app
+    /// left never lands after it.
+    front: Mutex<Front>,
     /// How long after the last drive there is next something to do for a
     /// stored record, as that drive reported it. Relative, and never logged.
     drive_retry_after_ms: Mutex<Option<u64>>,
-    /// The instant, on the driver's clock, at which the last drive's hint
-    /// falls due: what the session's drive task sleeps to.
+    /// The instant, on the driver's clock, at which the last drive's hint, or
+    /// MDK's maintenance while an invitation's copy is owed, falls
+    /// due: what the session's drive task sleeps to.
     drive_due_at_ms: Mutex<Option<u64>>,
     /// When, on the driver's clock, a network return last made the relays a
-    /// pending record could not reach due again ([`Self::network_back`]).
+    /// stored fanout still owes due again ([`Self::network_back`]).
     network_woken_at_ms: Mutex<Option<u64>>,
     /// How many engine deadlines this processor has waited out in its
     /// convergence drains: the bound on what one event or one drive can make
@@ -744,32 +832,17 @@ pub struct EngineProcessor {
     /// counter was last reset, and when the last one was.
     ///
     /// "Commit activity" is a roster/epoch change routed by
-    /// [`Self::route_events`] (`GroupUpdate`) or a commit the foreground
-    /// recorded ([`Self::resolve`]) — the engine has no `EpochChanged`
-    /// variant, so those two are the observable surface.
+    /// [`Self::route_one`] (`GroupUpdate`) or a commit a hold of this plane
+    /// sent or sent again that a relay took ([`Self::take_in`]) — the two
+    /// the planes observe.
     /// `None` means "nothing has committed since the reset", which is what lets
     /// a settle pay zero.
     commit_activity: Mutex<CommitActivity>,
     /// The group events the worker has taken in, held or ingested, in the
     /// order they arrived.
     #[cfg(any(test, feature = "test-utils"))]
-    taken_in: Mutex<Vec<nostr::EventId>>,
+    taken_in: Mutex<Vec<nostr::prelude::EventId>>,
 }
-
-/// A plane that is gone holds no legacy send back — its own hold, never one
-/// a plane made after it has raised.
-impl Drop for EngineProcessor {
-    fn drop(&mut self) {
-        self.circle
-            .session()
-            .plane_stands(self.plane, PlaneStanding::Gone);
-        self.circle.session().burst_ends(self.plane, None);
-    }
-}
-
-/// Numbers the planes of this process in the order they are made
-/// ([`SessionManager::plane_stands`]).
-static PLANES: AtomicU64 = AtomicU64::new(1);
 
 /// Commit-shaped activity observed since the last reset — a burst's own when a
 /// burst opened, the foreground session's when none did.
@@ -783,10 +856,9 @@ struct CommitActivity {
 }
 
 impl EngineProcessor {
-    /// Creates a processor over the shared MLS state and bus, with NO relay
-    /// plane: in the foreground it still records what it stages, and leaves
-    /// each record for a plane that drives. For tests: a session builds its
-    /// processor with [`Self::with_driver`].
+    /// Creates a processor over the shared MLS state and bus that runs no
+    /// drive. For tests: a session builds its processor with
+    /// [`Self::with_driver`].
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
     pub fn new(circle: Arc<CircleManager>, bus: EventBus) -> Self {
@@ -796,7 +868,6 @@ impl EngineProcessor {
     fn assemble(circle: Arc<CircleManager>, bus: EventBus, driver: Option<LiveDriver>) -> Self {
         Self {
             circle,
-            plane: PLANES.fetch_add(1, Ordering::SeqCst),
             bus,
             anchors: CursorAnchors::default(),
             caught_up_gate: Mutex::new(()),
@@ -817,13 +888,15 @@ impl EngineProcessor {
             drive_wanted: Notify::new(),
             come_back_owed: AtomicBool::new(false),
             negentropy_owed: AtomicBool::new(false),
+            parked_retry_owed: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-utils"))]
             negentropy_steps: (AtomicUsize::new(0), AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-utils"))]
             entry_pass_turn: (AtomicBool::new(false), Notify::new()),
             #[cfg(any(test, feature = "test-utils"))]
-            drives_ended: (AtomicU64::new(0), Notify::new()),
-            unrecorded: Mutex::new(Vec::new()),
+            drives_ended: (std::sync::atomic::AtomicU64::new(0), Notify::new()),
+            burst_end: Mutex::new(None),
+            front: Mutex::new(Front::default()),
             drive_retry_after_ms: Mutex::new(None),
             drive_due_at_ms: Mutex::new(None),
             network_woken_at_ms: Mutex::new(None),
@@ -834,7 +907,7 @@ impl EngineProcessor {
         }
     }
 
-    /// Creates a processor whose stored records are sent through `driver`.
+    /// Creates a processor whose drives are paced on `driver`.
     #[must_use]
     pub fn with_driver(circle: Arc<CircleManager>, bus: EventBus, driver: LiveDriver) -> Self {
         Self::assemble(circle, bus, Some(driver))
@@ -891,7 +964,7 @@ impl EngineProcessor {
     /// Forgets every circle's caught-up mark: the plane that made them has
     /// paused or stopped, and stops hearing.
     pub fn drop_caught_up_marks(&self) {
-        self.circle.session().forget_caught_up(None);
+        self.host().forget_caught_up(None);
     }
 
     /// Forgets that the circle routed by `group_id_hex` is caught up and
@@ -983,6 +1056,12 @@ impl EngineProcessor {
         let completed = self.eose_coverage.expect(sub_id, issued, covering);
         self.coverage_changed.notify_waiters();
         completed
+    }
+
+    /// Whether no relay owes `sub_id`'s REQ an `EOSE`: every one in its
+    /// coverage has answered, or none is in it.
+    pub(super) fn owes_no_eose(&self, sub_id: &SubscriptionId) -> bool {
+        self.eose_coverage.owes_none(sub_id)
     }
 
     /// When the first group REQ still owed an `EOSE` will have waited out
@@ -1265,8 +1344,10 @@ impl EngineProcessor {
 
     /// Processes one incoming `kind:445` for `nostr_group_id` (its routed `#h`).
     ///
-    /// Ingests via the engine, routes the drained events, advances stored
-    /// convergence for any pending group, and resolves any engine publish work.
+    /// Ingests it in a hold of the session host, delivers what the hold and
+    /// the ingest handed back, and advances stored convergence for every
+    /// group it left owing; the runtime sends what it stages, in those
+    /// calls, as the hold's mode allows.
     ///
     /// **Never advances a cursor.** An event that could not be applied records a
     /// hold-back against its circle's current anchor generation, so the next
@@ -1297,171 +1378,132 @@ impl EngineProcessor {
 
         let group_hex = hex::encode(nostr_group_id);
         let created_at_secs = i64::try_from(event.created_at.as_secs()).unwrap_or(i64::MAX);
+        let host = self.host();
+        let state = self.receive_state();
 
-        // An `Err` here is an ENGINE-side ingest failure: the envelope parsed, so
-        // the engine took the message and failed on it. Something at this
-        // position is unresolved, so hold the generation at it. Attacker-writable
-        // in principle, but only downwards (and the cursor write is
-        // monotonic-max), so the worst it buys is a wider refetch — and minting
-        // one now costs producing ciphertext the engine will actually work on,
-        // because an unreadable envelope no longer lands here (it is a
-        // `RejectedBeforeAuth` below).
-        //
         // Read once: the whole of this event is handled as the lifecycle it
-        // arrived in asks, whatever the session becomes meanwhile.
-        let staging = self.staging();
-        let (screened, recorded) = match self.ingest(event, staging).await {
-            Ok(ingested) => ingested,
-            // The engine was never asked, so this is no verdict on the event
-            // and no failure of anything published: it is held and fetched
-            // again, and nothing is reported about it.
-            Err(NostrError::EngineHeld) => {
-                self.anchors.note_unapplied(&group_hex, created_at_secs);
-                return GroupProcessOutcome::Held;
-            }
+        // arrived in asks, whatever the session becomes meanwhile — and a
+        // later hold only ever narrows it ([`Self::hold`]).
+        let mode = self.lifecycle.get().receives();
+        // The session refused the hold: the runtime was never asked, so this
+        // is no verdict on the event. It is held and fetched again, and
+        // nothing is reported about it.
+        let Ok((sending, mut rx, owed)) = self.hold(mode).await else {
+            self.anchors.note_unapplied(&group_hex, created_at_secs);
+            return GroupProcessOutcome::Held;
+        };
+        // Handed on by the engine pool, which verified it (Security Rule 16).
+        let verified = VerifiedEvent::from_pool(event.clone());
+        // The hold's own mode, which the lifecycle may have narrowed: only a
+        // plane that drives feeds the epoch-stall detector.
+        let observe = host.gate().mode() == Some(DriveMode::Full);
+        let screened = ingest(
+            &mut rx,
+            host,
+            state,
+            &verified,
+            TransportDeliveryPlane::Group,
+            observe,
+        )
+        .await;
+        if let Ok(ScreenedIngest::Ingested(ingested)) = &screened {
+            fold_effects(&rx, host, &ingested.effects);
+            self.note_commits(&ingested.effects);
+        }
+        self.release(rx);
+        self.note_commits(&owed);
+        drop(sending);
+        let mut directory = self.take_in(&owed, created_at_secs).await;
+
+        let ingest = match screened {
+            // An ENGINE-side ingest failure: the envelope parsed, so the
+            // runtime took the message and failed on it. Something at this
+            // position is unresolved, so hold the generation at it.
+            // Attacker-writable in principle, but only downwards (and the
+            // cursor write is monotonic-max), so the worst it buys is a wider
+            // refetch — and minting one costs producing ciphertext the engine
+            // will actually work on, because an unreadable envelope is a
+            // `RejectedBeforeAuth` below.
             Err(_) => {
+                self.reconcile(directory).await;
                 self.bus.send(LiveSyncEvent::Status {
                     reason: SyncStatusReason::Unprocessable,
                 });
                 self.anchors.note_unapplied(&group_hex, created_at_secs);
                 return GroupProcessOutcome::Unprocessable;
             }
-        };
-
-        let mut ingest = match screened {
             // Rejected by Haven's local screen BEFORE any MLS authentication:
             // the signature, the ephemeral author and the ciphertext are all
-            // unverified. No routing, no publish work, no convergence drain —
-            // and no hold-back either: there is no un-applied message to come
-            // back for, so letting it hold would let one forged event stall the
-            // circle's cursor for the whole generation.
-            ScreenedIngest::RejectedBeforeAuth(_) => {
+            // unverified. No routing, no convergence drain — and no hold-back
+            // either: there is no un-applied message to come back for, so
+            // letting it hold would let one forged event stall the circle's
+            // cursor for the whole generation.
+            Ok(ScreenedIngest::RejectedBeforeAuth(_)) => {
+                self.reconcile(directory).await;
                 if let Ok(routing) = <[u8; 32]>::try_from(nostr_group_id) {
-                    self.session().neg_judge_refused(&routing, event);
+                    state.neg_judge_refused(&routing, event);
                 }
                 return GroupProcessOutcome::RejectedBeforeAuth;
             }
-            ScreenedIngest::Ingested(effects) => effects,
+            Ok(ScreenedIngest::Ingested(ingested)) => *ingested,
         };
 
-        // Route the drained events, then release any stored convergence + route
-        // those, resolving engine publish work as we go.
-        self.deliver_events(&ingest.effects.events, created_at_secs)
-            .await;
-        let work = std::mem::take(&mut ingest.effects.publish);
-        self.resolve(staging, recorded, work, created_at_secs).await;
-        // Receive-side observation for the epoch-rotation repair's quiescence
-        // gate (`circle::rotation`). Placed on the AUTHENTICATED batch, never on
-        // the raw kind-445: an event the engine rejected is mintable by any
-        // observer of the circle's public `#h`.
-        self.circle
-            .note_inbound_group_events(&ingest.effects.events);
-        let mut directory = self
-            .circle
-            .directory_verdict_for_events(&ingest.effects.events);
+        directory = directory.max(self.take_in(&ingest.effects, created_at_secs).await);
         directory = directory.max(
-            self.drain_convergence(
-                staging,
-                &SessionManager::groups_owing_service(&ingest),
-                created_at_secs,
-            )
-            .await,
+            self.drain_convergence(mode, &groups_owing_service(&ingest), created_at_secs)
+                .await,
         );
         // Live sync is the default receive plane, so this — not the poll path —
         // is where an inbound commit normally lands. Once per event batch, after
         // convergence has drained, so a roster read is of applied state.
-        if let Some(mode) = directory {
-            self.circle
-                .reconcile_member_directory_best_effort(mode)
-                .await;
-        }
+        self.reconcile(directory).await;
 
-        // The hold-back gate. NOT a cursor advance: no arm here writes a cursor,
-        // because no engine verdict binds this envelope's `created_at` to what it
-        // authenticated. `Buffered` is the one un-applied verdict, so it — and
-        // only it — pins this generation's EOSE advance at or below the event.
-        // An object the engine kept no trace of is Rule 12's case: relay
-        // redelivery is its only way back, so it holds — unless the engine's
-        // verdict is an `Ignored` exclusion (an unknown route is dropped without
-        // a trace by design, mdk#740), which no redelivery can change here.
-        if ingest.left_object_unpersisted
-            && !matches!(ingest.outcome, IngestOutcome::Ignored { .. })
-        {
+        // The drain above may already have carried the group past the
+        // buffered input's epoch (a convergence pass closing inside it); the
+        // anchor is then not held.
+        let moved_past = if let IngestOutcome::Buffered { group_id, epoch } = &ingest.outcome {
+            matches!(
+                host.reading().await.ok().and_then(|rt| rt.epoch_state(group_id)),
+                Some(EpochState::Stable { epoch: now }) if now > *epoch
+            )
+        } else {
+            false
+        };
+        let verdict = ingest_verdict(&ingest.outcome, ingest.left_object_unpersisted, moved_past);
+        if verdict.holds_the_anchor() {
             self.anchors.note_unapplied(&group_hex, created_at_secs);
-            return GroupProcessOutcome::Refused;
         }
-        match ingest.outcome {
-            // Answered from a stranded row: the same answer at every
-            // redelivery, whichever epoch the row carries — the rule
-            // `relay::catchup::cursor_verdict` has. Never a hold.
-            IngestOutcome::Buffered { group_id, .. }
-                if self
-                    .circle
-                    .session()
-                    .holds_stranded(&group_id, &event.id)
-                    .await =>
-            {
-                GroupProcessOutcome::Stranded
-            }
-            // The drain above may already have carried the group past the
-            // buffered input's epoch (a convergence pass closing inside it);
-            // the anchor is then not held.
-            IngestOutcome::Buffered { group_id, epoch }
-                if matches!(
-                    self.circle.session().epoch_state(&group_id).await,
-                    Some(EpochState::Stable { epoch: now }) if now > epoch
-                ) =>
-            {
-                GroupProcessOutcome::Applied
-            }
-            IngestOutcome::Buffered { .. } => {
-                self.anchors.note_unapplied(&group_hex, created_at_secs);
-                GroupProcessOutcome::Buffered
-            }
-            IngestOutcome::ResourceRefused { .. } => {
-                self.anchors.note_unapplied(&group_hex, created_at_secs);
-                GroupProcessOutcome::Refused
-            }
-            IngestOutcome::Processed => GroupProcessOutcome::Applied,
-            IngestOutcome::TransportDeferred { .. } => GroupProcessOutcome::Deferred,
-            IngestOutcome::Stale { .. }
-            | IngestOutcome::Ignored { .. }
-            | IngestOutcome::Rejected { .. }
-            | IngestOutcome::LocalState { .. } => GroupProcessOutcome::Stale,
-        }
+        verdict
     }
 
-    /// Advances every circle the engine has named as owing an advance since a
-    /// plane last drained them ([`SessionManager::take_owed_advance`]) —
+    /// Advances every circle the runtime has named as owing an advance since
+    /// a plane last drained them ([`ReceiveState::take_owed_advance`]) —
     /// after the open's recovery, the first time in a session.
     pub async fn drain_open_advance(&self) {
-        // A session only started begins nothing of its own: this advance
-        // runs before any REQ, in a process a start cannot tell from a
-        // background cold launch, and an eviction a burst left due would be
-        // staged and published here ahead of everything the circle has sent
-        // since. So it settles what is stored and stages nothing; the claim's
-        // drive makes what is due, under a record.
-        self.drain_open_advance_as(self.staging()).await;
+        // A session only started is no claimed foreground: this advance runs
+        // before any REQ, in a process a start cannot tell from a background
+        // cold launch, so it runs in the hold its lifecycle receives in, and
+        // an eviction a burst left due is the claim's drive's to send.
+        self.drain_open_advance_as(self.lifecycle.get().receives())
+            .await;
     }
 
-    /// [`Self::drain_open_advance`] under `staging`.
-    async fn drain_open_advance_as(&self, staging: (u64, DriveMode)) {
-        let session = self.circle.session();
-        // What the engine handed back at the open first, so a join recovered
+    /// [`Self::drain_open_advance`] in holds of `mode`.
+    async fn drain_open_advance_as(&self, mode: DriveMode) {
+        let state = self.receive_state();
+        // What the runtime handed back at the open first, so a join recovered
         // there is in the circle list read next — and the groups its hydrate
         // named, which that drain usually collects, are in the set taken next.
-        if session.take_open_recovery() {
-            self.circle.recover_owed_outputs().await;
-        }
-        let owed = session.take_owed_advance();
+        self.circle.recover_open_outputs().await;
+        let owed = state.take_owed_advance();
         if owed.is_empty() {
             return;
         }
-        let Ok(circles) = self.circle.routable_circles().await else {
-            session.owe_advance(&owed);
+        let Ok(circles) = self.circle.routable_circles() else {
+            state.owe_advance(&owed);
             return;
         };
-        let now_secs = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
+        let now_secs = now_secs();
         let mut directory = None;
         for group_id in owed.iter().filter(|group_id| {
             circles
@@ -1469,40 +1511,39 @@ impl EngineProcessor {
                 .any(|cwm| &cwm.circle.mls_group_id == *group_id)
         }) {
             let drained = self
-                .drain_convergence(staging, std::slice::from_ref(group_id), now_secs)
+                .drain_convergence(mode, std::slice::from_ref(group_id), now_secs)
                 .await;
             directory = directory.max(drained);
         }
-        if let Some(mode) = directory {
-            self.circle
-                .reconcile_member_directory_best_effort(mode)
-                .await;
-        }
+        self.reconcile(directory).await;
     }
 
-    /// Drains stored convergence for the pending groups, re-ticking a group the
-    /// engine still owes a deadline — a convergence pass closing, a due
-    /// `SelfRemove` auto-commit — once it falls due (bounded by
-    /// [`MAX_CONVERGENCE_RETICKS`], see [`next_receive_retick`]).
+    /// Drains stored convergence for the pending groups, one hold of `mode`
+    /// per advance, re-ticking a group the runtime still owes a deadline — a
+    /// convergence pass closing, a due `SelfRemove` auto-commit — once it
+    /// falls due (bounded by [`MAX_CONVERGENCE_RETICKS`], see
+    /// [`next_receive_retick`]). No wait is made with a hold held.
     ///
     /// A single advance per group would strand the commit and the eviction: the
-    /// engine applies neither before its cutoff. Each pass routes the drained
-    /// events and resolves publish work (publishing the auto-commit over the
-    /// relay plane, Rule 13). A quiet group (nothing owed) exits immediately
-    /// with no delay, so only a membership change pays the wait.
+    /// engine applies neither before its cutoff. Each advance's events are
+    /// delivered once its hold is released. A quiet group (nothing owed)
+    /// exits immediately with no delay, so only a membership change pays the
+    /// wait.
     ///
     /// Returns the strongest member-directory verdict the drained events imply,
     /// for the single reconcile the caller runs once the drain is complete.
     async fn drain_convergence(
         &self,
-        staging: (u64, DriveMode),
+        mode: DriveMode,
         initial_pending: &[GroupId],
         event_created_at_secs: i64,
     ) -> Option<DirectoryReconcile> {
+        let host = self.host();
+        let state = self.receive_state();
         let mut directory = None;
         let mut pending: Vec<GroupId> = initial_pending.to_vec();
         let mut advanced: Vec<GroupId> = Vec::new();
-        for _ in 0..MAX_CONVERGENCE_RETICKS {
+        for round in 1..=MAX_CONVERGENCE_RETICKS {
             if pending.is_empty() {
                 break;
             }
@@ -1511,30 +1552,48 @@ impl EngineProcessor {
                 if !advanced.contains(gid) {
                     advanced.push(gid.clone());
                 }
-                if let Ok((mut more, recorded)) = self.advance(gid, staging).await {
-                    self.deliver_events(&more.events, event_created_at_secs)
-                        .await;
-                    let work = std::mem::take(&mut more.publish);
-                    self.resolve(staging, recorded, work, event_created_at_secs)
-                        .await;
-                    self.circle.note_inbound_group_events(&more.events);
-                    directory =
-                        directory.max(self.circle.directory_verdict_for_events(&more.events));
-                    owing.extend(SessionManager::groups_owing_advance(&more));
+                let Ok((sending, mut rx, mut owed)) = self.hold(mode).await else {
+                    state.owe_advance(&pending);
+                    return directory;
+                };
+                if let Ok(Ok(more)) = state
+                    .advance(&mut rx, host, gid, DEFERRED_PEEL_DRAIN_BUDGET)
+                    .await
+                {
+                    fold_effects(&rx, host, &more);
+                    owing.extend(groups_owing_advance(&more));
+                    owed.absorb_account_effects(more);
                 }
+                self.release(rx);
+                self.note_commits(&owed);
+                drop(sending);
+                directory = directory.max(self.take_in(&owed, event_created_at_secs).await);
             }
-            let (next, wait) = next_receive_retick(self.circle.session(), &pending, owing).await;
+            let Ok((sending, mut rx, owed)) = self.hold(mode).await else {
+                state.owe_advance(&pending);
+                state.owe_advance(&owing);
+                return directory;
+            };
+            let (next, wait) = next_receive_retick(&mut rx, host, &pending, owing);
             pending = next;
-            if !pending.is_empty() {
-                self.reticks.fetch_add(1, Ordering::Relaxed);
-                tokio::time::sleep(wait).await;
+            // Out of deadlines it may wait out with the runtime still owing
+            // one, or left with work it named no deadline for: owed to the
+            // next drain — the worker comes back for it after the next open
+            // ([`Self::owe_come_back`]).
+            let last = pending.is_empty() || round == MAX_CONVERGENCE_RETICKS;
+            if last {
+                owe_unfinished(&mut rx, state, std::mem::take(&mut pending), &advanced);
             }
+            self.release(rx);
+            self.note_commits(&owed);
+            drop(sending);
+            directory = directory.max(self.take_in(&owed, event_created_at_secs).await);
+            if last {
+                break;
+            }
+            self.reticks.fetch_add(1, Ordering::Relaxed);
+            tokio::time::sleep(wait).await;
         }
-        // Out of deadlines it may wait out with the engine still owing one, or
-        // left with work the engine named no deadline for: owed to the next
-        // drain — the worker comes back for it after the next open
-        // ([`Self::owe_come_back`]).
-        owe_unfinished(self.circle.session(), pending, &advanced).await;
         directory
     }
 
@@ -1549,14 +1608,75 @@ impl EngineProcessor {
         self.reticks.load(Ordering::Relaxed)
     }
 
+    /// What a hold's runtime batch is owed once the hold is released: its
+    /// events delivered ([`Self::deliver_events`]), the rotation repair's
+    /// quiescence gate fed, and the commit activity it shows noted; returns
+    /// the member-directory verdict it implies.
+    ///
+    /// The rotation gate (`circle::rotation`) is fed the AUTHENTICATED batch,
+    /// never the raw kind-445: an event the engine rejected is mintable by any
+    /// observer of the circle's public `#h`.
+    ///
+    /// What the hold left owed a send asks for a drive, which reads MDK's
+    /// schedule for it. A drive takes its own batch in by
+    /// [`Self::take_in_events`]: asking here for the next, it would run back
+    /// to back while a relay stays due.
+    async fn take_in(
+        &self,
+        effects: &AccountDeviceEffects,
+        event_created_at_secs: i64,
+    ) -> Option<DirectoryReconcile> {
+        if self.driver.is_some()
+            && !(effects.fanout.is_empty() && effects.unresolved_publishes.is_empty())
+        {
+            self.request_drive();
+        }
+        self.take_in_events(effects, event_created_at_secs).await
+    }
+
+    /// [`Self::take_in`], asking for no drive.
+    async fn take_in_events(
+        &self,
+        effects: &AccountDeviceEffects,
+        event_created_at_secs: i64,
+    ) -> Option<DirectoryReconcile> {
+        if effects.events.is_empty() {
+            return None;
+        }
+        self.deliver_events(&effects.events, event_created_at_secs)
+            .await;
+        self.circle.note_inbound_group_events(&effects.events);
+        self.circle.directory_verdict_for_events(&effects.events)
+    }
+
+    /// Stamps each commit of a hold that a relay took, sent or sent again,
+    /// before the hold's in-flight count is dropped: a settle that reads
+    /// the session quiet then has not missed it, nor the convergence
+    /// traffic it provokes. A location or a proposal carries no MLS state
+    /// of its own.
+    fn note_commits(&self, effects: &AccountDeviceEffects) {
+        for _ in effects
+            .fanout
+            .iter()
+            .filter(|outcome| outcome.mls_confirmation_required || outcome.mls_confirmed)
+        {
+            self.note_commit_activity();
+        }
+    }
+
+    /// Rewrites the member directory when a batch implied it.
+    async fn reconcile(&self, directory: Option<DirectoryReconcile>) {
+        if let Some(mode) = directory {
+            self.circle
+                .reconcile_member_directory_best_effort(mode)
+                .await;
+        }
+    }
+
     /// Persists an engine batch's locations (which also acknowledges them to
     /// the engine), routes the batch onto the bus, and asks for a catch-up when
     /// the engine refused an object only a refetch by id can bring back.
-    async fn deliver_events(
-        &self,
-        events: &[crate::nostr::mls::types::GroupEvent],
-        event_created_at_secs: i64,
-    ) {
+    async fn deliver_events(&self, events: &[GroupEvent], event_created_at_secs: i64) {
         let results = self.circle.persist_for_routing(events).await;
         self.route_results(results, event_created_at_secs);
         // A circle that has just reached a new epoch may now open what the
@@ -1568,13 +1688,12 @@ impl EngineProcessor {
         // So is a walk of a circle's history the epoch-stall detector armed
         // on an ingest of this plane: once per arm, however many events the
         // batch carried.
-        let stall_armed = self.circle.session().take_stall_armed();
+        let state = self.receive_state();
+        let stall_armed = state.take_stall_armed();
         if stall_armed
             || events.iter().any(|event| match event {
-                crate::nostr::mls::types::GroupEvent::TransportObjectResourceRefused { .. } => true,
-                crate::nostr::mls::types::GroupEvent::EpochChanged { group_id, .. } => {
-                    self.circle.session().owes_refetch(group_id)
-                }
+                GroupEvent::TransportObjectResourceRefused { .. } => true,
+                GroupEvent::EpochChanged { group_id, .. } => state.owes_refetch(group_id),
                 _ => false,
             })
         {
@@ -1656,140 +1775,80 @@ impl EngineProcessor {
         }
     }
 
-    /// How this processor takes in what the engine hands it now
-    /// ([`Lifecycle::receives`]): the mode, and the instant on the clock its
-    /// records are paced on.
-    fn staging(&self) -> (u64, DriveMode) {
-        (self.now_ms(), self.lifecycle.get().receives())
+    /// The gate of a hold that makes no commit: cut by the latch once it has
+    /// moved past the token the session is held to, when it is held to one.
+    fn finishing(&self) -> HoldGate {
+        self.burst_token()
+            .map_or(HoldGate::Mode(DriveMode::FinishOnly), |epoch| {
+                BackgroundSends::receive_only(epoch).into()
+            })
     }
 
-    /// Now, on the clock this processor's records are paced on.
-    fn now_ms(&self) -> u64 {
-        self.driver
-            .as_ref()
-            .map_or_else(|| WallClock.now_ms(), |driver| driver.clock.now_ms())
-    }
-
-    /// Ingests `event`. In the full mode every commit and proposal the
-    /// engine hands back is recorded in the hold that took the event, and
-    /// comes back as a handle; in the mode that makes no commit nothing is
-    /// staged, and only the user's own leave, proposed again, is recorded.
-    async fn ingest(
-        &self,
-        event: &Event,
-        (now_ms, mode): (u64, DriveMode),
-    ) -> crate::nostr::Result<(ScreenedIngest, Vec<FanoutId>)> {
-        // Read again with the engine held, as the advance is.
-        let began = Leash::over(&self.lifecycle, None);
-        self.circle
-            .session()
-            .process_event_staging(event, now_ms, Still::new(&began, mode))
-            .await
-    }
-
-    /// Advances `group_id`. In the full mode that is the advance of a plane
-    /// that drives: a change the user queued is given its attempt after the
-    /// queued-change check, and what the advance releases is recorded in its
-    /// hold. In the mode that makes no commit it is the engine's inputs-only
-    /// advance: what the circle has received is settled, nothing is staged,
-    /// and a queued change that is what holds the circle at its epoch is
-    /// retired, its circle told first
-    /// ([`SessionManager::settle_inputs_for_drive`]).
-    async fn advance(
-        &self,
-        group_id: &GroupId,
-        (now_ms, mode): (u64, DriveMode),
-    ) -> crate::nostr::Result<(SessionEffects, Vec<FanoutId>)> {
-        let session = self.circle.session();
-        let staged = match mode {
-            // Read again with the engine held: `staging` was read before
-            // this advance waited for it, and a pause can land in that wait.
-            DriveMode::Full => {
-                let leash = Leash::over(&self.lifecycle, None);
-                session
-                    .advance_for_drive_while(group_id, now_ms, Still::new(&leash, DriveMode::Full))
-                    .await
-            }
-            DriveMode::FinishOnly => session.settle_inputs_for_drive(group_id, now_ms).await,
-        };
-        self.circle.forget_dropped_removals().await;
-        let staged = staged?;
-        let mut recorded = staged.fanouts;
-        recorded.extend(staged.proposals);
-        Ok((staged.effects, recorded))
-    }
-
-    /// Disposes of what one engine batch left to be published: `recorded`
-    /// are the handles of what its hold recorded, `work` what it did not.
+    /// A hold of the session host for one of this plane's runtime calls, in
+    /// `mode` — or one that only finishes once the foreground has ended
+    /// ([`Self::finishing`]) — and what the hold owed before the call
+    /// ([`begin_hold`](crate::relay::retick::begin_hold)).
     ///
-    /// A processor that takes its input in as a plane that drives, or as one
-    /// that makes no commit, sends nothing from here. Each record is the
-    /// drive's ([`Self::drive_due`]), which runs off this worker, so no
-    /// ingest waits on a relay for it; what `work` still holds is then a
-    /// proposal no record could be written for — kept for a full drive's one
-    /// publish, and let go by a hold that makes no commit — and a commit
-    /// that could be neither recorded nor rolled back, which stays staged
-    /// and was told to its circle in its hold.
-    async fn resolve(
+    /// Counted as a call that may send until the count is dropped, from the
+    /// moment the lock is held and BEFORE the lifecycle is read under it: a
+    /// pause writes the lifecycle and then waits for the count, so it either
+    /// waits for this hold or this hold reads the narrowed lifecycle. Never
+    /// across the wait for the lock, which would have a pause wait out
+    /// whatever holds it. Every runtime call of a hold may send — a stored
+    /// fanout due again, or what the hold's mode lets the engine stage — and
+    /// a socket closed under a commit between SEND and OK leaves it possibly
+    /// exposed (Security Rule 13).
+    async fn hold(
         &self,
-        (now_ms, mode): (u64, DriveMode),
-        recorded: Vec<FanoutId>,
-        work: Vec<PublishWork>,
-        event_created_at_secs: i64,
-    ) {
-        // Commit activity: noted BEFORE anything is sent,
-        // so a settle that begins while a relay's answer is still out knows
-        // the session is not quiet. A hold that makes no commit records only
-        // a leave it sends to nobody.
-        if mode == DriveMode::Full {
-            for _ in &recorded {
-                self.note_commit_activity();
-            }
+        mode: DriveMode,
+    ) -> Result<(Option<Counted<'_>>, Receive<'_>, AccountDeviceEffects), crate::nostr::mls::Held>
+    {
+        let mut sending = None;
+        let host = self.host();
+        let mut rx = host
+            .receive_with(|| {
+                sending = Some(self.in_flight.count());
+                Some(
+                    if mode == DriveMode::Full && self.lifecycle.get().receives() == DriveMode::Full
+                    {
+                        HoldGate::Mode(mode)
+                    } else {
+                        self.finishing()
+                    },
+                )
+            })
+            .await?;
+        // A stop closes the gate only on a hold it finds: one that begins
+        // behind it still takes in, and sends nothing. Read once the gate is
+        // set, so either sees the other.
+        if self.stopped() {
+            host.gate().stop_sends();
         }
-        let unrecorded = SessionEffects {
-            events: Vec::new(),
-            publish: work,
-            queued: Vec::new(),
-            pending_convergence: Vec::new(),
-        };
-        // Taken before the fold, which is where this waits: what it hands
-        // back is kept only if the foreground has not ended meanwhile.
-        let began = Leash::over(&self.lifecycle, None);
-        let (handed_back, _) = self
-            .circle
-            .fold_staged(unrecorded, false, now_ms, Still::new(&began, mode))
-            .await;
-        self.route_results(handed_back.results, event_created_at_secs);
-        // With no transport a proposal that has no record cannot leave this
-        // device: the engine proposes it again at the circle's next epoch.
-        if self.driver.is_none() || mode != DriveMode::Full {
-            return;
-        }
-        let wanted = !recorded.is_empty() || !handed_back.proposals.is_empty();
-        self.keep_for_the_drive(&began, handed_back.proposals);
-        if wanted {
-            self.request_drive();
+        let owed = begin_hold(&mut rx, host, self.receive_state()).await;
+        Ok((sending, rx, owed))
+    }
+
+    /// Puts on the bus what a hold's relays said of this device's clock, or,
+    /// when they said nothing, that a change was acknowledged since an
+    /// outcome last said so.
+    fn tell_clock(&self, complaint: Option<DeviceClockComplaint>) {
+        if let Some(complaint) = complaint {
+            self.bus.send(LiveSyncEvent::ClockRejected { complaint });
+        } else if self.host().gate().take_change_accepted() {
+            self.bus.send(LiveSyncEvent::ChangeNewlyAccepted);
         }
     }
 
-    /// Keeps `proposals` for the drive's one publish — unless the foreground
-    /// `began` was taken in has ended. The end of the foreground drops what
-    /// was kept, and a proposal kept behind that drop would be published,
-    /// stale, in some later foreground.
-    ///
-    /// Read under the lock the drop takes, which it takes after the
-    /// lifecycle is written: one of the two sees the other.
-    fn keep_for_the_drive(&self, began: &Leash<'_>, proposals: Vec<Event>) {
-        let mut kept = self
-            .unrecorded
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if began.mode() == DriveMode::Full {
-            kept.extend(proposals);
-        }
+    /// Releases a hold of this plane's. What a relay's refusal in it said of
+    /// this device's clock goes on the bus, as a drive's does: a call that
+    /// advances a circle first sends what it has due.
+    fn release(&self, rx: Receive<'_>) {
+        let complaint = self.host().gate().take_tally().clock;
+        drop(rx);
+        self.tell_clock(complaint);
     }
 
-    /// Asks for a drive of the stored records. The session's drive task runs
+    /// Asks for a drive. The session's drive task runs
     /// one ([`Self::drive_due`]); any number of requests made while one runs
     /// are one more.
     pub(super) fn request_drive(&self) {
@@ -1810,6 +1869,13 @@ impl EngineProcessor {
     /// steady foreground runs none.
     pub(super) fn owe_negentropy(&self) {
         self.negentropy_owed.store(true, Ordering::SeqCst);
+    }
+
+    /// Says the session has just become the foreground's: its next drive has
+    /// each convergence pass MDK parked tried again, once
+    /// ([`Receive::retry_parked_pass`]). A pause before that drive drops it.
+    pub(super) fn owe_parked_retry(&self) {
+        self.parked_retry_owed.store(true, Ordering::SeqCst);
     }
 
     /// Takes the pass a foreground entry is owed, if any.
@@ -1840,7 +1906,12 @@ impl EngineProcessor {
     /// what a NIP-77 pass reads before each step that touches a relay or the
     /// engine.
     pub(super) fn still_serves(&self, lifecycle: Lifecycle) -> bool {
-        self.lifecycle.get() == lifecycle && !self.halt.as_ref().is_some_and(|halt| *halt.borrow())
+        self.lifecycle.get() == lifecycle && !self.stopped()
+    }
+
+    /// Whether the session has been stopped.
+    fn stopped(&self) -> bool {
+        self.halt.as_ref().is_some_and(|halt| *halt.borrow())
     }
 
     /// Which stretch of lifecycle a pass begins in
@@ -1880,37 +1951,45 @@ impl EngineProcessor {
     }
 
     /// What is left of the wake a pass begun now would run in: the drive's
-    /// budget, cut at the end of a burst
-    /// ([`crate::relay::fanout::wake_deadline`]). `None` without a driver.
+    /// budget, cut at the end of a burst ([`Self::set_burst_end`]). `None`
+    /// without a driver.
     pub(super) fn wake_left(&self) -> Option<Duration> {
         let clock = self.driver.as_ref()?.clock.as_ref();
-        let deadline = crate::relay::fanout::wake_deadline(&self.circle, clock, RESUME_BUDGET_MS);
         Some(Duration::from_millis(
-            deadline.saturating_sub(clock.now_ms()),
+            self.wake_deadline_ms(clock).saturating_sub(clock.now_ms()),
         ))
     }
 
+    /// The deadline, on `clock`, of a pass begun now: [`RESUME_BUDGET_MS`]
+    /// on, cut at the end of the burst under way, so no pass of a burst
+    /// begins what the OS would cut.
+    fn wake_deadline_ms(&self, clock: &dyn FanoutClock) -> u64 {
+        let deadline = clock.now_ms().saturating_add(RESUME_BUDGET_MS);
+        self.burst_end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(deadline, |ends| deadline.min(ends.on(clock)))
+    }
+
     /// The come-back an open owes ([`Self::owe_come_back`]): the advance a
-    /// convergence drain handed back ([`Self::drain_open_advance`]), inputs
-    /// only. On the worker, after a relay's end of stored events — behind
-    /// what it replayed, and ahead of a pause, whose marker queues behind it.
+    /// convergence drain handed back ([`Self::drain_open_advance`]), in holds
+    /// that make no commit. On the worker, after a relay's end of stored
+    /// events — behind what it replayed, and ahead of a pause, whose marker
+    /// queues behind it.
     pub(super) async fn come_back_if_owed(&self) {
         if self.come_back_owed.swap(false, Ordering::SeqCst) {
-            // Inputs only, in any lifecycle: an eviction left due is staged
-            // by the drive alone, once its circle is caught up
-            // (`SessionManager::may_stage_left_due`), never by a come-back.
-            self.drain_open_advance_as((self.now_ms(), DriveMode::FinishOnly))
-                .await;
+            // In any lifecycle: an eviction left due is the drive's to send,
+            // never a come-back's.
+            self.drain_open_advance_as(DriveMode::FinishOnly).await;
         }
     }
 
     /// The network is back after the live pool lost every relay: every relay
-    /// a pending record could not reach is made due now
-    /// ([`crate::relay::fanout::wake_unreachable`]) and a drive is asked for —
-    /// at most once in [`NETWORK_BACK_FLOOR_MS`] on the driver's clock, so a
-    /// flapping network calls each such relay at most once a minute, and only
-    /// in a lifecycle that drives on a timer. A relay that was reached
-    /// (`rate-limited:`) keeps its schedule.
+    /// a stored fanout still owes is made due now
+    /// ([`Self::wake_retained_sends`]) and a drive is asked for — at most
+    /// once in [`NETWORK_BACK_FLOOR_MS`] on the driver's clock, so a flapping
+    /// network calls each such relay at most once a minute, and only in a
+    /// lifecycle that drives on a timer.
     pub(super) async fn network_back(&self) {
         let Some(driver) = &self.driver else {
             return;
@@ -1932,41 +2011,78 @@ impl EngineProcessor {
             }
             *woken = Some(now_ms);
         }
-        if crate::relay::fanout::wake_unreachable(&self.circle)
-            .await
-            .is_ok()
-        {
+        if self.wake_retained_sends().await {
             self.request_drive();
         }
     }
 
-    /// Completes when a drive has been asked for.
-    pub(super) async fn drive_requested(&self) {
-        self.drive_wanted.notified().await;
+    /// What MDK's own host does at a connectivity edge (`marmot-app`
+    /// `wake_retained_sends`): every stored fanout's targets that a relay
+    /// may still take — unreached, or possibly sent to — are due now, their
+    /// attempt counts kept, in one transaction. A retry sends the same
+    /// signed event, which a relay that stored it answers as a duplicate;
+    /// otherwise a send swallowed by a socket the old network carried would
+    /// wait out its backoff, and hold its circle both ways while it is a
+    /// pending commit (Security Rule 13). In a hold that writes the store
+    /// only; returns whether the wake was written.
+    async fn wake_retained_sends(&self) -> bool {
+        let Ok((sending, mut rx, owed)) = self.hold(DriveMode::FinishOnly).await else {
+            return false;
+        };
+        let store = self.host().store();
+        // Unlike MDK's host, nothing is hydrated first: Haven's open hydrates
+        // every group (it never defers hydration), so none holding a fanout
+        // waits for it.
+        let woken = rx.local(None, |rt| {
+            let mut woken = rt.outbound_fanouts()?;
+            woken.retain_mut(|fanout| fanout.wake_targets_for_restored_connectivity() > 0);
+            store.with_transaction(|_| {
+                woken
+                    .iter()
+                    .try_for_each(|fanout| rt.put_outbound_fanout(fanout))
+            })
+        });
+        self.release(rx);
+        self.note_commits(&owed);
+        drop(sending);
+        let directory = self.take_in(&owed, now_secs()).await;
+        self.reconcile(directory).await;
+        woken.is_ok()
     }
 
-    /// Drives every stored record that has something due, in every circle:
-    /// the live plane's one use of the fanout driver ([`Publishing::resume`]).
+    /// Completes when a drive has been asked for, here or by a call made
+    /// outside the session that left a relay owed a change or an invitation.
+    pub(super) async fn drive_requested(&self) {
+        tokio::select! {
+            () = self.drive_wanted.notified() => {}
+            () = self.circle.left_owed() => {}
+        }
+    }
+
+    /// Advances every circle the session holds, in one hold of the mode the
+    /// lifecycle gives ([`Lifecycle::drives`]): the live plane's drive. Each
+    /// advance first sends that circle's stored fanouts MDK's schedule has
+    /// due, then settles what it received and stages what the hold's mode
+    /// allows — a change the user queued, an eviction — which the runtime
+    /// sends in the same call.
     ///
-    /// In the mode the lifecycle gives ([`Lifecycle::drives`]), on the leash
-    /// taken as the pass begins, within [`RESUME_BUDGET_MS`]. In the
-    /// foreground that is the full drive, which also gives each queued
-    /// change its attempt and publishes once each proposal staged without a
-    /// record. In a background burst, and for a session nobody has claimed
-    /// the foreground for, it is the drive that only finishes
-    /// ([`DriveMode::FinishOnly`]): it begins a relay call only with a whole
-    /// row's budget left, and the pause that ends a burst waits for what it
-    /// has out. While paused it does nothing at all. A relay that is not due is not called
-    /// and not dialled, so a drive with nothing due costs a read of the
-    /// store.
+    /// In the foreground that is a full hold, which ends with the
+    /// maintenance pass; the first of a foreground entry also has the parked
+    /// convergence pass of each circle it comes to tried again
+    /// ([`Self::owe_parked_retry`]). In a background burst, and for a session
+    /// nobody has claimed the foreground for, it is a hold that makes no commit
+    /// ([`DriveMode::FinishOnly`]). The maintenance pass waits for the
+    /// open's recovery, and runs only where every Welcome owed is one it may
+    /// send ([`CircleManager::may_run_maintenance`]). While paused it does
+    /// nothing at all. No circle is begun once the lifecycle the pass began
+    /// in has changed, nor past the pass's deadline ([`Self::wake_left`]).
     ///
-    /// What the pass hands back is all taken in here: the locations a
-    /// resolution replayed — each already stored and stamped as arrived by
-    /// the fold that produced it — go onto the bus as an ingested one does;
-    /// when there is next something to do is kept
-    /// ([`Self::drive_retry_after_ms`]); what became of a change is in its
-    /// circle's durable notes until the app acknowledges them, and an error
-    /// was said, by kind, where it arose.
+    /// What the pass hands back is all taken in here: its events are
+    /// delivered as an ingest's are; when a stored fanout of a circle it
+    /// advanced is next due is kept ([`Self::drive_retry_after_ms`]); what a
+    /// relay's refusal said of this device's clock goes on the bus. What
+    /// became of a change is in its circle's durable notes until the app
+    /// acknowledges them.
     pub(super) async fn drive_due(&self) {
         let Some(driver) = &self.driver else {
             return;
@@ -1975,85 +2091,318 @@ impl EngineProcessor {
         // The leash first, and the pass begins on its word alone: read
         // apart, the lifecycle and the leash could disagree, and a pass
         // would begin narrowed and widen.
-        let leash = Leash::counted(&self.lifecycle, &self.in_flight, self.halt.clone());
+        let leash = Leash::over(&self.lifecycle, self.halt.clone());
         if !leash.runs() {
             return;
         }
-        let full = leash.mode() == DriveMode::Full;
-        let fanout = Leashed {
-            inner: driver.fanout.as_ref(),
-            leash: &leash,
-        };
-        let publisher = LeashedPublisher {
-            inner: driver.publisher.as_ref(),
-            leash: &leash,
-        };
         let clock: &dyn FanoutClock = driver.clock.as_ref();
-        // A burst's pass begins no call the OS would cut: one cut is an
-        // attempt stored possibly exposed for good.
-        let deadline_ms =
-            crate::relay::fanout::wake_deadline(&self.circle, clock, RESUME_BUDGET_MS);
-        let publishing = Publishing {
-            fanout: &fanout,
-            publisher: &publisher,
-            clock,
-            deadline_ms: Some(deadline_ms),
-            mode: &leash,
-        };
-        self.attempt_queued_changes(clock.now_ms(), &leash).await;
-        // Kept for a full drive's one publish, and taken by no other.
-        let proposals = if full {
-            std::mem::take(
-                &mut *self
-                    .unrecorded
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            )
-        } else {
-            Vec::new()
-        };
-        let retry_after_ms = if proposals.is_empty() {
-            None
-        } else {
-            let unrecorded = DecryptedIngest {
-                proposals,
-                ..DecryptedIngest::default()
+        let deadline_ms = self.wake_deadline_ms(clock);
+        let host = self.host();
+        let state = self.receive_state();
+        // Counted once the lock is held, before the leash is read again
+        // under it: a pause that lands while the hold waits for the lock
+        // ends the pass before its hold begins, and the wait is no call that
+        // may send.
+        let mut sending = None;
+        let mut copy_wait_ms = None;
+        let (owed, cut, retry_after_ms, complaint) = if leash.mode() == DriveMode::Full {
+            self.circle.recover_open_outputs().await;
+            let Ok(mut drive) = host
+                .drive_with(|| {
+                    sending = Some(self.in_flight.count());
+                    leash.stands()
+                })
+                .await
+            else {
+                return;
             };
-            let settled = publishing
-                .settle_staged(&self.circle, Vec::new(), unrecorded)
+            let mut owed = begin_hold(&mut drive, host, state).await;
+            drop(sending);
+            state.seed_stall_from_retained(&mut drive);
+            let retry = self.parked_retry_owed.swap(false, Ordering::SeqCst);
+            let (advanced, cut) = self
+                .drive_circles(&mut drive, &leash, clock, deadline_ms, retry, &mut owed)
                 .await;
-            self.absorb_drive(settled)
+            let sending = self.in_flight.count();
+            if leash.mode() == DriveMode::Full
+                && host.gate().mode() == Some(DriveMode::Full)
+                && self.circle.may_run_maintenance(&mut drive)
+            {
+                if let Ok(effects) = drive.run_maintenance(state).await {
+                    owed.absorb_account_effects(effects);
+                }
+                self.circle.after_maintenance();
+                // The maintenance is what sends the copies, so its own time is
+                // the wake; for nothing else it owes (tracker T-SCHEDULER).
+                if self.circle.owes_invitation_copy() {
+                    copy_wait_ms = drive.maintenance_wait_ms(state);
+                }
+            }
+            drop(sending);
+            let (retry, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
+            (owed, cut, retry, complaint)
+        } else {
+            let Ok(mut rx) = host
+                .receive_with(|| {
+                    sending = Some(self.in_flight.count());
+                    leash.stands().then(|| self.finishing())
+                })
+                .await
+            else {
+                return;
+            };
+            let mut owed = begin_hold(&mut rx, host, state).await;
+            drop(sending);
+            let (advanced, cut) = self
+                .drive_circles(&mut rx, &leash, clock, deadline_ms, false, &mut owed)
+                .await;
+            let (retry, complaint) = drive_ended(&mut rx, host, &advanced, clock.now_ms());
+            (owed, cut, retry, complaint)
         };
-        let resumed = publishing.resume(&self.circle).await;
-        let resumed = self.absorb_drive(resumed);
-        let retry_after_ms = match (retry_after_ms, resumed) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        // The live plane has no caller to answer: its evidence goes on the
+        // bus, where the clock check reads it.
+        self.tell_clock(complaint);
+        // Still inside the pass, which a settle counts.
+        self.note_commits(&owed);
+        // A drive has no source event: the local clock, as for the session's
+        // open-time advance.
+        let directory = self.take_in_events(&owed, now_secs()).await;
+        self.reconcile(directory).await;
         *self
             .drive_retry_after_ms
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = retry_after_ms;
-        // A hint of zero says the pass ran out of its own budget: the
-        // plane's next wake takes it up, and a timer armed on it would spin.
+        // A send this pass left owed is come back for no sooner than the
+        // floor, due already or with no instant of its own. A hint of zero
+        // for one it did not touch waits for the plane's next wake: nothing
+        // says a drive could send it.
+        let still_owed = !owed.unresolved_publishes.is_empty()
+            || owed.fanout.iter().any(|sent| sent.outstanding_targets > 0);
+        let wait_ms = retry_after_ms
+            .filter(|wait| *wait > 0)
+            .or_else(|| still_owed.then_some(0))
+            .map(|wait| wait.max(DRIVE_TIMER_FLOOR_MS));
+        let copy_ms = copy_wait_ms.map(|wait| wait.max(COPY_TIMER_FLOOR_MS));
+        let wait_ms = wait_ms.into_iter().chain(copy_ms).min();
         *self
             .drive_due_at_ms
             .lock()
             .unwrap_or_else(PoisonError::into_inner) =
-            retry_after_ms.filter(|wait| *wait > 0).map(|wait| {
-                clock
-                    .now_ms()
-                    .saturating_add(wait.max(DRIVE_TIMER_FLOOR_MS))
-            });
+            wait_ms.map(|wait| clock.now_ms().saturating_add(wait));
+        // The circles the deadline kept this pass from have no hint here, and
+        // MDK makes what is queued behind a commit only once it is taken. No
+        // other end of a pass asks: what it held back or left unsent would
+        // end the next the same way.
+        let taken = owed
+            .pending
+            .iter()
+            .any(|made| matches!(made, marmot_session::PendingResolution::Confirmed { .. }));
+        if cut || taken {
+            self.request_drive();
+        }
+    }
+
+    /// The drive a background burst's open runs first (K1.4): every circle
+    /// advanced in a hold whose sends the gate decides per call from
+    /// `permitted` and `epoch`, an owed eviction included — a circle that
+    /// owes one seals nothing until it lands, and a receive-only advance
+    /// would decline it — and no maintenance. The open runs it under the
+    /// session's lifecycle lock before it writes the burst's lifecycle, so
+    /// no other drive of the burst comes first; a stop ends it at the next
+    /// circle. `ends` is the burst's measured end: no circle is begun past
+    /// it, and the hold's window is what is left of it.
+    pub(super) async fn drive_burst_open(
+        &self,
+        permitted: bool,
+        epoch: u64,
+        ends: Option<BurstEnd>,
+    ) {
+        let Some(driver) = &self.driver else {
+            return;
+        };
+        let _pass = self.pass_under_way();
+        let leash = Leash::opening(&self.lifecycle, self.halt.clone());
+        let clock: &dyn FanoutClock = driver.clock.as_ref();
+        let now_ms = clock.now_ms();
+        let budget_ms = now_ms.saturating_add(RESUME_BUDGET_MS);
+        let deadline_ms = ends.map_or(budget_ms, |ends| ends.on(clock).min(budget_ms));
+        let sends = BackgroundSends {
+            permitted,
+            window: ends.map(|ends| Duration::from_millis(ends.on(clock).saturating_sub(now_ms))),
+            epoch,
+        };
+        let host = self.host();
+        let state = self.receive_state();
+        let (sending, held) = self.background_hold(sends, &leash).await;
+        let Ok(mut drive) = held else {
+            return;
+        };
+        let mut owed = begin_hold(&mut drive, host, state).await;
+        drop(sending);
+        if host.gate().mode() == Some(DriveMode::Full) {
+            state.seed_stall_from_retained(&mut drive);
+        }
+        let (advanced, _) = self
+            .drive_circles(&mut drive, &leash, clock, deadline_ms, false, &mut owed)
+            .await;
+        let (_, complaint) = drive_ended(&mut drive, host, &advanced, clock.now_ms());
+        drop(drive);
+        self.take_in_drive(&owed, complaint).await;
+    }
+
+    /// A burst's maintenance (K1.4): after its location pass, in a hold
+    /// whose window is what is left of the burst, `run_maintenance` when the
+    /// gate lets the hold make first transmissions, under the conditions of
+    /// [`Self::drive_due`]'s. Nothing outside a burst, nor once the burst it
+    /// was asked in has been paused or the session stopped, read again once
+    /// the lock is held. Answers whether it ran the maintenance.
+    pub(super) async fn burst_maintenance(&self, permitted: bool, epoch: u64) -> bool {
+        let Some(driver) = &self.driver else {
+            return false;
+        };
+        let _pass = self.pass_under_way();
+        let leash = Leash::over(&self.lifecycle, self.halt.clone());
+        if self.lifecycle.get() != Lifecycle::Burst || !leash.stands() {
+            return false;
+        }
+        self.circle.recover_open_outputs().await;
+        let clock: &dyn FanoutClock = driver.clock.as_ref();
+        let ends = *self
+            .burst_end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sends = BackgroundSends {
+            permitted,
+            window: ends
+                .map(|ends| Duration::from_millis(ends.on(clock).saturating_sub(clock.now_ms()))),
+            epoch,
+        };
+        let host = self.host();
+        let state = self.receive_state();
+        let (sending, held) = self.background_hold(sends, &leash).await;
+        let Ok(mut drive) = held else {
+            return false;
+        };
+        let mut owed = begin_hold(&mut drive, host, state).await;
+        let ran = host.gate().mode() == Some(DriveMode::Full)
+            && self.circle.may_run_maintenance(&mut drive);
+        if ran {
+            if let Ok(effects) = drive.run_maintenance(state).await {
+                owed.absorb_account_effects(effects);
+            }
+            self.circle.after_maintenance();
+        }
+        drop(sending);
+        let (_, complaint) = drive_ended(&mut drive, host, &[], clock.now_ms());
+        drop(drive);
+        self.take_in_drive(&owed, complaint).await;
+        ran
+    }
+
+    /// A background hold for a pass held to `leash`, counted as a call that
+    /// may send from the moment the lock is held — never across the wait
+    /// for it, which a pause's settle would otherwise wait out behind
+    /// another hold — and refused if the leash no longer stands then. The
+    /// count before the read, as [`Self::hold`] takes them: a pause writes
+    /// the lifecycle and then waits for the count.
+    async fn background_hold(
+        &self,
+        sends: BackgroundSends,
+        leash: &Leash<'_>,
+    ) -> (
+        Option<Counted<'_>>,
+        Result<Drive<'_>, crate::nostr::mls::Held>,
+    ) {
+        let host = self.host();
+        let mut sending = None;
+        // Only the wait for the lock is bounded, never a call: a hold that
+        // would have it only once its window has passed could send nothing.
+        let held = match sends.window {
+            Some(window) => match tokio::time::timeout(window, host.locked()).await {
+                Ok(locked) => locked,
+                Err(_) => return (None, Err(crate::nostr::mls::Held)),
+            },
+            None => host.locked().await,
+        }
+        .drive_background_with(sends, || {
+            sending = Some(self.in_flight.count());
+            leash.stands()
+        })
+        .await;
+        (sending, held)
+    }
+
+    /// What a drive of a burst hands back once its hold is released, still
+    /// inside the pass a settle counts: its commits stamped, the clock
+    /// evidence on the bus, its batch taken in as a drive's is.
+    async fn take_in_drive(
+        &self,
+        owed: &AccountDeviceEffects,
+        complaint: Option<DeviceClockComplaint>,
+    ) {
+        self.tell_clock(complaint);
+        self.note_commits(owed);
+        let directory = self.take_in(owed, now_secs()).await;
+        self.reconcile(directory).await;
+    }
+
+    /// Advances each circle `rx` holds but those left, one at a time, while
+    /// the lifecycle the pass began in stands, the hold is not cut short and
+    /// `deadline_ms` has not come, folding what each advance hands back into `owed`. With
+    /// `retry_parked`, a pass MDK parked is tried again in its circle's
+    /// advance, and one whose circle's turn does not come stays parked.
+    /// Returns the circles advanced, and
+    /// whether the deadline came before the rest. One already past, as after
+    /// a burst's end, is no pass to go on with: the next would end the same.
+    async fn drive_circles(
+        &self,
+        rx: &mut Receive<'_>,
+        leash: &impl ModeSource,
+        clock: &dyn FanoutClock,
+        deadline_ms: u64,
+        retry_parked: bool,
+        owed: &mut AccountDeviceEffects,
+    ) -> (Vec<GroupId>, bool) {
+        let host = self.host();
+        let state = self.receive_state();
+        let groups = rx.driven_group_ids().unwrap_or_default();
+        let mut advanced = Vec::with_capacity(groups.len());
+        let mut cut = false;
+        for group in groups {
+            if clock.now_ms() >= deadline_ms {
+                cut = !advanced.is_empty();
+                break;
+            }
+            let sending = self.in_flight.count();
+            if !leash.stands() || host.gate().cut_short() {
+                break;
+            }
+            if retry_parked {
+                rx.retry_parked_pass(&group);
+            }
+            // Held for a removal it owes unsent, or erred: what it holds
+            // stays held, and the next drive asks again.
+            if let Ok(Ok(effects)) = state
+                .advance(rx, host, &group, DEFERRED_PEEL_DRAIN_BUDGET)
+                .await
+            {
+                fold_effects(rx, host, &effects);
+                owed.absorb_account_effects(effects);
+            }
+            drop(sending);
+            advanced.push(group);
+        }
+        (advanced, cut)
     }
 
     /// Completes when the last drive's own hint falls due on the driver's
-    /// clock: a relay it left waiting may be called again, or a record's
-    /// bound has come. Never completes while there is no such hint, or in a
-    /// lifecycle that does not drive.
+    /// clock: a stored fanout, or an invitation's copy, it left waiting may
+    /// be sent again. A hint
+    /// completes it once. Never completes while there is no such hint, or in
+    /// a lifecycle that does not drive.
     ///
-    /// It adds a drive, never a call: a drive calls a relay only when that
-    /// relay's schedule says it is due.
+    /// It adds a drive, never a send: a drive sends to a relay only when
+    /// MDK's schedule for it says it is due.
     pub async fn drive_due_again(&self) {
         let at_ms = *self
             .drive_due_at_ms
@@ -2069,81 +2418,20 @@ impl EngineProcessor {
                     Lifecycle::Foreground | Lifecycle::Burst
                 ) =>
             {
-                driver.clock.until(at_ms).await;
+                let wait = at_ms.saturating_sub(driver.clock.now_ms());
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                // Spent as it fires: a drive refused its hold leaves no hint
+                // of its own, and this one must not wake it again.
+                let mut due = self
+                    .drive_due_at_ms
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if *due == Some(at_ms) {
+                    *due = None;
+                }
             }
             _ => std::future::pending().await,
         }
-    }
-
-    /// Gives every circle that holds a queued change the advance of a plane
-    /// that drives, which makes the engine's one attempt at it — after the
-    /// check of whether it can still be made — and records what it releases.
-    ///
-    /// A change of the group left queued keeps its circle from applying
-    /// anything it receives until that attempt, and nothing else in a session
-    /// makes it for a circle no event arrives in. So no such reservation is
-    /// left standing in the foreground past a drive: one runs wherever a
-    /// caller claims the foreground (a start, an open, the heal's claim, a
-    /// health tick), and an event that arrives behind
-    /// a reservation is itself answered with this advance
-    /// ([`SessionManager::groups_owing_service`]).
-    ///
-    /// Only while the pass is in [`DriveMode::Full`], read before each
-    /// circle's advance: once the foreground has ended under it, nothing
-    /// queued is made.
-    async fn attempt_queued_changes(&self, now_ms: u64, pass: &dyn ModeSource) {
-        let holding = self.circle.session().groups_holding_queued_changes().await;
-        let now_secs = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
-        let mut directory = None;
-        for group_id in &holding {
-            if pass.mode() != DriveMode::Full {
-                break;
-            }
-            let drained = self
-                .drain_convergence(
-                    (now_ms, DriveMode::Full),
-                    std::slice::from_ref(group_id),
-                    now_secs,
-                )
-                .await;
-            directory = directory.max(drained);
-        }
-        if let Some(mode) = directory {
-            self.circle
-                .reconcile_member_directory_best_effort(mode)
-                .await;
-        }
-    }
-
-    /// Takes in what one of this processor's drives handed back, and returns
-    /// when it asked to be called again.
-    fn absorb_drive(&self, outcome: ResumeOutcome) -> Option<u64> {
-        let ResumeOutcome {
-            replayed,
-            retry_after_ms,
-            // A Welcome's own state is its record's; the count is its
-            // caller's convenience.
-            welcomes_sent: _,
-            // Said, by kind, where it arose; the stored records say where
-            // each commit stands, and the next drive reads them.
-            errored: _,
-            // Said durably where the user has to act; the screen is W14's.
-            withdrawn: _,
-            requeued: _,
-            clock_rejected,
-        } = outcome;
-        // The live plane has no caller to answer: its evidence goes on the
-        // bus, where the clock check reads it.
-        if let Some(complaint) = clock_rejected {
-            self.bus.send(LiveSyncEvent::ClockRejected { complaint });
-        }
-        if !replayed.is_empty() {
-            // A resolution has no source event: the local clock, as for the
-            // session's open-time advance.
-            let now_secs = i64::try_from(nostr::Timestamp::now().as_secs()).unwrap_or(i64::MAX);
-            self.route_results(replayed, now_secs);
-        }
-        retry_after_ms
     }
 
     /// How long after the last drive there is next something to do for a
@@ -2185,10 +2473,74 @@ impl EngineProcessor {
     }
 
     /// Sets when the burst being opened ends, or that its opener gave no
-    /// budget: every pass of the burst, and every call the bridge begins
-    /// inside it, ends by then (`relay::fanout::wake_deadline`).
+    /// budget: every pass of the burst ends by then ([`Self::wake_left`]).
     pub(super) fn set_burst_end(&self, ends: Option<BurstEnd>) {
-        self.circle.session().burst_ends(self.plane, ends);
+        *self
+            .burst_end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ends;
+    }
+
+    fn front(&self) -> MutexGuard<'_, Front> {
+        self.front.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the token the caller of the open under way was given, or that it
+    /// was given none. It outlives the burst: a pause does not make an ended
+    /// token send again.
+    pub(super) fn set_burst_token(&self, token: Option<u64>) {
+        self.front().token = token;
+    }
+
+    /// The token the session is held to.
+    pub(super) fn burst_token(&self) -> Option<u64> {
+        self.front().token
+    }
+
+    /// How many times the app has left: what an entry of the foreground reads
+    /// as it is asked, and hands back as it enters.
+    pub(super) fn departures(&self) -> u64 {
+        self.front().departures
+    }
+
+    /// Holds the session to `epoch`, for a caller that says the app is not
+    /// in front: from here no hold begins as the foreground's, and none sends
+    /// once the latch has moved past `epoch`. Waits for nothing, so a hold
+    /// already under way ends as it began.
+    ///
+    /// A burst, and the pause after it, keep the token the burst was opened
+    /// with: another one, read since, would make an ended burst send again, so
+    /// it leaves them the token of no end.
+    // The lifecycle moves under the token's lock.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(super) fn leave_front(&self, epoch: u64) {
+        let mut front = self.front();
+        front.departures += 1;
+        let of_a_burst = matches!(
+            self.lifecycle.get(),
+            Lifecycle::Burst | Lifecycle::Background
+        );
+        front.token = Some(if of_a_burst && front.token != Some(epoch) {
+            u64::MAX
+        } else {
+            epoch
+        });
+        self.lifecycle.end_foreground();
+    }
+
+    /// Puts the session in the foreground for an open that was asked when the
+    /// app had left `heard` times, and answers whether it did: not when it
+    /// has left since. A burst opened meanwhile is no departure.
+    // The lifecycle moves under the token's lock.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(super) fn enter_foreground(&self, heard: u64) -> bool {
+        let mut front = self.front();
+        let in_front = front.departures == heard;
+        if in_front {
+            front.token = None;
+            self.set_background_burst(false);
+        }
+        in_front
     }
 
     /// Records that the session has been started, and that nobody has yet
@@ -2197,65 +2549,41 @@ impl EngineProcessor {
         self.enter(Lifecycle::Launched);
     }
 
-    /// Writes the lifecycle, and tells the session where the plane that
-    /// shares it now stands ([`SessionManager::plane_stands`]): a legacy
-    /// hold on the same session — the app's own location send in a burst —
-    /// stages no commit while this plane makes none
-    /// ([`Lifecycle::receives`]), and reads what a circle was left waiting
-    /// for while this plane is not a claimed foreground.
-    ///
-    /// The session is told FIRST on the way into a lifecycle that makes no
-    /// commit and LAST on the way out of one, so that no legacy hold can
-    /// find the lifecycle already narrowed and the session not yet told.
+    /// Writes the lifecycle. A burst's measured end is that burst's alone.
     fn enter(&self, lifecycle: Lifecycle) {
-        let standing = match lifecycle {
-            Lifecycle::Launched => PlaneStanding::Launched,
-            Lifecycle::Foreground => PlaneStanding::Foreground,
-            Lifecycle::Burst | Lifecycle::Background => PlaneStanding::MakesNone,
-        };
-        let narrows = standing == PlaneStanding::MakesNone;
-        if narrows {
-            self.circle.session().plane_stands(self.plane, standing);
-        }
-        // A burst's measured end is that burst's alone.
         if lifecycle != Lifecycle::Burst {
-            self.circle.session().burst_ends(self.plane, None);
+            self.set_burst_end(None);
         }
         self.lifecycle.set(lifecycle);
-        if !narrows {
-            self.circle.session().plane_stands(self.plane, standing);
-        }
     }
 
     /// Puts a session that had only been started in the foreground, and
     /// answers whether it did. For a caller that holds a foreground claim
-    /// ([`super::Claim::Foreground`]) and for no other. A background
-    /// lifecycle is ended by its own next open and by nothing else.
-    pub(super) fn prove_foreground(&self) -> bool {
-        let proven = self.lifecycle.prove_foreground();
+    /// ([`super::Claim::Foreground`]), made when the app had left `heard`
+    /// times, and for no other; not when it has left since. A background
+    /// lifecycle is ended by its own next open and by nothing else, and keeps
+    /// its token.
+    pub(super) fn prove_foreground(&self, heard: u64) -> bool {
+        let mut front = self.front();
+        let proven = front.departures == heard && self.lifecycle.prove_foreground();
         if proven {
-            self.circle.session().plane_claimed(self.plane);
+            front.token = None;
         }
         proven
     }
 
     /// Records that the session is paused or being stopped: the foreground
-    /// has ended, or a burst has. A proposal kept for the drive's one
-    /// publish is let go with it: by the next foreground its epoch may be
-    /// long past, and the engine proposes again for each epoch the circle
-    /// reaches.
+    /// has ended, or a burst has.
     pub(super) fn leave_foreground(&self) {
         self.enter(Lifecycle::Background);
         self.forget_what_only_the_foreground_does();
     }
 
-    /// Drops what waits for a foreground drive and would be stale by the
-    /// next one: the kept proposals, and the drive timer's instant.
+    /// Drops the drive timer's instant, which waits for a drive the next
+    /// lifecycle runs for itself, and a retry of the parked passes no drive
+    /// has made.
     fn forget_what_only_the_foreground_does(&self) {
-        self.unrecorded
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        self.parked_retry_owed.store(false, Ordering::SeqCst);
         *self
             .drive_due_at_ms
             .lock()
@@ -2348,28 +2676,35 @@ impl EngineProcessor {
             .map(|circle| circle.mls_group_id)
     }
 
-    /// The session behind this plane.
-    pub(super) fn session(&self) -> &SessionManager {
-        self.circle.session()
+    /// The session host behind this plane.
+    pub(super) fn host(&self) -> &SessionHost {
+        self.circle.host()
+    }
+
+    /// What the receive planes keep beside the session host.
+    pub(super) fn receive_state(&self) -> &ReceiveState {
+        self.circle.receive_state()
     }
 
     /// `events`, held under the routing id `routing_id`, in the order the
-    /// engine is to take them in ([`SessionManager::order_for_ingest`]); as
-    /// given when no circle is routed by it.
+    /// engine is to take them in ([`order_for_ingest`]), read in a hold of
+    /// the plane's; as given when no circle is routed by it, or when the
+    /// session refuses the hold — their ingests are then refused too, and
+    /// each holds its generation.
     pub(super) async fn order_stored(&self, routing_id: &[u8], events: Vec<Event>) -> Vec<Event> {
-        let circle = <[u8; 32]>::try_from(routing_id)
-            .ok()
-            .and_then(|id| self.circle.circle_routed_by(&id).ok().flatten());
-        let Some(circle) = circle else {
+        let Some(group) = self.circle_routed_by(routing_id) else {
             return events;
         };
-        self.circle
-            .session()
-            .order_for_ingest(&circle.mls_group_id, events)
-            .await
-            .into_iter()
-            .map(|(_, event)| event)
-            .collect()
+        let Ok((sending, mut rx, owed)) = self.hold(self.lifecycle.get().receives()).await else {
+            return events;
+        };
+        let ordered = order_for_ingest(&mut rx, self.receive_state(), &group, events);
+        self.release(rx);
+        self.note_commits(&owed);
+        drop(sending);
+        let directory = self.take_in(&owed, now_secs()).await;
+        self.reconcile(directory).await;
+        ordered.into_iter().map(|(_, event)| event).collect()
     }
 
     /// Records that one REQ endpoint finished its stored replay for the current
@@ -2594,7 +2929,7 @@ impl EngineProcessor {
 
     /// Records one group event the worker has taken in.
     #[cfg(any(test, feature = "test-utils"))]
-    pub(super) fn note_taken_in_for_test(&self, id: nostr::EventId) {
+    pub(super) fn note_taken_in_for_test(&self, id: nostr::prelude::EventId) {
         self.taken_in
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2605,7 +2940,7 @@ impl EngineProcessor {
     /// order they arrived — before any ordering of a held batch.
     #[cfg(any(test, feature = "test-utils"))]
     #[must_use]
-    pub fn group_events_taken_in_for_test(&self) -> Vec<nostr::EventId> {
+    pub fn group_events_taken_in_for_test(&self) -> Vec<nostr::prelude::EventId> {
         self.taken_in
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2655,6 +2990,46 @@ impl EngineProcessor {
 
 /// What the session alone asks of its processor, handed to a test that plays
 /// the session ([`EngineProcessor::for_test`]).
+/// Now, in seconds since the Unix epoch, on the device's clock.
+fn now_secs() -> i64 {
+    i64::try_from(nostr::prelude::Timestamp::now().as_secs()).unwrap_or(i64::MAX)
+}
+
+/// When a stored fanout of a circle `advanced` names is next due, and what a
+/// relay's refusal in the hold said of this device's clock.
+fn drive_ended(
+    rx: &mut Receive<'_>,
+    host: &SessionHost,
+    advanced: &[GroupId],
+    now_ms: u64,
+) -> (Option<u64>, Option<DeviceClockComplaint>) {
+    let retry = advanced
+        .iter()
+        .filter_map(|group| {
+            let read = rx.local(Some(group), |rt| {
+                let due = rt.outbound_fanout_retry_delay_ms(group)?;
+                Ok::<_, marmot_session::AccountError>((due, rt.outbound_fanouts_for_group(group)?))
+            });
+            let (due, rows) = read.ok()?;
+            // MDK has a commit it still holds due every few seconds, and does
+            // not know how long each relay is left alone: a drive before the
+            // first send any of these waits for sends nothing
+            // (T-REFUSED-REMAKE). Nothing behind that commit is sent first.
+            let held = rows
+                .iter()
+                .position(|row| matches!(row.mls_state(), FanoutMlsState::Pending(_)));
+            let wait = held.and_then(|held| {
+                let owed = rows[..=held].iter();
+                owed.filter(|row| row.outcome().outstanding_targets > 0)
+                    .map(|row| host.routing().resend_wait_ms(row, now_ms))
+                    .min()
+            });
+            due.map(|due| due.max(wait.unwrap_or(0)))
+        })
+        .min();
+    (retry, host.gate().take_tally().clock)
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 pub struct SessionsPart<'a>(&'a EngineProcessor);
 
@@ -2720,7 +3095,7 @@ impl SessionsPart<'_> {
     /// As a claim taken for a session that is only started.
     #[must_use]
     pub fn prove_foreground(&self) -> bool {
-        self.0.prove_foreground()
+        self.0.prove_foreground(self.0.departures())
     }
 
     /// As a pause or a stop.
@@ -2741,7 +3116,11 @@ impl SessionsPart<'_> {
     /// Whether the burst under way has a measured end.
     #[must_use]
     pub fn burst_is_bounded(&self) -> bool {
-        self.0.circle.session().burst_bounded()
+        self.0
+            .burst_end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// As the repair task, told the network is back.
@@ -2753,6 +3132,19 @@ impl SessionsPart<'_> {
     #[must_use]
     pub fn drive_was_requested(&self) -> bool {
         futures::FutureExt::now_or_never(self.0.drive_requested()).is_some()
+    }
+
+    /// How long until the last drive's own timer fires
+    /// ([`EngineProcessor::drive_due_again`]); `None` when it armed none.
+    #[must_use]
+    pub fn drive_due_in(&self) -> Option<Duration> {
+        let at_ms = (*self
+            .0
+            .drive_due_at_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))?;
+        let now_ms = self.0.driver.as_ref()?.clock.now_ms();
+        Some(Duration::from_millis(at_ms.saturating_sub(now_ms)))
     }
 
     /// As the session's drive task, asked.
@@ -2773,6 +3165,12 @@ impl SessionsPart<'_> {
     pub async fn drive_due(self) {
         self.0.drive_due().await;
     }
+
+    /// As a burst's maintenance step, its sends permitted. By value, as
+    /// [`Self::drive_due`] is.
+    pub async fn burst_maintenance(self, epoch: u64) -> bool {
+        self.0.burst_maintenance(true, epoch).await
+    }
 }
 
 #[cfg(test)]
@@ -2783,7 +3181,8 @@ mod tests {
     use crate::nostr::mls::types::{EpochId, GroupEvent, MessageId};
     use crate::relay::cursor::STREAM_GROUP_445;
     use crate::relay::maintenance::build_kp_maintenance_events;
-    use nostr::Keys;
+    use crate::relay::retick::plane_hold;
+    use nostr::prelude::Keys;
     use tempfile::TempDir;
 
     /// A `(relay, sub)` key for the coverage tests.
@@ -3013,7 +3412,7 @@ mod tests {
     const DIR_READ_AT: i64 = 20_000 * 86_400;
 
     async fn make_kp_event(manager: &CircleManager, keys: &Keys, relays: &[String]) -> Event {
-        build_kp_maintenance_events(manager.session(), keys, relays, None, None)
+        build_kp_maintenance_events(manager.host(), keys, relays, None, None)
             .await
             .expect("build key package event")
             .event
@@ -3096,40 +3495,6 @@ mod tests {
         }
     }
 
-    /// Queues a real user intent on `manager`: an admin-policy change adding
-    /// `promote` to the admin set. Released, it is a `GroupEvolution` — the
-    /// user's own change, owed its Welcomes and its publish obligation.
-    async fn queue_user_intent(manager: &CircleManager, group_id: &GroupId, admins: &[[u8; 32]]) {
-        let payload = SessionManager::admin_policy_payload_for_test(admins).expect("payload");
-        manager
-            .session()
-            .queue_admin_policy_intent_for_test(group_id, payload)
-            .await
-            .expect("queue the intent");
-    }
-
-    /// Asserts the queued user intent is still queued and nothing was staged.
-    async fn assert_intent_still_queued(manager: &CircleManager, group_id: &GroupId, plane: &str) {
-        assert_eq!(
-            manager
-                .session()
-                .queued_admin_policy_payloads_for_test(group_id)
-                .await
-                .expect("read the queue")
-                .len(),
-            1,
-            "{plane}: a receive plane must not release the user's queued change"
-        );
-        assert!(
-            matches!(
-                manager.session().epoch_state(group_id).await,
-                Some(crate::nostr::mls::types::EpochState::Stable { .. })
-            ),
-            "{plane}: nothing may be left staged (PendingPublish) by a receive plane"
-        );
-    }
-
-    /// A proposal handed back by a hold that was under way when the
     /// What an endpoint sends is held as stored replay only while its REQ is
     /// open and it has neither answered nor been released; issuing its REQ
     /// again makes what it sends stored replay once more.
@@ -3169,212 +3534,306 @@ mod tests {
         );
     }
 
-    /// foreground ended is not kept for a later foreground's drive: the end
-    /// of the foreground dropped what was kept, and one kept behind that
-    /// drop would be published, stale, whenever the app next came forward.
-    /// One handed back while its foreground still stands is kept.
+    /// What the engine refused, kept no trace of, or buffered at an epoch the
+    /// drain did not carry its group past holds the generation's anchor (Rule
+    /// 12); what it applied, will retry itself, or handled for good does not;
+    /// an `Ignored` answer holds nothing even with no trace kept, because no
+    /// redelivery can change it; and a recovery control, which the runtime
+    /// reports unpersisted and never takes, holds nothing either.
+    #[test]
+    fn only_what_the_engine_refused_lost_or_buffered_holds_the_anchor() {
+        use cgka_traits::group_recovery::{
+            AuthenticatedGroupRecovery, GroupRecoveryBody, GroupRecoveryMessage,
+        };
+        use cgka_traits::ingest::DeferralLineage;
+
+        use crate::nostr::mls::types::{InboundResourceLimit, InputRejectionCategory, MemberId};
+        use GroupProcessOutcome as O;
+
+        let group = GroupId::new([0x5a; 32]);
+        let refused = || IngestOutcome::ResourceRefused {
+            group_id: group.clone(),
+            resource: InboundResourceLimit::TransportDeferredCapacity,
+        };
+        let buffered = || IngestOutcome::Buffered {
+            group_id: group.clone(),
+            epoch: EpochId(3),
+        };
+        let deferred = || IngestOutcome::TransportDeferred {
+            group_id: group.clone(),
+            lineage: DeferralLineage::Uncontested,
+        };
+        let ignored = || IngestOutcome::Ignored {
+            category: InputRejectionCategory::UnknownGroup,
+        };
+        let recovery = || IngestOutcome::GroupRecovery {
+            recovery: Box::new(AuthenticatedGroupRecovery {
+                sender: MemberId::new(vec![0x11; 32]),
+                message: GroupRecoveryMessage {
+                    group_id: group.clone(),
+                    request_id: [0x22; 32],
+                    expires_at: 0,
+                    body: GroupRecoveryBody::Request {
+                        device_key_hash: [0x33; 32],
+                    },
+                },
+            }),
+        };
+        for (outcome, unpersisted, moved_past, verdict) in [
+            (refused(), false, false, O::Refused),
+            (refused(), true, false, O::Refused),
+            (buffered(), false, false, O::Buffered),
+            (buffered(), false, true, O::Applied),
+            (buffered(), true, true, O::Refused),
+            (IngestOutcome::Processed, true, false, O::Refused),
+            (IngestOutcome::Processed, false, false, O::Applied),
+            (deferred(), false, false, O::Deferred),
+            (deferred(), true, false, O::Refused),
+            (ignored(), true, false, O::Stale),
+            (ignored(), false, false, O::Stale),
+            (recovery(), true, false, O::Stale),
+            (recovery(), false, false, O::Stale),
+            (IngestOutcome::InboxSealed, false, false, O::Stale),
+        ] {
+            let got = ingest_verdict(&outcome, unpersisted, moved_past);
+            assert_eq!(
+                got, verdict,
+                "the verdict for an engine answer (unpersisted: {unpersisted}, moved past: \
+                 {moved_past})",
+            );
+            assert_eq!(
+                got.holds_the_anchor(),
+                matches!(verdict, O::Refused | O::Buffered),
+                "whether {verdict:?} holds the anchor",
+            );
+        }
+        for held in [O::Held, O::Unprocessable] {
+            assert!(held.holds_the_anchor(), "{held:?} was never taken in");
+        }
+        for passes in [O::Deferred, O::RejectedBeforeAuth] {
+            assert!(!passes.holds_the_anchor(), "{passes:?} holds nothing back");
+        }
+    }
+
+    /// The mode a hold of `processor`'s is opened in when it asks for `asked`,
+    /// read from the session's gate while the hold stands.
+    async fn mode_of_a_hold(processor: &EngineProcessor, asked: DriveMode) -> Option<DriveMode> {
+        let (_sending, rx, _owed) = processor.hold(asked).await.expect("a hold");
+        let mode = processor.host().gate().mode();
+        drop(rx);
+        mode
+    }
+
+    /// Only the foreground's holds may make a commit: a hold of a session only
+    /// started, of a background burst, or of a pause is opened as one that
+    /// only finishes, whatever its caller asked for; and no hold is ever
+    /// widened past what its caller asked. A hold that only finishes leaves
+    /// a queued change queued (`nostr::mls::host`'s
+    /// `a_queued_change_stays_queued_through_a_hold_that_may_not_send`).
     #[tokio::test]
-    async fn a_proposal_handed_back_after_the_foreground_ended_is_not_kept() {
+    async fn a_hold_outside_the_foreground_makes_no_commit() {
         let dir = TempDir::new().unwrap();
-        let keys = Keys::generate();
-        let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
         let processor = EngineProcessor::new(circle, EventBus::new());
-        let proposal = || {
-            nostr::EventBuilder::text_note("sealed")
-                .sign_with_keys(&Keys::generate())
-                .expect("a signed event")
-        };
-        let kept = || {
-            processor
-                .unrecorded
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .len()
-        };
 
-        processor.set_background_burst(false);
-        let began = Leash::over(&processor.lifecycle, None);
-        processor.keep_for_the_drive(&began, vec![proposal()]);
-        assert_eq!(kept(), 1, "premise: kept while its foreground stands");
-
-        // The foreground ends under a second hold, and returns.
-        let began = Leash::over(&processor.lifecycle, None);
+        assert_eq!(processor.lifecycle(), Lifecycle::Launched, "premise");
+        assert_eq!(
+            mode_of_a_hold(&processor, DriveMode::Full).await,
+            Some(DriveMode::FinishOnly),
+            "a session only started made a hold that may commit"
+        );
+        processor.set_background_burst(true);
+        assert_eq!(
+            mode_of_a_hold(&processor, DriveMode::Full).await,
+            Some(DriveMode::FinishOnly),
+            "a background burst made a hold that may commit"
+        );
         processor.leave_foreground();
         assert_eq!(
-            kept(),
-            0,
-            "premise: the end of the foreground drops what was kept"
+            mode_of_a_hold(&processor, DriveMode::Full).await,
+            Some(DriveMode::FinishOnly),
+            "a pause made a hold that may commit"
         );
-        processor.keep_for_the_drive(&began, vec![proposal()]);
         processor.set_background_burst(false);
-        processor.keep_for_the_drive(&began, vec![proposal()]);
         assert_eq!(
-            kept(),
-            0,
-            "a proposal of a hold that outlived its foreground was kept for a later one",
+            mode_of_a_hold(&processor, DriveMode::Full).await,
+            Some(DriveMode::Full),
+            "control: the foreground's hold is the full one"
+        );
+        assert_eq!(
+            mode_of_a_hold(&processor, DriveMode::FinishOnly).await,
+            Some(DriveMode::FinishOnly),
+            "a hold was widened past what its caller asked"
         );
     }
 
-    /// A mode that reads full once, and finish-only from then on.
-    struct FullOnce(std::sync::atomic::AtomicBool);
+    /// A burst opened with a token is held to it in every hold: once the
+    /// latch has moved past it the hold is cut, in the burst and in the pause
+    /// after it. One opened with none is a hold no latch cuts (K1.4), and so
+    /// is the foreground's.
+    #[tokio::test]
+    async fn every_hold_of_a_burst_is_held_to_the_token_it_was_opened_with() {
+        let dir = TempDir::new().unwrap();
+        let latch = Arc::new(crate::relay::runtime_transport::SendsLatch::default());
+        let circle = Arc::new(
+            CircleManager::new_with_relays_for_test(
+                dir.path(),
+                &Keys::generate(),
+                Arc::new(crate::relay::RelayManager::new()),
+                Arc::clone(&latch),
+            )
+            .unwrap(),
+        );
+        let processor = EngineProcessor::new(circle, EventBus::new());
+        let cut = || async {
+            let (_sending, rx, _owed) = processor.hold(DriveMode::Full).await.expect("a hold");
+            let cut = processor.host().gate().cut_short();
+            drop(rx);
+            cut
+        };
 
-    impl ModeSource for FullOnce {
+        processor.set_burst_token(Some(latch.epoch()));
+        processor.set_background_burst(true);
+        assert!(!cut().await, "the token stands");
+        latch.end();
+        assert!(cut().await, "in the burst");
+        processor.leave_foreground();
+        assert!(cut().await, "in the pause after it");
+
+        // Its end is told a token read since, or none: neither replaces it.
+        for paused in [false, true] {
+            let opened = latch.epoch();
+            processor.set_burst_token(Some(opened));
+            processor.set_background_burst(true);
+            if paused {
+                processor.leave_foreground();
+            }
+            processor.leave_front(opened);
+            assert!(!cut().await, "told the burst's own, {paused} paused");
+            latch.end();
+            processor.leave_front(latch.epoch());
+            assert!(cut().await, "told another, {paused} paused");
+
+            processor.set_burst_token(Some(latch.epoch()));
+            processor.leave_front(u64::MAX);
+            assert!(cut().await, "told none, {paused} paused");
+            processor.leave_front(latch.epoch());
+            assert!(cut().await, "told another after none, {paused} paused");
+        }
+
+        processor.set_burst_token(None);
+        for burst in [true, false] {
+            processor.set_background_burst(burst);
+            assert!(!cut().await, "opened with no token");
+        }
+    }
+
+    /// A mode source whose pass stands for `n` reads, and not after.
+    struct StandsFor(AtomicUsize);
+
+    impl ModeSource for StandsFor {
         fn mode(&self) -> DriveMode {
-            if self.0.swap(false, Ordering::SeqCst) {
-                DriveMode::Full
-            } else {
-                DriveMode::FinishOnly
-            }
+            DriveMode::FinishOnly
+        }
+
+        fn stands(&self) -> bool {
+            self.0
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
         }
     }
 
-    /// Two circles of one device each hold a queued change, and the
-    /// foreground ends between the two attempts: the mode is read before each
-    /// circle's advance, so the first change is made and the second is left
-    /// queued. With the foreground standing throughout, both are made.
-    #[tokio::test]
-    async fn a_queued_change_is_not_attempted_once_the_foreground_has_ended_between_two_circles() {
-        async fn two_circles_each_holding_a_change() -> (Arc<CircleManager>, TempDir, [GroupId; 2])
-        {
-            let relays = vec!["wss://relay.test.com".to_string()];
-            let dir = TempDir::new().unwrap();
-            let keys = Keys::generate();
-            let alice = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-            let mut groups = Vec::new();
-            for name in ["One", "Two"] {
-                let member = make_member_with_relays(relays.clone()).await;
-                let promoted = member.key_package_event.pubkey.to_bytes();
-                let created = alice
-                    .create_circle(
-                        &keys,
-                        vec![member],
-                        &CircleConfig::new(name).with_relays(relays.clone()),
-                    )
-                    .await
-                    .expect("a circle is created");
-                let group = created.circle.mls_group_id;
-                queue_user_intent(&alice, &group, &[keys.public_key().to_bytes(), promoted]).await;
-                groups.push(group);
-            }
-            let groups: [GroupId; 2] = groups.try_into().expect("two circles");
-            (alice, dir, groups)
-        }
-        async fn still_queued(alice: &CircleManager, groups: &[GroupId; 2]) -> usize {
-            let mut queued = 0;
-            for group in groups {
-                queued += alice
-                    .session()
-                    .queued_admin_policy_payloads_for_test(group)
-                    .await
-                    .expect("read the queue")
-                    .len();
-            }
-            queued
-        }
+    /// Founds `n` circles of `circle`'s account alone, each under a routing
+    /// id of its own.
+    async fn found_circles(circle: &CircleManager, n: u8) -> Vec<GroupId> {
+        use cgka_traits::app_components::{
+            encode_nostr_routing_v1, AppComponentData, NostrRoutingV1,
+            GROUP_MESSAGE_RETENTION_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
+        };
+        use cgka_traits::engine::CreateGroupRequest;
 
-        // In the foreground, as a processor is wherever a pass reads full:
-        // each advance reads the lifecycle again once it holds the engine.
-        let (alice, _dir, groups) = two_circles_each_holding_a_change().await;
-        let processor = EngineProcessor::new(Arc::clone(&alice), EventBus::new());
-        processor.for_test().set_background_burst(false);
-        assert_eq!(still_queued(&alice, &groups).await, 2, "premise");
-        processor
-            .attempt_queued_changes(1_700_000_000_000, &DriveMode::Full)
+        let mut founded = Vec::new();
+        for i in 1..=n {
+            let routing = NostrRoutingV1::new([i; 32], vec!["wss://relay.example".to_owned()])
+                .expect("a routing component");
+            let request = CreateGroupRequest {
+                name: "circle".to_owned(),
+                description: String::new(),
+                members: Vec::new(),
+                required_features: vec![],
+                app_components: vec![
+                    AppComponentData {
+                        component_id: NOSTR_ROUTING_COMPONENT_ID,
+                        data: encode_nostr_routing_v1(&routing).expect("encodes"),
+                    },
+                    AppComponentData {
+                        component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+                        data: 228_u64.to_be_bytes().to_vec(),
+                    },
+                ],
+                initial_admins: vec![],
+            };
+            let (group, _) = circle
+                .host()
+                .drive()
+                .await
+                .expect("a hold")
+                .create_group(request)
+                .await
+                .unwrap_or_else(|_| panic!("the circle is founded"));
+            founded.push(group);
+        }
+        founded
+    }
+
+    /// A drive reads, before each circle, whether the lifecycle it began in
+    /// still stands, and begins no circle once it has ended or its deadline
+    /// has come: a full hold's advance is what makes a queued change, so a
+    /// foreground that ends between two circles leaves the second's queued.
+    #[tokio::test]
+    async fn a_drive_begins_no_circle_once_its_lifecycle_has_ended_or_its_deadline_has_come() {
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = EngineProcessor::new(Arc::clone(&circle), EventBus::new());
+        let founded = found_circles(&circle, 2).await;
+        let clock = crate::relay::fanout::WallClock;
+
+        let (_sending, mut rx, mut owed) =
+            processor.hold(DriveMode::FinishOnly).await.expect("a hold");
+        let standing = StandsFor(AtomicUsize::new(usize::MAX));
+        let (mut advanced, _) = processor
+            .drive_circles(&mut rx, &standing, &clock, u64::MAX, false, &mut owed)
             .await;
+        advanced.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
+        let mut expected = founded;
+        expected.sort_by(|a, b| a.as_slice().cmp(b.as_slice()));
         assert_eq!(
-            still_queued(&alice, &groups).await,
-            0,
-            "control: with the foreground standing, each circle's change is attempted",
+            advanced, expected,
+            "control: a pass whose lifecycle stands advances every circle"
         );
 
-        let (alice, _dir, groups) = two_circles_each_holding_a_change().await;
-        let processor = EngineProcessor::new(Arc::clone(&alice), EventBus::new());
-        processor.for_test().set_background_burst(false);
-        let narrowing = FullOnce(std::sync::atomic::AtomicBool::new(true));
-        processor
-            .attempt_queued_changes(1_700_000_000_000, &narrowing)
-            .await;
+        let ends_after_one = StandsFor(AtomicUsize::new(1));
         assert_eq!(
-            still_queued(&alice, &groups).await,
+            processor
+                .drive_circles(&mut rx, &ends_after_one, &clock, u64::MAX, false, &mut owed)
+                .await
+                .0
+                .len(),
             1,
-            "a queued change was attempted after the foreground had ended, or none was \
-             attempted before it did",
+            "a circle was begun after the lifecycle the pass began in had ended"
         );
-    }
 
-    /// The hold on commits is the newest plane's to raise and lower. A plane
-    /// let go late — a worker still holding it when the session that
-    /// replaced it has opened a burst — lowers nothing, and neither does
-    /// anything else it does: lowered by it, a bridge call in that burst
-    /// could make a commit on its caller's word.
-    #[tokio::test]
-    async fn a_plane_let_go_late_does_not_lower_the_hold_of_the_burst_that_replaced_it() {
-        let fx = setup_alice_bob().await;
-        let alice = Arc::new(fx.alice);
-        let held = || alice.session().beside_a_plane_that_makes_none();
-
-        let older = EngineProcessor::new(Arc::clone(&alice), EventBus::new());
-        older.for_test().set_background_burst(true);
-        assert!(held(), "premise: a burst holds the session's commits");
-        let newer = EngineProcessor::new(Arc::clone(&alice), EventBus::new());
-        newer.for_test().set_background_burst(true);
-
-        older.for_test().set_background_burst(false);
         assert!(
-            held(),
-            "a plane a newer one has replaced lowered the newer one's hold",
+            processor
+                .drive_circles(&mut rx, &standing, &clock, 0, false, &mut owed)
+                .await
+                .0
+                .is_empty(),
+            "a circle was begun past the pass's deadline"
         );
-        drop(older);
-        assert!(
-            held(),
-            "a plane let go late lowered the hold of the burst that replaced it",
-        );
-
-        newer.for_test().set_background_burst(false);
-        assert!(!held(), "the plane that holds could not lower its own hold");
-        newer.for_test().set_background_burst(true);
-        drop(newer);
-        assert!(!held(), "a plane that is gone still holds the session back");
-    }
-
-    #[tokio::test]
-    async fn a_receive_advance_never_releases_a_queued_user_intent() {
-        // A receive plane that ran MDK's intent-draining advance would hand the
-        // user's queued change to a publisher that owes it neither its
-        // Welcomes nor its obligation (C7 re-review F1–F4). The live plane's
-        // two advance edges — the session-open advance and the advance after
-        // an ingested input — must both leave it queued.
-        let fx = setup_alice_bob().await;
-        let alice = Arc::new(fx.alice);
-        let bob_key = fx
-            .bob
-            .session()
-            .self_id()
-            .await
-            .as_slice()
-            .try_into()
-            .expect("32-byte member id");
-        queue_user_intent(
-            &alice,
-            &fx.mls_group_id,
-            &[fx.alice_keys.public_key().to_bytes(), bob_key],
-        )
-        .await;
-
-        let processor = EngineProcessor::new(Arc::clone(&alice), EventBus::new());
-        processor.drain_open_advance().await;
-        assert_intent_still_queued(&alice, &fx.mls_group_id, "the open advance").await;
-
-        let leave = fx
-            .bob
-            .propose_leave(&fx.mls_group_id)
-            .await
-            .expect("bob proposes leave")
-            .expect("a first leave in this epoch proposes");
-        processor
-            .process_group_event(&leave, &fx.nostr_group_id)
-            .await;
-        assert_intent_still_queued(&alice, &fx.mls_group_id, "the ingest advance").await;
+        drop(rx);
     }
 
     #[tokio::test]
@@ -3386,7 +3845,7 @@ mod tests {
         // Carol's pubkey never reaches Bob any other way in this test — not
         // through a welcome (Bob never processes Carol's), so her row can only
         // be explained by this call.
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let carol = make_member_with_relays(fx.relays.clone()).await;
         let carol_hex = carol.key_package_event.pubkey.to_hex();
 
@@ -3443,7 +3902,7 @@ mod tests {
         // constant below now or in the future.
         const FAR_PAST_DAY_SECS: i64 = 20_000 * 86_400; // 2024-10-04.
 
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let alice_hex = fx.alice_keys.public_key().to_hex();
 
         assert!(
@@ -3501,6 +3960,65 @@ mod tests {
         );
     }
 
+    /// What `manager` takes in of `event` as a receive plane does: an ingest
+    /// in a hold, then its groups' convergence advanced until the runtime owes
+    /// them nothing more — every event of it. The waits are real time,
+    /// bounded by the deadlines the engine reports: MDK holds a received
+    /// commit until its pass closes, on a clock the circle manager's session
+    /// does not let a test inject.
+    async fn settled_batch(manager: &CircleManager, event: &Event) -> Vec<GroupEvent> {
+        let host = manager.host();
+        let state = manager.receive_state();
+        let (mut rx, owed) = plane_hold(host, state, DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let mut events = owed.events;
+        let screened = ingest(
+            &mut rx,
+            host,
+            state,
+            &VerifiedEvent::from_local(event.clone()),
+            TransportDeliveryPlane::Group,
+            false,
+        )
+        .await
+        .expect("engine ingest");
+        let ScreenedIngest::Ingested(ingested) = screened else {
+            panic!("a real commit for a live group must reach the engine");
+        };
+        fold_effects(&rx, host, &ingested.effects);
+        let mut pending = groups_owing_service(&ingested);
+        events.extend(ingested.effects.events);
+        drop(rx);
+        for _ in 0..MAX_CONVERGENCE_RETICKS {
+            if pending.is_empty() {
+                break;
+            }
+            let (mut rx, owed) = plane_hold(host, state, DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            events.extend(owed.events);
+            let mut owing = Vec::new();
+            for group in &pending {
+                if let Ok(Ok(more)) = state
+                    .advance(&mut rx, host, group, DEFERRED_PEEL_DRAIN_BUDGET)
+                    .await
+                {
+                    fold_effects(&rx, host, &more);
+                    owing.extend(groups_owing_advance(&more));
+                    events.extend(more.events);
+                }
+            }
+            let (next, wait) = next_receive_retick(&mut rx, host, &pending, owing);
+            drop(rx);
+            pending = next;
+            if !pending.is_empty() {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        events
+    }
+
     #[tokio::test]
     async fn the_directory_verdict_merge_prefers_withdrawal_over_an_ordinary_update_either_order() {
         // §6.2/§5.5: both write sites fold a `DirectoryReconcile` across a
@@ -3523,7 +4041,7 @@ mod tests {
         // real group id, a plausible epoch/reason) is exactly what the fold
         // switches on, so hand-building it exercises the same match arm a real
         // one would.
-        let fx = setup_alice_bob().await;
+        let fx = Box::pin(setup_alice_bob()).await;
         let carol = make_member_with_relays(fx.relays.clone()).await;
         let add = fx
             .alice
@@ -3532,39 +4050,13 @@ mod tests {
             .expect("alice adds carol");
 
         // Capture the REAL events the engine emits for a genuine ordinary
-        // commit, straight from the same `SessionManager::process_event` both
-        // write sites call, plus the receive advances that apply it once its
-        // convergence pass closes.
-        let before = fx
-            .bob
-            .session()
-            .epoch(&fx.mls_group_id)
-            .await
-            .expect("epoch");
-        let screened = fx
-            .bob
-            .session()
-            .process_event(&add.0)
-            .await
-            .expect("engine ingest");
-        let ScreenedIngest::Ingested(ingest) = screened else {
-            panic!("a real commit for a live group must reach the engine");
-        };
-        let mut real_events = ingest.effects.events;
-        real_events.extend(
-            fx.bob
-                .session()
-                .settle_receive_for_test(&fx.mls_group_id)
-                .await
-                .expect("bob settles the add")
-                .events,
-        );
+        // commit, taken in as both write sites take it in — an ingest in a
+        // hold, then the advances that apply it once its convergence pass
+        // closes.
+        let before = fx.bob.group_epoch(&fx.mls_group_id).expect("epoch");
+        let real_events = settled_batch(&fx.bob, &add.0).await;
         assert_eq!(
-            fx.bob
-                .session()
-                .epoch(&fx.mls_group_id)
-                .await
-                .expect("epoch"),
+            fx.bob.group_epoch(&fx.mls_group_id).expect("epoch"),
             before + 1,
             "precondition: bob really applied the add"
         );
@@ -3611,6 +4103,624 @@ mod tests {
             fx.bob.directory_verdict_for_events(&back),
             Some(DirectoryReconcile::RewriteWithdrawing),
             "and behind it — the fold must not be order-dependent"
+        );
+    }
+
+    /// A clock the test moves.
+    struct HandClock(std::sync::atomic::AtomicU64);
+
+    impl FanoutClock for HandClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A processor of `circle` that drives on `clock`.
+    fn driven(circle: Arc<CircleManager>, clock: Arc<HandClock>) -> EngineProcessor {
+        EngineProcessor::with_driver(circle, EventBus::new(), LiveDriver { clock })
+    }
+
+    /// A pause that lands while a hold waits for the lock narrows that hold:
+    /// the lifecycle is read once the lock is held, not before the wait.
+    #[tokio::test]
+    async fn a_hold_reads_the_lifecycle_once_it_holds_the_lock() {
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = EngineProcessor::new(circle, EventBus::new());
+
+        for (pause, expected) in [(false, DriveMode::Full), (true, DriveMode::FinishOnly)] {
+            processor.set_background_burst(false);
+            let reading = processor.host().reading().await.expect("a runtime");
+            let mut hold = Box::pin(mode_of_a_hold(&processor, DriveMode::Full));
+            assert!(
+                futures::poll!(&mut hold).is_pending(),
+                "premise: the hold waits for the lock"
+            );
+            if pause {
+                processor.leave_foreground();
+            }
+            drop(reading);
+            assert_eq!(
+                hold.await,
+                Some(expected),
+                "a hold the foreground ended under, while it waited for the lock (paused: {pause})"
+            );
+        }
+    }
+
+    /// A drive whose lifecycle ends while it waits for the lock takes no hold
+    /// at all, in the foreground or in a burst: it ends having written
+    /// nothing of a pass.
+    #[tokio::test]
+    async fn a_drive_whose_lifecycle_ends_while_it_waits_for_the_lock_takes_no_hold() {
+        const UNTOUCHED: Option<u64> = Some(7);
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = driven(circle, Arc::new(HandClock(1_000.into())));
+
+        // The foreground's own pass is not run here: it ends with the
+        // maintenance pass. A burst's is the control.
+        for (burst, pause) in [(false, true), (true, true), (true, false)] {
+            processor.set_background_burst(burst);
+            *processor
+                .drive_retry_after_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = UNTOUCHED;
+            let reading = processor.host().reading().await.expect("a runtime");
+            let mut drive = Box::pin(processor.drive_due());
+            assert!(
+                futures::poll!(&mut drive).is_pending(),
+                "premise: the drive waits for the lock"
+            );
+            if pause {
+                processor.leave_foreground();
+            }
+            drop(reading);
+            drive.await;
+            assert_eq!(
+                processor.drive_retry_after_ms() == UNTOUCHED,
+                pause,
+                "whether the drive's pass ran (burst: {burst}, paused while waiting: {pause})"
+            );
+        }
+    }
+
+    /// A hint that has fallen due wakes the drive task once. The drive it
+    /// wakes is refused its hold by a session waiting to be opened anew, and
+    /// leaves no hint of its own: the timer then waits for the next drive
+    /// that does, and once the session is opened anew a drive runs its pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_hint_whose_drive_is_refused_its_hold_wakes_the_drive_task_once() {
+        const UNTOUCHED: Option<u64> = Some(7);
+        for burst in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let circle =
+                Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+            let processor = driven(Arc::clone(&circle), Arc::new(HandClock(1_000.into())));
+            processor.set_background_burst(burst);
+            circle.host().outrun_for_test();
+            *processor
+                .drive_retry_after_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = UNTOUCHED;
+            *processor
+                .drive_due_at_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(1_000);
+
+            // The drive task's loop with the timer its only wake, for an
+            // hour of the runtime's paused clock.
+            let drives = std::sync::atomic::AtomicUsize::new(0);
+            let woken_by_the_timer = async {
+                for _ in 0..8 {
+                    processor.drive_due_again().await;
+                    processor.drive_due().await;
+                    drives.fetch_add(1, Ordering::SeqCst);
+                }
+            };
+            let ended = tokio::time::timeout(Duration::from_hours(1), woken_by_the_timer).await;
+            assert_eq!(
+                (drives.load(Ordering::SeqCst), ended.is_err()),
+                (1, true),
+                "the drives one hint woke, and whether the timer then waited (burst: {burst})"
+            );
+            assert_eq!(
+                processor.drive_retry_after_ms(),
+                UNTOUCHED,
+                "premise: the drive was refused its hold (burst: {burst})"
+            );
+
+            assert!(matches!(circle.host().reopen_if_outrun().await, Ok(true)));
+            if burst {
+                processor.drive_due().await;
+                assert_ne!(
+                    processor.drive_retry_after_ms(),
+                    UNTOUCHED,
+                    "a drive of the session opened anew ran no pass"
+                );
+            }
+        }
+    }
+
+    /// Only a commit that reached a relay is commit activity: what a hold
+    /// sent of a location, or of a commit no relay took, keeps a settle free.
+    #[tokio::test]
+    async fn only_a_commit_a_relay_took_is_commit_activity() {
+        use cgka_traits::OutboundFanoutOutcome;
+
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = EngineProcessor::new(circle, EventBus::new());
+        let outcome = |mls_confirmation_required, mls_confirmed| OutboundFanoutOutcome {
+            message_id: MessageId::new(vec![1; 32]),
+            mls_confirmation_required,
+            mls_confirmed,
+            fanout_complete: false,
+            accepted_targets: 1,
+            failed_targets: 0,
+            outstanding_targets: 1,
+        };
+        for (required, confirmed, counts) in [
+            (false, false, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            processor.reset_commit_activity();
+            let effects = AccountDeviceEffects {
+                fanout: vec![outcome(required, confirmed)],
+                ..AccountDeviceEffects::default()
+            };
+            processor.note_commits(&effects);
+            assert_eq!(processor.take_in(&effects, now_secs()).await, None);
+            assert_eq!(
+                processor.commit_activity_count(),
+                u64::from(counts),
+                "confirmation required: {required}, confirmed: {confirmed}"
+            );
+        }
+    }
+
+    /// A hold's commits are stamped before its in-flight count is dropped,
+    /// so a settle that reads the session quiet in between has not missed
+    /// them; what the hold owes is taken in only after.
+    #[test]
+    fn a_hold_stamps_its_commits_before_it_stops_counting_as_in_flight() {
+        let source = include_str!("processor.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        let pieces: Vec<&str> = production.split("drop(sending);").collect();
+        let mut holds = 0;
+        for (before, after) in pieces.iter().zip(&pieces[1..]) {
+            let after = after.trim_start();
+            if [
+                "let directory = self.take_in(",
+                "let mut directory = self.take_in(",
+                "directory = directory.max(self.take_in(",
+            ]
+            .iter()
+            .any(|taking| after.starts_with(taking))
+            {
+                holds += 1;
+                assert!(
+                    before.trim_end().ends_with("self.note_commits(&owed);"),
+                    "a hold takes in what it owes without stamping its commits first"
+                );
+            }
+        }
+        assert_eq!(holds, 5, "the holds that take in what they owe");
+        let take_in = &production[production.find("async fn take_in(").expect("take_in")..];
+        let take_in = &take_in[..take_in.find("\n    }\n").expect("its end")];
+        assert!(
+            !take_in.contains("note_commit"),
+            "take_in stamps commits after the hold stopped counting"
+        );
+    }
+
+    /// The message id of the send [`fail_a_send`] stores.
+    const PLANTED: [u8; 32] = [0x5a; 32];
+
+    /// Stores a send of `group` awaiting its relays — a commit, or with
+    /// `commit` false a proposal — or the one stored, as one more attempt
+    /// left it: the first relay may have been sent it and
+    /// never answered, the second answered `rate-limited:`, the third was
+    /// never reached — each due again an hour after `now_ms` on MDK's own
+    /// schedule.
+    async fn fail_a_send(circle: &CircleManager, group: &GroupId, now_ms: u64, commit: bool) {
+        use cgka_traits::engine_state::PendingStateRef;
+        use cgka_traits::storage::OutboundFanoutStorage as _;
+        use cgka_traits::transport::{TransportEnvelope, TransportMessage};
+        use cgka_traits::{
+            OutboundFanout, Timestamp, TransportEndpoint, TransportEndpointFailure,
+            TransportEndpointFailureKind, TransportEndpointRejectionCategory,
+            TransportPublishRequest, TransportPublishTarget, TransportSource,
+        };
+
+        let routed_as = vec![0xa5; 32];
+        let endpoints: Vec<TransportEndpoint> = (1..=3)
+            .map(|n| TransportEndpoint(format!("wss://relay{n}.example")))
+            .collect();
+        let stored = circle
+            .host()
+            .store()
+            .outbound_fanout(&MessageId::new(PLANTED.to_vec()))
+            .unwrap_or_else(|_| panic!("the record is read"));
+        let mut fanout = stored.unwrap_or_else(|| {
+            OutboundFanout::stage(
+                TransportPublishRequest {
+                    account_id: crate::nostr::mls::types::MemberId::new(vec![7; 32]),
+                    message: TransportMessage {
+                        id: MessageId::new(PLANTED.to_vec()),
+                        payload: vec![1, 2, 3],
+                        timestamp: Timestamp(1),
+                        causal_deps: Vec::new(),
+                        source: TransportSource("nostr".to_owned()),
+                        envelope: TransportEnvelope::GroupMessage {
+                            transport_group_id: routed_as.clone(),
+                        },
+                    },
+                    target: TransportPublishTarget::Group {
+                        group_id: group.clone(),
+                        transport_group_id: routed_as,
+                        endpoints: endpoints.clone(),
+                    },
+                    required_acks: 1,
+                },
+                commit.then(|| PendingStateRef::new(9)),
+                Some(group.clone()),
+                now_ms,
+            )
+            .unwrap_or_else(|_| panic!("a record is staged"))
+        });
+        let failure = |endpoint: &TransportEndpoint, kind, rejection_category, pre_send| {
+            TransportEndpointFailure {
+                endpoint: endpoint.clone(),
+                reason: String::new(),
+                kind,
+                rejection_category,
+                size_class: None,
+                required_pow_difficulty: None,
+                pre_send,
+            }
+        };
+        let later = now_ms + 60 * 60 * 1_000;
+        for (index, failed) in [
+            failure(
+                &endpoints[0],
+                TransportEndpointFailureKind::PossiblyExposed,
+                None,
+                false,
+            ),
+            failure(
+                &endpoints[1],
+                TransportEndpointFailureKind::RetryableUnavailable,
+                Some(TransportEndpointRejectionCategory::RateLimited),
+                false,
+            ),
+            failure(
+                &endpoints[2],
+                TransportEndpointFailureKind::RetryableUnavailable,
+                None,
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(fanout
+                .mark_attempt_started_at(index, later)
+                .unwrap_or(false));
+            assert!(fanout
+                .record_target_failure_at(index, failed, later)
+                .unwrap_or(false));
+        }
+        let _hold = circle
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        circle
+            .host()
+            .store()
+            .put_outbound_fanout(&fanout)
+            .unwrap_or_else(|_| panic!("the record is stored"));
+    }
+
+    /// When each target of the planted commit is next due, on MDK's own
+    /// schedule: its last attempt, which a wake clears. `None` for a record
+    /// that is gone.
+    fn planted_attempts(circle: &CircleManager) -> Option<Vec<(Option<u64>, u32)>> {
+        use cgka_traits::storage::OutboundFanoutStorage as _;
+        use cgka_traits::FanoutTargetStatus;
+
+        let fanout = circle
+            .host()
+            .store()
+            .outbound_fanout(&MessageId::new(PLANTED.to_vec()))
+            .unwrap_or_else(|_| panic!("the record is read"))?;
+        assert_eq!(
+            fanout.target_statuses(),
+            [
+                FanoutTargetStatus::PossiblyExposed,
+                FanoutTargetStatus::PossiblyExposed,
+                FanoutTargetStatus::RetryableUnavailable,
+            ],
+            "premise: one target possibly sent to, one rate-limited, one never reached"
+        );
+        Some(
+            (0..3)
+                .map(|index| {
+                    (
+                        fanout.target_last_attempt_at_ms(index),
+                        fanout.target_attempt_count(index),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The network's return makes every relay a pending commit still owes
+    /// due at once — one it may have reached and one that answered
+    /// `rate-limited:` as well as one it never reached — with their attempts
+    /// counted as before, and asks for a drive; a second return within
+    /// [`NETWORK_BACK_FLOOR_MS`] on the driver's clock wakes nothing, one at
+    /// the floor does.
+    #[tokio::test]
+    async fn a_network_return_makes_every_relay_a_pending_commit_owes_due_at_once() {
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let clock = Arc::new(HandClock(1_000.into()));
+        let processor = driven(Arc::clone(&circle), Arc::clone(&clock));
+        let group = found_circles(&circle, 1).await.remove(0);
+        processor.set_background_burst(false);
+        let parts = processor.for_test();
+
+        let now_ms = crate::relay::fanout::WallClock.now_ms();
+        fail_a_send(&circle, &group, now_ms, true).await;
+        let later = now_ms + 60 * 60 * 1_000;
+        assert_eq!(
+            planted_attempts(&circle),
+            Some(vec![(Some(later), 1); 3]),
+            "premise"
+        );
+        assert!(!parts.drive_was_requested(), "premise");
+
+        parts.network_back().await;
+        assert_eq!(
+            planted_attempts(&circle),
+            Some(vec![(None, 1); 3]),
+            "a relay the commit still owes was left on its backoff"
+        );
+        assert!(parts.drive_was_requested(), "no drive was asked for");
+
+        fail_a_send(&circle, &group, now_ms, true).await;
+        clock
+            .0
+            .store(1_000 + NETWORK_BACK_FLOOR_MS - 1, Ordering::SeqCst);
+        parts.network_back().await;
+        assert_eq!(
+            planted_attempts(&circle),
+            Some(vec![(Some(later), 2); 3]),
+            "a return inside the floor woke the relays again"
+        );
+        assert!(
+            !parts.drive_was_requested(),
+            "a return inside the floor drove"
+        );
+
+        clock
+            .0
+            .store(1_000 + NETWORK_BACK_FLOOR_MS, Ordering::SeqCst);
+        parts.network_back().await;
+        assert_eq!(
+            planted_attempts(&circle),
+            Some(vec![(None, 2); 3]),
+            "a return at the floor woke nothing, or forgot the attempts made"
+        );
+        assert!(parts.drive_was_requested());
+    }
+
+    /// Only a lifecycle that drives on a timer is woken by the network's
+    /// return: a session only started, or paused, leaves every relay on
+    /// MDK's schedule and asks for no drive.
+    #[tokio::test]
+    async fn a_network_return_outside_the_foreground_and_a_burst_wakes_nothing() {
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = driven(Arc::clone(&circle), Arc::new(HandClock(1_000.into())));
+        let group = found_circles(&circle, 1).await.remove(0);
+        let parts = processor.for_test();
+        let now_ms = crate::relay::fanout::WallClock.now_ms();
+        fail_a_send(&circle, &group, now_ms, true).await;
+        let owed = planted_attempts(&circle);
+
+        assert_eq!(processor.lifecycle(), Lifecycle::Launched, "premise");
+        parts.network_back().await;
+        processor.leave_foreground();
+        parts.network_back().await;
+        assert_eq!(planted_attempts(&circle), owed, "a relay was woken");
+        assert!(!parts.drive_was_requested(), "a drive was asked for");
+
+        processor.set_background_burst(true);
+        parts.network_back().await;
+        assert_eq!(
+            planted_attempts(&circle),
+            Some(vec![(None, 1); 3]),
+            "control: a burst's return wakes them"
+        );
+    }
+
+    /// What a previous process left owed is woken by this one's first network
+    /// return: the session opened over the store lists every stored fanout
+    /// for the wake. A proposal: the planted commit is none the engine holds,
+    /// and the open settles a row such as that.
+    #[tokio::test]
+    async fn a_network_return_wakes_what_a_previous_process_left_owed() {
+        let dir = TempDir::new().unwrap();
+        let keys = Keys::generate();
+        let now_ms = crate::relay::fanout::WallClock.now_ms();
+        {
+            let circle = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
+            let group = found_circles(&circle, 1).await.remove(0);
+            fail_a_send(&circle, &group, now_ms, false).await;
+        }
+        let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+        let processor = driven(Arc::clone(&circle), Arc::new(HandClock(1_000.into())));
+        let later = now_ms + 60 * 60 * 1_000;
+        assert_eq!(
+            planted_attempts(&circle),
+            Some(vec![(Some(later), 1); 3]),
+            "premise: the record outlived its process"
+        );
+        processor.set_background_burst(false);
+        processor.for_test().network_back().await;
+        assert_eq!(planted_attempts(&circle), Some(vec![(None, 1); 3]));
+    }
+
+    /// A live ingest the engine refuses for want of room holds the
+    /// generation's advance below itself, so the relay is asked for it
+    /// again (Security Rule 12). Each undecryptable event is kept by the
+    /// engine for a later epoch until the circle's store for them is full.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_live_ingest_holds_the_cursor_below_itself() {
+        use base64::Engine as _;
+        use cgka_engine::message_processor::MAX_PEEL_DEFERRED_BYTES_PER_GROUP;
+        use nostr::prelude::{EventBuilder, FinalizeEvent as _, Kind, Tag, Timestamp};
+        use rand::RngCore as _;
+
+        // Large, so the circle's byte cap is reached in few events.
+        const PAYLOAD: usize = 1 << 20;
+        let undecryptable = |hex: &str, at: i64| {
+            let mut bytes = vec![0u8; PAYLOAD];
+            rand::rngs::OsRng.fill_bytes(&mut bytes);
+            EventBuilder::new(
+                Kind::Custom(445),
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            )
+            .tags(vec![Tag::custom("h", [hex.to_string()])])
+            .custom_created_at(Timestamp::from(u64::try_from(at).unwrap()))
+            .finalize(&Keys::generate())
+            .unwrap()
+        };
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = EngineProcessor::new(Arc::clone(&circle), EventBus::new());
+        found_circles(&circle, 1).await;
+        let hex = hex::encode([1u8; 32]);
+        let now = now_secs();
+        let host = circle.host();
+        let state = circle.receive_state();
+        let mut deferred = 0usize;
+        loop {
+            let (mut rx, _owed) = plane_hold(host, state, DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let screened = ingest(
+                &mut rx,
+                host,
+                state,
+                &VerifiedEvent::from_local(undecryptable(&hex, now)),
+                TransportDeliveryPlane::Group,
+                false,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the engine answers"));
+            drop(rx);
+            let ScreenedIngest::Ingested(ingested) = screened else {
+                panic!("screened out");
+            };
+            match ingested.outcome {
+                IngestOutcome::TransportDeferred { .. } => deferred += 1,
+                IngestOutcome::ResourceRefused { .. } => break,
+                _ => panic!("neither kept nor refused"),
+            }
+            assert!(
+                deferred <= MAX_PEEL_DEFERRED_BYTES_PER_GROUP / PAYLOAD,
+                "the circle's store was never full"
+            );
+        }
+        circle
+            .advance_sync_cursor(&group_cursor_stream(&hex), (now - 7_200) * 1_000)
+            .unwrap();
+        processor.note_subscription_opened(&hex, now);
+        let refused_secs = now - 3_600;
+        assert_eq!(
+            processor
+                .process_group_event(&undecryptable(&hex, refused_secs), &[1u8; 32])
+                .await,
+            GroupProcessOutcome::Refused
+        );
+        assert!(processor.note_end_of_stored_events(&hex));
+        assert_eq!(
+            circle.read_sync_cursor(&group_cursor_stream(&hex)).unwrap(),
+            Some(refused_secs * 1_000),
+            "the generation advanced past what the engine refused"
+        );
+    }
+
+    /// An event whose hold the lifecycle narrowed, while it waited for the
+    /// lock, to one that only finishes tells the epoch-stall detector
+    /// nothing, as no plane that only finishes does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_whose_hold_a_pause_narrowed_feeds_no_stall() {
+        use crate::nostr::mls::epoch_stall::EPOCH_STALL_BACKFILL_THRESHOLD;
+        use base64::Engine as _;
+        use nostr::prelude::{EventBuilder, FinalizeEvent as _, Kind, Tag, Timestamp};
+        use rand::RngCore as _;
+
+        let dir = TempDir::new().unwrap();
+        let circle =
+            Arc::new(CircleManager::new_unencrypted(dir.path(), &Keys::generate()).unwrap());
+        let processor = EngineProcessor::new(Arc::clone(&circle), EventBus::new());
+        found_circles(&circle, 1).await;
+        let hex = hex::encode([1u8; 32]);
+        let now = Timestamp::from(u64::try_from(now_secs()).unwrap());
+        let undecryptable = || {
+            let mut bytes = [0u8; 64];
+            rand::rngs::OsRng.fill_bytes(&mut bytes);
+            EventBuilder::new(
+                Kind::Custom(445),
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            )
+            .tags(vec![Tag::custom("h", [hex.clone()])])
+            .custom_created_at(now)
+            .finalize(&Keys::generate())
+            .unwrap()
+        };
+        let arms = || circle.receive_state().stall_arms_for_test();
+
+        processor.set_background_burst(false);
+        for _ in 1..EPOCH_STALL_BACKFILL_THRESHOLD {
+            processor
+                .process_group_event(&undecryptable(), &[1u8; 32])
+                .await;
+        }
+        assert_eq!(arms(), 0, "premise: one short of the threshold");
+
+        let reading = processor.host().reading().await.expect("a runtime");
+        let narrowed = undecryptable();
+        let mut process = Box::pin(processor.process_group_event(&narrowed, &[1u8; 32]));
+        assert!(
+            futures::poll!(&mut process).is_pending(),
+            "premise: the event's hold waits for the lock"
+        );
+        processor.leave_foreground();
+        drop(reading);
+        process.await;
+        assert_eq!(arms(), 0, "an event read under a pause fed the detector");
+
+        processor.set_background_burst(false);
+        processor
+            .process_group_event(&undecryptable(), &[1u8; 32])
+            .await;
+        assert_eq!(
+            arms(),
+            1,
+            "control: the next driven event reaches the threshold"
         );
     }
 }

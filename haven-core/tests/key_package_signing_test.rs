@@ -1,25 +1,23 @@
-//! Integration tests for the key package signing flow.
-//!
-//! These tests verify that the `create_key_package_event` helper (which mirrors
-//! the DM-2b `KeyPackage` publish path) produces valid, well-formed kind-30443
-//! Nostr events with correct signatures, decodable content, and expected tags.
-//!
-//! # Dark Matter port (DM-5a)
-//!
-//! The `KeyPackage` kind is now **30443** (addressable, W1), not the legacy 443,
-//! and `create_key_package_event` is async over `SessionManager`. The kind-10051
-//! relay-list builder is retained (its retirement + retraction is the DM-4 FFI
-//! flip), so those tests are unchanged.
+//! The shape of a `KeyPackage` event as Haven signs it: a kind-30443 of the
+//! account with a valid signature, decodable content and the expected tags,
+//! and the relay-list event built beside it.
 
 mod helpers;
 
 use base64::Engine;
 use haven_core::circle::{RelayType, KEY_PACKAGE_KIND};
-use haven_core::nostr::mls::SessionManager;
 use haven_core::relay::build_relay_list_event;
-use nostr::{Keys, Kind};
+use nostr::prelude::{Event, Keys, Kind};
 
-use helpers::{cleanup_dir, create_key_package_event, unique_temp_dir};
+use helpers::{create_key_package_event, CircleMember};
+
+/// A `KeyPackage` event of a fresh device, and the account's keys.
+async fn signed() -> (Event, Keys) {
+    let device = CircleMember::new();
+    let relays = vec!["wss://relay.example.com".to_string()];
+    let event = create_key_package_event(device.host(), &device.keys, &relays).await;
+    (event, device.keys)
+}
 
 // ============================================================================
 // Key Package Signing Tests (kind 30443)
@@ -27,12 +25,7 @@ use helpers::{cleanup_dir, create_key_package_event, unique_temp_dir};
 
 #[tokio::test]
 async fn sign_key_package_produces_valid_kind_30443() {
-    let dir = unique_temp_dir("kp_valid_30443");
-    let keys = Keys::generate();
-    let session = SessionManager::new_unencrypted(&dir, &keys).expect("should create session");
-    let relays = vec!["wss://relay.example.com".to_string()];
-
-    let event = create_key_package_event(&session, &keys, &relays).await;
+    let (event, keys) = signed().await;
 
     // Event kind must be 30443 (addressable MLS Key Package, W1).
     assert_eq!(
@@ -42,9 +35,8 @@ async fn sign_key_package_produces_valid_kind_30443() {
     );
 
     // Event author must match the signing key
-    assert_eq!(
-        event.pubkey,
-        keys.public_key(),
+    assert!(
+        event.pubkey == keys.public_key(),
         "Event author must match the signing key's public key"
     );
 
@@ -52,18 +44,11 @@ async fn sign_key_package_produces_valid_kind_30443() {
     event
         .verify()
         .expect("Event signature must be valid and verifiable");
-
-    cleanup_dir(&dir);
 }
 
 #[tokio::test]
 async fn sign_key_package_content_is_valid_encoding() {
-    let dir = unique_temp_dir("kp_content_encoding");
-    let keys = Keys::generate();
-    let session = SessionManager::new_unencrypted(&dir, &keys).expect("should create session");
-    let relays = vec!["wss://relay.example.com".to_string()];
-
-    let event = create_key_package_event(&session, &keys, &relays).await;
+    let (event, _) = signed().await;
 
     // Content must not be empty
     assert!(
@@ -74,26 +59,18 @@ async fn sign_key_package_content_is_valid_encoding() {
     // Content is base64-encoded serialized MLS key package bytes.
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&event.content)
-        .or_else(|_| hex::decode(&event.content))
-        .expect("Key package content must be valid base64 or hex");
+        .expect("Key package content must be valid base64");
 
     // Decoded bytes must be non-empty (an MLS key package has real structure)
     assert!(
         !bytes.is_empty(),
         "Decoded key package bytes must not be empty"
     );
-
-    cleanup_dir(&dir);
 }
 
 #[tokio::test]
 async fn sign_key_package_has_expected_tags() {
-    let dir = unique_temp_dir("kp_tags");
-    let keys = Keys::generate();
-    let session = SessionManager::new_unencrypted(&dir, &keys).expect("should create session");
-    let relays = vec!["wss://relay.example.com".to_string()];
-
-    let event = create_key_package_event(&session, &keys, &relays).await;
+    let (event, _) = signed().await;
 
     // Event must have at least one tag
     assert!(
@@ -130,24 +107,16 @@ async fn sign_key_package_has_expected_tags() {
         !version_value.is_empty(),
         "mls_protocol_version value must not be empty"
     );
-
-    cleanup_dir(&dir);
 }
 
 /// Verify that a signed kind-30443 event does not carry the NIP-70 protected
 /// tag (`["-"]`).
 ///
-/// The DM-2b builder never emits a `Tag::protected()`, so the invariant that a
-/// published `KeyPackage` carries no NIP-70 protected tag (which most production
-/// relays reject) holds by construction. This test proves it end-to-end.
+/// Most production relays reject a protected event, so a `KeyPackage` that
+/// carried the tag would be published nowhere.
 #[tokio::test]
 async fn sign_key_package_event_has_no_nip70_protected_tag() {
-    let dir = unique_temp_dir("kp_no_protected_tag");
-    let keys = Keys::generate();
-    let session = SessionManager::new_unencrypted(&dir, &keys).expect("should create session");
-    let relays = vec!["wss://relay.example.com".to_string()];
-
-    let event = create_key_package_event(&session, &keys, &relays).await;
+    let (event, _) = signed().await;
 
     // The NIP-70 protected tag is ["-"]. No tag in a kind 30443 event should
     // have "-" as its sole identifier, because most production relays reject
@@ -163,8 +132,6 @@ async fn sign_key_package_event_has_no_nip70_protected_tag() {
         "Kind 30443 key package event must not contain the NIP-70 protected tag [\"-\"]; \
          most production relays (e.g. relay.damus.io, nos.lol) reject events with this tag"
     );
-
-    cleanup_dir(&dir);
 }
 
 // ============================================================================
@@ -190,9 +157,8 @@ fn build_relay_list_event_produces_valid_kind_10051() {
     );
 
     // Event author must match the signing key
-    assert_eq!(
-        event.pubkey,
-        keys.public_key(),
+    assert!(
+        event.pubkey == keys.public_key(),
         "Event author must match the signing key's public key"
     );
 

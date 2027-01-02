@@ -16,7 +16,7 @@
 #      case where someone updates one side's constant AND its test together and
 #      leaves the other side behind.
 #
-#   2. THE TOTAL-LOSS POINT. It IS the retention: `nostr-relay-pool` drops an
+#   2. THE TOTAL-LOSS POINT. It IS the retention: nostr-sdk drops an
 #      event on receipt once its expiration (`created_at + retention`) is
 #      behind the receiver's clock, with no grace. The threshold's upper bound
 #      and the banner copy are justified against it. If the Dart mirror drifts,

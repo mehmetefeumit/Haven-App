@@ -76,6 +76,7 @@ class _Plugin implements GeolocatorWrapper {
 class _SharingOff extends BackgroundSharingNotifier {
   _SharingOff()
     : super(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
         isIOS: false,

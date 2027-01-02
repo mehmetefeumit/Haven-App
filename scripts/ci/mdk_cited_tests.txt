@@ -1,0 +1,12 @@
+# The tests of MDK's own that Haven's code or documents rest a statement on,
+# at the rev scripts/ci/mdk_pins.env pins. One line each: the file, relative to
+# MDK's repository, and the test function's name. Read by
+# check_mdk_cited_tests.sh, which fails when one is gone, renamed or ignored:
+# re-read what cites it, then move the line.
+crates/cgka-conformance-simulator/tests/simulator/canonical_scenarios.rs commit_missing_proposal_defers_and_applies_after_proposal_backfill
+crates/cgka-engine/tests/engine/group_creation.rs create_group_rejects_expired_invitee_keypackage
+crates/cgka-engine/tests/engine/group_creation.rs create_group_rejects_invitee_keypackage_with_excessive_lifetime_range
+crates/cgka-engine/tests/engine/update_group_data.rs rebuilt_engine_convergence_withdraws_own_confirmed_rename_by_stamped_origin
+crates/marmot-app/tests/app/epoch_stall_backfill_audit.rs a_clean_recovery_reported_as_a_passage_ends_the_arm_run
+crates/marmot-session/tests/session/session_lifecycle.rs a_disband_request_carries_no_publish_work
+crates/transport-nostr-adapter/src/sdk_client.rs sdk_does_not_cache_failed_signature_verification

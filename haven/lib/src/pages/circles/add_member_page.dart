@@ -600,7 +600,11 @@ class _AddMemberPageState extends ConsumerState<AddMemberPage>
       final circleName = bidiIsolate(rawName);
       if (!navigatorContext.mounted) return;
       final AddMemberPageResult outcome;
-      if (result.reinviteOwed) {
+      if (result.welcomeTooLarge) {
+        // First: adding that person again as things stand would end the same.
+        report(l10n.changeNoteWelcomeTooLarge, l10n.changeNoteWelcomeTooLarge);
+        outcome = AddMemberPageResult.partial;
+      } else if (result.reinviteOwed) {
         // Applied with no Welcome left to deliver: the copy's remedy (remove
         // them and add them again) is the one that works.
         report(
@@ -618,8 +622,8 @@ class _AddMemberPageState extends ConsumerState<AddMemberPage>
         );
         outcome = AddMemberPageResult.done;
       } else {
-        // The rest are sent again by the driver, while the app is open, for
-        // up to a day: "sent so far", never "sent".
+        // The rest are sent again by the driver, for up to 95 hours: "sent so
+        // far", never "sent".
         report(
           l10n.addMemberSentSoFar(
             result.welcomesDelivered,

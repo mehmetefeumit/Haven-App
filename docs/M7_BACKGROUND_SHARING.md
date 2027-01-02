@@ -1,5 +1,10 @@
 # M7 — Background Location Sharing (self-owned background catch-up)
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 **Status:** M7 + M7-E **DONE** (2026-07-05); flags **LIVE on both platforms**
 (`backgroundCatchupEnabled=true`, iOS mirror true-by-default). Since 2026-11-26 (owner-directed,
 OD-R2) Android's boot/update restart of the sharing service is Haven's own `BootResumeReceiver`
@@ -15,7 +20,8 @@ Migration context: `docs/WN_RELAY_EPOCH_SYNC_MIGRATION.md` (M7 ≈ the self-owne
 milestone; the former M3/M6/M8 docs are now appendices in that master plan). Siblings:
 `docs/M11_ROLLOUT.md`, `docs/E2E_TROUBLESHOOTING.md`.
 
-Architecture at a glance: **OS-scheduled-wake, single-process; every wake handler is receive-only.
+Architecture at a glance: **OS-scheduled-wake, single-process; no wake handler seals or publishes a
+location (the sweep it runs receives, then sends a circle's change where it was permitted to).
 MIP-05 push REJECTED on privacy.** Since 2026-11-26 (owner-directed, OD-R1) a process iOS relaunches
 for a LOCATION event, under Always and the current background disclosure, also resumes the user's own
 sharing — not from a wake handler, but through MapShell's burst plane. Since 2026-11-28 (owner
@@ -74,7 +80,7 @@ pubkey. Strict non-regression at the relay/third-party layer.
   and otherwise posts a resume notice.)*
 - **iOS:** No push. Keep `UIBackgroundModes` + existing CLLocationManager retention; add
   Significant-Location-Change (SLC) relaunch + `BGAppRefreshTask` floor for the receive-only path.
-  OS-local; no server sees anything. *(Since 2026-11-26, OD-R1: the wake handlers stay receive-only;
+  OS-local; no server sees anything. *(Since 2026-11-26, OD-R1: the wake handlers still share no location;
   a location relaunch under Always with the current disclosure resumes sharing via the burst plane.)*
 
 **Accepted tradeoff:** worst-case latency bounded by the floor (Android ~15 min WorkManager minimum;
@@ -273,7 +279,10 @@ backgrounded state changed, and both are properties of the UI isolate rather tha
    resume. Before P1 that pause path stopped only publishing, so a backgrounded Android device with
    sharing off went on holding a standing engine socket until the OS froze the process. The restart
    is cheap because P4-1's bounded inbox lookback landed in the same phase: a re-anchor asks the
-   inbox for ≤ 96 h (4 days since decision 231), never 7 days.
+   inbox for ≤ 96 h (4 days since decision 231), never 7 days. Sends end earlier than the engine: with
+   sharing off, at the first `hidden`, when no view of Haven is visible any more, and not at
+   `inactive`, where a visible Haven goes on sharing (`FrontDeparture`; `haven-core/SECURITY.md`
+   "Circle changes and locations", paragraph 18).
 
    **The `!isIOS` form missed the iOS sharing-OFF arm, which P4 closed.** It made the rule false
    there, so an iPhone whose owner had explicitly turned background sharing off still held every
@@ -316,7 +325,7 @@ registered) so `flutter analyze` / `flutter test` / `android-build` / `ios-build
 ## §E. Rust / FFI changes (MDK stays PRISTINE — pin superseded, see below)
 
 > **The PIN this heading carried is history (noted 2026-09-09):** it read "at v0.7.1, rev 93ae324"; the Dark Matter
-> migration of 2026-07-18 moved the tree to MDK v0.9.4, rev `e391adc133a9…`, and it now pins v0.10.4, rev `fcc85edd…`
+> migration of 2026-07-18 moved the tree to MDK v0.9.4, rev `e391adc133a9…`, and it now pins v0.24.0, rev `17ed8861…`
 > (`haven-core/Cargo.toml`).
 > "Pristine" — no fork, no patch — is still the rule, and Part III's note carries the rest.
 
@@ -490,8 +499,8 @@ checked as **gate 2**. Final order (with A1's gate 0):
 5. sweep.
 
 **Why 2nd, not 3rd:** gates 1–2 are *security* gates (fail-CLOSED, share the already-loaded prefs
-instance); gates 3–4 are *battery* gates (fail-OPEN — safe because the sweep is receive-only,
-cursor-idempotent, `WRITER_LOCK`-excluded). Grouping security-before-battery means a throwing FGS
+instance); gates 3–4 are *battery* gates (fail-OPEN — safe because the sweep shares no location, sends only
+what `BackgroundSendsFfi` permits, and is cursor-idempotent, `WRITER_LOCK`-excluded). Grouping security-before-battery means a throwing FGS
 check can never leapfrog the wipe check.
 
 **Logout race (job mid-flight while `deleteIdentity` wipes):** mitigations verified in source —
@@ -583,7 +592,7 @@ kill; does NOT enter stopped state; jobs survive).
 **Phases (single API-34 google_apis x86_64 AVD, single strfry, host-side script):**
 
 - **Phase A — isolate-bootstrap proof (positive):** fresh install of setup APK → grant
-  FINE/COARSE/POST_NOTIFICATIONS (`ACCESS_BACKGROUND_LOCATION` not needed — receive-only, no GPS) →
+  FINE/COARSE/POST_NOTIFICATIONS (`ACCESS_BACKGROUND_LOCATION` not needed — no location is read, no GPS) →
   drive the setup target → HOME + `am kill` → assert job present in `dumpsys jobscheduler` (job line
   existing = "registration now actually registers") → extract job id(s) → `logcat -c` → force-run
   (A4: `adb shell cmd jobscheduler run -f -n androidx.work.systemjobscheduler com.oblivioustech.haven
@@ -712,8 +721,9 @@ triple consent gating, presence-only logging, M10.1 pending-wipe interaction; wo
 wake holds a full `CircleManagerFfi` but invokes only `run_catchup_all_circles`, which never authors,
 `try_acquire_background` yielding to any authoring writer; per-platform triggers — all as first written:
 the yield went at Dark Matter, replaced by the Rule-14 session guard that fails a racing wake closed, and
-since W9o-1b the wake also carries a leave on, claiming no foreground, and makes no commit; see that
-subsection). The
+since W9o-1b an Android wake also carries a leave on, claiming no foreground, and since the
+background-sends permission (`BackgroundSendsFfi`) a wake may send a circle's change, never a
+location, where it was permitted to; see that subsection). The
 persistent-connection disclosure remains an M11 item. Owner checklist = §6 (canonical; no separate
 file).
 
@@ -1163,8 +1173,8 @@ row per tier and says which, and item 2r works under either.
    centred on the last delivered fix (re-centred on every SLC delivery), because SLC is driven
    by cell-tower transitions and a terminated app in a tower-sparse area can travel a long way
    before the OS calls anything "significant". Same gates as SLC (enable predicate + Always),
-   released by the same `stopSLC`, and it reaches Dart through the same receive-only
-   `runCatchup` channel. To test: with bg-sharing on + Always granted, swipe-kill the app,
+   released by the same `stopSLC`, and it reaches Dart through the same `runCatchup` channel,
+   which carries no location. To test: with bg-sharing on + Always granted, swipe-kill the app,
    then use Xcode *Debug → Simulate Location* (or a real drive) to move **out of** the circle
    around where the app was last running. **Expected:** iOS relaunches Haven into the background,
    `locationManager(_:didExitRegion:)` fires, a catch-up sweep
@@ -1389,7 +1399,7 @@ opt-out remains enforced even on stale builds.
 | Flag flip is complete & stays flipped | guard 14a + flipped unit pin |
 | Registration actually registers (flag ON) | Phase A dumpsys assert |
 | Worker isolate boots Rust+keyring+SQLCipher cold | Phase A `bootstrap ok` marker |
-| Worker terminates in receive-only chokepoint, not authoring (since W9o-1b: the receive, then a leave's carry-on claiming no foreground, which makes no commit — SECURITY.md "Scheduled background wakes (M7)") | guard 14f + code review + Phase A counters |
+| Worker terminates in receive-only chokepoint, not authoring (since W9o-1b: the receive, then what the wake was permitted to send of a circle's changes and a leave's carry-on claiming no foreground, never a location — SECURITY.md "Scheduled background wakes (M7)") | guard 14f + code review + Phase A counters |
 | Sweep decrypts real peer MLS traffic | Phase A `locations>=1` (pinned locally first) |
 | Consent gate blocks a leaked wake w/ zero network | Phase C2 marker + strfry-silence |
 | NEW pending-wipe gate blocks w/ zero network | unit order tests + Phase C1 |
@@ -1412,7 +1422,8 @@ opt-out remains enforced even on stale builds.
 # Part III — Design history & correctness contracts
 
 *The fork-safety spine. These binding contracts and the Haven-owned persisted marker are the reason
-the receive-only background path is safe without touching MDK. Superseded design drafts (v1→v3.1) are
+the background receive path is safe without touching MDK (written for a sweep that only received;
+what a permitted one sends is `haven-core/SECURITY.md` "Scheduled background wakes (M7)"). Superseded design drafts (v1→v3.1) are
 condensed into the changelog; the load-bearing contracts and the marker design are stated formally
 here as current truth.*
 
@@ -1459,7 +1470,7 @@ here as current truth.*
 
 > **The PIN in this heading is history, and so is the marker (noted 2026-09-09, corrected at the v0.10.4
 > migration).** Haven left v0.7.1 on 2026-07-18 for MDK v0.9.4, rev `e391adc133a9…`
-> (`docs/MDK_DARKMATTER_MIGRATION_PLAN.md`), and now pins v0.10.4, rev `fcc85edd…` (`haven-core/Cargo.toml`); §E's
+> (`docs/MDK_DARKMATTER_MIGRATION_PLAN.md`), and now pins v0.24.0, rev `17ed8861…` (`haven-core/Cargo.toml`); §E's
 > heading in Part II carries the same stale pin for the same reason. The Haven-owned staged-commit marker this
 > section argues for went at the Dark Matter cutover: the engine owns convergence and publish-before-apply, so the
 > catch-up sweep needs no marker (`haven-core/src/relay/catchup.rs`). What survives is the no-fork rule. Read the

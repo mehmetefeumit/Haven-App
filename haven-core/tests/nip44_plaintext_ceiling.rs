@@ -1,55 +1,63 @@
-//! The NIP-44 v2 plaintext ceiling, gated as the dependency invariant it is.
+//! What length of plaintext NIP-44 v2 takes, on the two paths Haven has.
 //!
-//! `nostr`'s v2 codec refuses a plaintext longer than its
-//! `MAX_SUPPORTED_PLAINTEXT_SIZE` (`nostr-0.44.7/src/nips/nip44/v2.rs:35`,
-//! refused in `pad` at `:334-336`) on the client, before any socket opens. Every
-//! Welcome crosses it twice (the NIP-59 seal and wrap are each a NIP-44 layer),
-//! so an oversized Welcome never reaches the relay size cap the soak's S22
-//! grades. It is a function of one length, which is why it is proved here rather
-//! than in a soak world (soak plan decision 0.12).
-//!
-//! The constant is private, so the ceiling is pinned by BEHAVIOUR at its edge —
-//! the longest plaintext that encrypts and the first that is refused — on the
-//! path the NIP-59 layers call (`nip44::encrypt`) and on Haven's own
-//! `encrypt_nip44`. A dependency bump that moves the edge fails here.
+//! Every Welcome crosses the codec twice (the NIP-59 seal and wrap are each a
+//! NIP-44 layer), and `nostr`'s writes the four-byte length prefix from 65,536
+//! bytes up, so a Welcome is bounded by Haven's and the relays' size limits
+//! and never by the codec. Haven's own `encrypt_nip44` stays below the
+//! two-byte prefix's ceiling, for a reader that knows no other. A dependency
+//! bump that moves either edge fails here.
 //!
 //! Rule 15: no plaintext, key or length is rendered by any assertion.
 
-use haven_core::nostr::encryption::encrypt_nip44;
+use haven_core::nostr::encryption::{decrypt_nip44, encrypt_nip44};
 use haven_core::nostr::NostrError;
-use nostr::nips::nip44::{self, v2::ErrorV2, Version};
-use nostr::Keys;
+use nostr::nips::nip44::{self, Version};
+use nostr::prelude::Keys;
 use zeroize::Zeroizing;
 
-/// The ceiling as the dependency spells its private constant.
-const CEILING: usize = 65_536 - 128;
+/// The most a codec that knows only the two-byte length prefix encrypts.
+const TWO_BYTE_CEILING: usize = 65_536 - 128;
+
+/// Both sides of that ceiling and of the four-byte prefix's threshold, and a
+/// layer as large as a circle's largest commit would make.
+#[test]
+fn a_welcome_layer_of_any_length_haven_sends_is_encrypted_and_read_back() {
+    let (sender, receiver) = (Keys::generate(), Keys::generate());
+    for len in [
+        TWO_BYTE_CEILING,
+        TWO_BYTE_CEILING + 1,
+        65_535,
+        65_536,
+        256 * 1024,
+    ] {
+        let plaintext = "x".repeat(len);
+        let sealed = nip44::encrypt(
+            sender.secret_key(),
+            &receiver.public_key(),
+            &plaintext,
+            Version::V2,
+        );
+        let sealed = sealed.unwrap_or_else(|_| panic!("a layer was refused"));
+        let read = nip44::decrypt(receiver.secret_key(), &sender.public_key(), &sealed);
+        assert!(
+            read.is_ok_and(|read| read == plaintext),
+            "a layer was not read back as it was sealed"
+        );
+    }
+}
 
 #[test]
 fn a_plaintext_one_byte_past_the_ceiling_is_refused_and_one_at_it_is_not() {
-    let sender = Keys::generate();
-    let receiver = Keys::generate().public_key();
-    let at = "x".repeat(CEILING);
-    let past = "x".repeat(CEILING + 1);
-
-    assert!(
-        nip44::encrypt(sender.secret_key(), &receiver, &at, Version::V2).is_ok(),
-        "a plaintext exactly at the NIP-44 ceiling must encrypt on the NIP-59 layer's path"
-    );
-    assert!(
-        matches!(
-            nip44::encrypt(sender.secret_key(), &receiver, &past, Version::V2),
-            Err(nip44::Error::V2(ErrorV2::MessageTooLong))
-        ),
-        "one byte past the ceiling must be refused as too long, before any relay sees it"
-    );
-
     let key = Zeroizing::new([0x42_u8; 32]);
+    let at = "x".repeat(TWO_BYTE_CEILING);
+    let sealed = encrypt_nip44(&at, &key).unwrap_or_else(|_| panic!("refused at the ceiling"));
     assert!(
-        encrypt_nip44(&at, &key).is_ok(),
-        "Haven's own NIP-44 wrapper must accept a plaintext exactly at the ceiling"
+        decrypt_nip44(&sealed, &key).is_ok_and(|read| read == at),
+        "a plaintext exactly at the ceiling was not read back"
     );
+    let past = "x".repeat(TWO_BYTE_CEILING + 1);
     assert!(
         matches!(encrypt_nip44(&past, &key), Err(NostrError::Encryption(_))),
-        "and refuse one byte past it as an encryption failure"
+        "one byte past the ceiling must be refused as an encryption failure"
     );
 }

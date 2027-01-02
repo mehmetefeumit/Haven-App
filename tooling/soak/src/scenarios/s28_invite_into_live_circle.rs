@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use haven_core::circle::MemberKeyPackage;
 use haven_core::nostr::mls::types::{ConvergedRoster, GroupId};
-use nostr::{EventId, Filter, JsonUtil as _, Kind};
+use nostr::prelude::{EventId, Filter, Kind};
 
 use crate::nemesis::types::{ByteCap, Fault};
 use crate::oracle::vacuity::{ExpectationFloor, Observed};

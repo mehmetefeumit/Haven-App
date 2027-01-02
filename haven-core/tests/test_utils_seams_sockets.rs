@@ -22,7 +22,7 @@ use haven_core::relay::dial_witness::{AlreadyArmed, DialWatch};
 use haven_core::relay::live_sync::{CircleSpec, Claim, LiveSyncCore};
 use haven_core::relay::maintenance::build_kp_maintenance_events;
 use haven_core::relay::{normalize_relay_url, RelayManager};
-use nostr::{EventBuilder, Filter, Keys, Kind};
+use nostr::prelude::{EventBuilder, Filter, Keys, Kind};
 use tempfile::TempDir;
 
 /// The one address the circle stores; the engine's pool never holds it.
@@ -115,17 +115,17 @@ async fn two_member_circle(name: &str) -> Circle {
 async fn a_leave_on_an_unstored_address(
     c: &Circle,
 ) -> (
-    nostr_relay_builder::MockRelay,
+    nostr_sdk::local_relay::MockRelay,
     String,
-    nostr_sdk::Client,
-    nostr::Event,
+    nostr_sdk::prelude::Client,
+    nostr::prelude::Event,
 ) {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = nostr_relay_builder::MockRelay::run()
+    let relay = nostr_sdk::local_relay::MockRelay::run()
         .await
         .expect("a mock relay starts");
     let url = relay.url().await.to_string();
-    let observer = nostr_sdk::Client::default();
+    let observer = nostr_sdk::prelude::Client::default();
     observer.add_relay(url.as_str()).await.expect("add relay");
     observer.connect().await;
     let proposal = c
@@ -156,7 +156,7 @@ async fn within(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-async fn stored_445s(observer: &nostr_sdk::Client) -> Vec<nostr::EventId> {
+async fn stored_445s(observer: &nostr_sdk::prelude::Client) -> Vec<nostr::prelude::EventId> {
     observer
         .fetch_events(
             Filter::new().kind(Kind::Custom(445)),
@@ -236,10 +236,10 @@ async fn the_claimed_foregrounds_eviction_goes_to_the_address_the_map_returns() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_dial_witness_records_each_dial_while_armed_and_nothing_after() {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let watched_relay = nostr_relay_builder::MockRelay::run()
+    let watched_relay = nostr_sdk::local_relay::MockRelay::run()
         .await
         .expect("a mock relay starts");
-    let unwatched_relay = nostr_relay_builder::MockRelay::run()
+    let unwatched_relay = nostr_sdk::local_relay::MockRelay::run()
         .await
         .expect("a mock relay starts");
     let watched = normalize_relay_url(&watched_relay.url().await.to_string()).expect("a relay url");

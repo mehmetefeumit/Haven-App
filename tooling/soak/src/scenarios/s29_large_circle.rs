@@ -34,7 +34,7 @@ use std::time::Duration;
 
 use haven_core::circle::MemberKeyPackage;
 use haven_core::nostr::mls::types::{ConvergedRoster, GroupId};
-use nostr::{Event, Filter, JsonUtil as _, Kind};
+use nostr::prelude::{Event, Filter, Kind};
 
 use crate::oracle::vacuity::{Canaries, ExpectationFloor, Observed};
 use crate::oracle::{bounds, Invariant, Reach, Recovery};

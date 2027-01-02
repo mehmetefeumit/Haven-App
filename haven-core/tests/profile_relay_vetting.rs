@@ -41,9 +41,9 @@ use std::fmt::Write as _;
 use haven_core::profile::{
     build_blank_metadata_event, build_metadata_event, production_profile_relays, ProfileMetadata,
 };
-use nostr::{Filter, Keys, Kind, Metadata};
-use nostr_relay_builder::builder::{RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode};
-use nostr_sdk::Client;
+use nostr::prelude::{Filter, Keys, Kind, Metadata};
+use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilderNip42};
+use nostr_sdk::prelude::Client;
 use vetting::{
     connect, local_relay, probe_read_without_auth, publish, read_back, RefuseEveryWrite, Verdict,
 };
@@ -110,7 +110,7 @@ async fn probe_kind0_write(client: &Client, url: &str) -> Verdict {
     // question this function asks, so a failure here must not change the
     // verdict.
     if let Ok(blank) = build_blank_metadata_event(&keys, Some(event.created_at.as_secs())) {
-        let _ = client.send_event_to([url], &blank).await;
+        let _ = client.send_event(&blank).to([url]).await;
     }
 
     verdict
@@ -146,7 +146,7 @@ fn findings_table(findings: &BTreeMap<String, Findings>) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_passes_a_relay_that_serves_reads_and_keeps_our_kind0() {
-    let (_relay, url) = local_relay(RelayBuilder::default()).await;
+    let (_relay, url) = local_relay(LocalRelay::builder()).await;
     let client = connect(&url).await.expect("loopback relay connects");
 
     assert_eq!(probe_kind0_read(&client, &url).await, Verdict::Pass);
@@ -160,7 +160,7 @@ async fn probe_passes_a_relay_that_serves_reads_and_keeps_our_kind0() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn probe_fails_a_relay_that_refuses_our_kind0() {
-    let (_relay, url) = local_relay(RelayBuilder::default().write_policy(RefuseEveryWrite)).await;
+    let (_relay, url) = local_relay(LocalRelay::builder().write_policy(RefuseEveryWrite)).await;
     let client = connect(&url).await.expect("loopback relay connects");
 
     // Reads are unaffected — the failure has to be attributed to the write
@@ -185,10 +185,8 @@ async fn probe_fails_a_relay_that_demands_nip42_auth_on_read() {
     // NIP-42 in read mode and challenges. Haven's fetch path holds no signer
     // and structurally cannot answer, so such a relay is inert for the profile
     // plane — and the probe has to say so rather than time out into `unknown`.
-    let (_relay, url) = local_relay(RelayBuilder::default().nip42(RelayBuilderNip42 {
-        mode: RelayBuilderNip42Mode::Read,
-    }))
-    .await;
+    let (_relay, url) =
+        local_relay(LocalRelay::builder().nip42(LocalRelayBuilderNip42::read())).await;
     let client = connect(&url).await.expect("loopback relay connects");
 
     // Asserting the REASON, not merely `is_fail()`: such a relay sends both an

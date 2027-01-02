@@ -235,10 +235,14 @@ readonly MARK_WORKER_STARTED='WM-WorkerWrapper: Starting work for dev.fluttercom
 # only one of them is a delivery regression.
 readonly MARK_CI_LOOPBACK_ARMED='[M7CI] ws:// loopback opt-in armed'
 readonly MARK_CI_LOOPBACK_FAILED='[M7CI] ws:// loopback opt-in FAILED'
+# VERBATIM kM7CiSendsPermittedMarker, same file.
+readonly MARK_CI_SENDS_PERMITTED='[M7CI] background sends permitted on the worker engine:'
 # workmanager writes this file into the app's temp directory, code_cache/ on
 # Android, at every wake, with the local time; both dispatchers delete it at
 # once (executeWakeTask in background_catchup_worker.dart).
 readonly WAKE_FILE='wm_execute_task_marker'
+# flutter_foreground_task's PreferencesKey.FOREGROUND_SERVICE_STATUS_PREFS.
+readonly SERVICE_STATUS_FILE='shared_prefs/com.pravera.flutter_foreground_task.prefs.FOREGROUND_SERVICE_STATUS.xml'
 
 # Three targets, in fixed order. Args override each APK; a missing arg/file
 # triggers a LOCAL build of that target.
@@ -565,11 +569,48 @@ CASES
     echo "SELF-TEST FAIL (wiring): Phase A must check the wake-time file once the sweep has proven the wake (sweep line '${sweep_line:-none}', check line '${wake_line:-none}')" >&2
     fail=1
   fi
+  # THE BACKGROUND GRANT AND THE SERVICE STATUS, through the real helpers: what
+  # did not land is infrastructure (rc 2), whatever adb's own rc said.
+  eval "$(sed -n '/^grant_background_location() {/,/^}/p;/^mark_service_killed_by_system() {/,/^}/p' "${BASH_SOURCE[0]}")"
+  cat > "${world}/bin/adb" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"dumpsys package"*) printf '      android.permission.ACCESS_BACKGROUND_LOCATION: granted=%s, flags=[ ]\n' "${M7_LANDS}" ;;
+  *"cat >"*) if [[ "${M7_LANDS}" == true ]]; then cat; else cat >/dev/null; fi > "${M7_STATUS}" ;;
+  *" cat "*) cat "${M7_STATUS}" ;;
+esac
+exit 0
+STUB
+  local helper lands
+  for helper in grant_background_location mark_service_killed_by_system; do
+    for lands in true:0 false:2; do
+      rc=0
+      ( PATH="${world}/bin:${PATH}" M7_LANDS="${lands%:*}" M7_STATUS="${world}/status" \
+          "${helper}" ) >/dev/null 2>&1 || rc=$?
+      if (( rc != ${lands#*:} )); then
+        echo "SELF-TEST FAIL (${helper}): landed=${lands%:*} must be rc ${lands#*:}, got ${rc}" >&2
+        fail=1
+      fi
+    done
+  done
+  # Phase A requires a yes and forgets the status before Phase B's reboot; C2,
+  # with only the toggle off, requires a no.
+  if ! grep -qE '^[[:space:]]+assert_sends_permitted .* true ' <<<"${body}" \
+     || ! grep -qE '^[[:space:]]+forget_service_status$' <<<"${body}"; then
+    echo "SELF-TEST FAIL (wiring): Phase A must require a yes from the worker engine, then forget the service status" >&2
+    fail=1
+  fi
+  body="$(sed -n '/^run_negative_phase() {/,/^}/p' <<<"${real_run}")"
+  if ! grep -qE '^[[:space:]]+mark_service_killed_by_system$' <<<"${body}" \
+     || ! grep -qE '^[[:space:]]+assert_sends_permitted .* false ' <<<"${body}"; then
+    echo "SELF-TEST FAIL (wiring): Phase C2 must require a no from the worker engine with only the toggle off" >&2
+    fail=1
+  fi
   if (( fail )); then
     echo "run-m7-background-catchup.sh: SELF-TEST FAILED" >&2
     return 1
   fi
-  echo "run-m7-background-catchup.sh: self-test passed (Phase B powers the guest off, waits for the emulator to exit, boots the same AVD with the workflow's own emulator options and completes a boot, and fails with the reason when the emulator outlives the power-off; the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR with the report outside the upload, every echo of a captured log goes through the gate first, no soft scanner gate, no adb wait-for-device, the manifest is sealed once with the lane's drive and relay floors before the trap is armed, and that drive floor stays within the lines flutter drive prints on the host; Phase A, once the wake is proven, fails on a workmanager wake-time file left in code_cache/ and is rc 2 when run-as cannot list it)."
+  echo "run-m7-background-catchup.sh: self-test passed (Phase B powers the guest off, waits for the emulator to exit, boots the same AVD with the workflow's own emulator options and completes a boot, and fails with the reason when the emulator outlives the power-off; the log-privacy gate removes exactly the *.log files it scanned on a leak and touches nothing on rc 3 or rc 0; echo_log_tail withholds a tail the gate refuses; the gate library is sourced, the EXIT trap gates LOG_DIR with the report outside the upload, every echo of a captured log goes through the gate first, no soft scanner gate, no adb wait-for-device, the manifest is sealed once with the lane's drive and relay floors before the trap is armed, and that drive floor stays within the lines flutter drive prints on the host; Phase A, once the wake is proven, fails on a workmanager wake-time file left in code_cache/ and is rc 2 when run-as cannot list it; a background grant or a service status that did not land is rc 2; Phase A requires a yes from the worker engine and Phase C2 a no)."
   return 0
 }
 
@@ -712,6 +753,51 @@ assert_marker_absent() {
     echo_log_tail "${logfile}" 40
     fail "${label}: unexpected marker present: ${marker}"
   fi
+}
+
+# "Allow all the time". `pm grant` exits 0 when Android silently refuses this
+# hard-restricted permission, so it is read back; one that did not land proves
+# nothing about Haven, so it is rc 2, infrastructure.
+grant_background_location() {
+  local perm=android.permission.ACCESS_BACKGROUND_LOCATION out
+  adb -s "${DEVICE}" shell pm grant "${PKG}" "${perm}" >/dev/null 2>&1 || true
+  out="$(timeout "${ADB_READ_SECS}" adb -s "${DEVICE}" shell dumpsys package "${PKG}" 2>/dev/null || true)"
+  if ! grep -qF "${perm}: granted=true" <<<"${out}"; then
+    echo "M7-LANE-INFRA: ${perm} does not read back as granted, so what the worker may send proves nothing." >&2
+    exit 2
+  fi
+  echo "  granted ${perm}"
+}
+
+# The state of a sharing service the SYSTEM killed: the plugin's status still
+# names its last start. No service runs in this lane, and without a status the
+# plugin reads "Haven stopped it", which alone forbids background sends. Written
+# only while no reboot or app update can follow with sharing on: the resume
+# rule would then start the service, and the catch-up declines beside it.
+mark_service_killed_by_system() {
+  local xml="<map><string name=\"foregroundServiceAction\">com.pravera.flutter_foreground_task.action.api_start</string></map>" got
+  adb -s "${DEVICE}" shell "run-as ${PKG} sh -c 'mkdir -p shared_prefs && cat > ${SERVICE_STATUS_FILE}'" <<<"${xml}" >/dev/null 2>&1 || true
+  got="$(adb -s "${DEVICE}" shell run-as "${PKG}" cat "${SERVICE_STATUS_FILE}" 2>/dev/null | tr -d '\r' || true)"
+  if [[ "${got}" != "${xml}" ]]; then
+    echo "M7-LANE-INFRA: run-as could not write the sharing service's status, so what the worker may send proves nothing." >&2
+    exit 2
+  fi
+}
+
+forget_service_status() {
+  if ! adb -s "${DEVICE}" shell run-as "${PKG}" rm "${SERVICE_STATUS_FILE}" >/dev/null 2>&1; then
+    echo "M7-LANE-INFRA: run-as could not remove the sharing service's status, so the reboot would start the service." >&2
+    exit 2
+  fi
+}
+
+# What the cold worker's own engine answered to backgroundSendsPermitted.
+assert_sends_permitted() { # <logcat> <true|false> <what the user chose>
+  if ! grep -aqF -- "${MARK_CI_SENDS_PERMITTED} $2" "$1" 2>/dev/null; then
+    echo_log_tail "$1"
+    fail "the cold worker's engine did not answer backgroundSendsPermitted with $2, though $3: no '${MARK_CI_SENDS_PERMITTED}' line means BackgroundSendsPlugin is not attached to that engine, another answer that its reader is wrong."
+  fi
+  echo "background sends permitted on the worker engine: $2, as the user chose."
 }
 
 # After a proven wake, the app's code_cache/ holds no workmanager wake-time
@@ -1140,6 +1226,10 @@ phase_a() {
   install_fresh "${DEVICE}" "${APK_SETUP}" \
     || fail "the fresh install of the setup APK did not complete (see the ERROR above)."
   grant_perms
+  # What background sends also need. Before the drive, for a worker that runs
+  # in its process.
+  grant_background_location
+  mark_service_killed_by_system
 
   # Capture logcat for the WHOLE phase (started BEFORE the drive), so the one-off
   # worker's markers are captured whether it runs COLD (after go_cold + force-run
@@ -1196,6 +1286,10 @@ phase_a() {
     fail "worker never logged '${MARK_SWEEP_COMPLETE}' within ${MARKER_TIMEOUT}s (sweep did not run)."
   fi
   assert_wake_file_deleted
+  # Printed before the sweep, so the sweep's marker above has already flushed it.
+  assert_sends_permitted "${LOG_DIR}/logcat.a.log" true "the setup made every choice that allows it"
+  # Phase B reboots with sharing on.
+  forget_service_status
 
   local circles locations relay_errors
   circles="$(parse_counter "${LOG_DIR}/logcat.a.log" circles)"
@@ -1411,6 +1505,11 @@ run_negative_phase() {
   fi
   echo "[phase-${tag}] WM JobScheduler id(s) to force-run (periodic + one-off): ${ids}"
 
+  # After the drive, which turned sharing off: the update's own receiver can
+  # no longer start the service, and the toggle alone forbids sends.
+  if [[ "${marker}" == "${MARK_CONSENT_DISABLED}" ]]; then
+    mark_service_killed_by_system
+  fi
   go_cold
 
   # Baseline strfry activity AFTER am kill (drive process dead), BEFORE force-run.
@@ -1424,6 +1523,10 @@ run_negative_phase() {
     fail "phase ${name}: worker never logged the expected no-op marker within ${MARKER_TIMEOUT}s: ${marker}"
   fi
   echo "[phase-${tag}] no-op marker observed: ${marker}"
+  # Printed before the gate chain, so before that marker.
+  if [[ "${marker}" == "${MARK_CONSENT_DISABLED}" ]]; then
+    assert_sends_permitted "${LOG_DIR}/logcat.${tag}.log" false "the user turned background sharing off"
+  fi
 
   # The silence below only means something if the wake COULD have reached the
   # relay. The CI dispatcher arms the ws:// loopback opt-in before the gate

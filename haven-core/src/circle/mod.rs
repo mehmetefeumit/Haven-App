@@ -58,15 +58,13 @@ pub use location_pool::{
     production_location_relays, set_location_relays_for_test, PRODUCTION_LOCATION_RELAYS,
     RELAYS_PER_NEW_CIRCLE,
 };
-pub(crate) use manager::redact_storage_error;
-pub(crate) use manager::{
-    key_packages_of, welcome_routes_of, FanoutResolution, LeaveStep, StagedSeal,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) use manager::pending_proposal_in_window;
+pub use manager::CIRCLES_DB_FILENAME;
 pub use manager::{
-    CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile, StagedChange,
-    StagedPostJoin, StagedRepair,
+    CircleCreated, CircleCreationResult, CircleManager, DecryptedIngest, DirectoryReconcile,
+    DriveHold, ForegroundDrive, LeftCircle, RepairOutcome,
 };
-pub use manager::{CIRCLES_DB_FILENAME, CONSUMED_KEY_PACKAGE_HOLD_SECS};
 pub use names_preview::{circle_names_preview, CircleNamesPreview};
 pub use profile_sync::{ProfileSyncOutcome, ProfileSyncReport};
 pub use relay_prefs::RelayType;

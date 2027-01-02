@@ -41,13 +41,15 @@ class _StubInboxRelays extends InboxRelaysNotifier {
   Future<List<String>> build() async => ['wss://relay.example'];
 }
 
-/// A fault with a body, an age and the Repair remedy: the tallest card.
+/// A fault with a body, an age and a remedy: the tallest cards.
 class _Fault extends SharingHealthNotifier {
+  _Fault(this._reason);
+
+  final SharingPausedReason _reason;
+
   @override
-  SharingHealth build() => SharingHealth.paused(
-    SharingPausedReason.awaitingRelays,
-    DateTime.utc(2026, 8, 28, 12),
-  );
+  SharingHealth build() =>
+      SharingHealth.paused(_reason, DateTime.utc(2026, 8, 28, 12));
 
   @override
   Future<void> refresh() async {}
@@ -74,9 +76,24 @@ void main() {
   for (final detent in kSnapSizesForTesting) {
     for (final viewport in const [Size(390, 844), Size(320, 568)]) {
       for (final scale in const [1.0, 2.0]) {
-        for (final locale in const [Locale('en'), Locale('ar')]) {
+        for (final (reason, remedy, locale) in [
+          for (final code in const ['en', 'ar'])
+            (
+              SharingPausedReason.awaitingRelays,
+              WidgetKeys.sharingHealthRepairButton,
+              Locale(code),
+            ),
+          // Its title and body are the longest of all in these languages.
+          if (scale == 2)
+            for (final code in const ['de', 'ru', 'ar'])
+              (
+                SharingPausedReason.relaysRequireAuth,
+                WidgetKeys.sharingHealthRecreateCta,
+                Locale(code),
+              ),
+        ]) {
           final name =
-              'detent $detent, ${viewport.width.toInt()}x'
+              '${reason.name}: detent $detent, ${viewport.width.toInt()}x'
               '${viewport.height.toInt()}, ${scale}x, ${locale.languageCode}';
           testWidgets(name, (tester) async {
             tester.view
@@ -102,7 +119,7 @@ void main() {
               textScaler: TextScaler.linear(scale),
               overrides: [
                 ...sheetHealthOverrides(),
-                sharingHealthProvider.overrideWith(_Fault.new),
+                sharingHealthProvider.overrideWith(() => _Fault(reason)),
                 circleServiceProvider.overrideWithValue(
                   MockCircleService(circles: [_circle]),
                 ),
@@ -165,7 +182,7 @@ void main() {
               reason: 'and comes before everything else, Leave included',
             );
 
-            final repair = find.byKey(WidgetKeys.sharingHealthRepairButton);
+            final repair = find.byKey(remedy);
             await tester.ensureVisible(repair);
             await tester.pumpAndSettle();
             final rect = tester.getRect(repair);

@@ -19,85 +19,28 @@
 
 [advisories]
 ignore = [
-  # ── Pre-existing (unchanged) ─────────────────────────────────────────────
-  # Unmaintained: `instant` 0.1.x.
-  # Reachable via: nostr 0.44.x ← nostr-sdk 0.44.1 ← haven-core
-  # Risk: none today (instant is a thin wrapper around std::time + js-sys; no CVE).
-  # Lift when: nostr-sdk drops the `instant` dependency, or we bump to the
-  # successor crate (`web-time`) via an upstream MDK/nostr-sdk release.
-  # Reviewed 2026-12-20: informational only, no CVE against it.
+  # heapless 0.8.0 unsoundness (fixed only in 0.9.4, which faster-hex 0.10's
+  # `^0.8` cannot select; no compatible update clears it). Reachable via:
+  # faster-hex 0.10.1 <- nostr 0.45.7 (the git rev MDK v0.24.0 pins), in every
+  # root that resolves nostr. Compiled, never called: faster-hex declares
+  # heapless under `[target.'cfg(not(feature = "alloc"))'.dependencies]`,
+  # which Cargo builds whatever the features, while its one use (`encode.rs`,
+  # `use heapless::{String, Vec}`) is `#[cfg(not(feature = "alloc"))]`, and
+  # nostr's `std` enables faster-hex's `alloc` (`cargo tree -e features -i
+  # faster-hex`).
+  # Lift when: MDK moves to a nostr rev that allows faster-hex >= 1.0, where
+  # heapless is optional (nostr master and nostr 0.45.11 allow
+  # `>=0.10.0, <2.2.0`). MUST RE-AUDIT if anything builds nostr or faster-hex
+  # without `alloc`.
+  # Reviewed 2026-12-20 (MDK 17ed886, nostr 4904ffb, faster-hex 0.10.1).
   # review-by: 2027-03-20
-  "RUSTSEC-2024-0384",
-
-  # ── MDK v0.10.4 chain: no semver-compatible fix ───────────────────────────
-  # Timing variability in crypto-bigint 0.5.5 (fixed only in 0.7.6, a major
-  # that elliptic-curve 0.13's `^0.5` cannot select; `cargo update -p
-  # crypto-bigint` locks 0 packages). Compiled under k256/p256/p384 0.13, pulled
-  # by cgka-engine (k256 `schnorr`), openmls_basic_credential / openmls_rust_crypto
-  # (p256, p384) and hpke-rs-rust-crypto (all three); no Haven crate names them
-  # (Haven's secp256k1 keys sign through libsecp256k1, `nostr::secp256k1`).
-  # Risk: none in the shipped build — no secret reaches these curves. cgka-engine
-  # accepts only ciphersuite 0x0001 (engine.rs `UnsupportedCiphersuite`), so the
-  # MLS signature key is Ed25519 (ed25519-dalek) and HPKE is X25519
-  # (x25519-dalek); its one non-test k256 call is `schnorr::VerifyingKey::
-  # from_bytes` on a peer's PUBLIC credential identity (identity.rs). At most a
-  # peer's foreign-ciphersuite KeyPackage has its signature verified (public
-  # key, public bytes) before key_package.rs refuses it. haven-logscan's k256 derives CI-only E2E test
-  # identities on the CI host and never ships.
-  # Lift when: MDK/openmls/hpke-rs move to elliptic-curve 0.14 (crypto-bigint
-  # ≥0.7.6). MUST RE-AUDIT if MDK admits a P-256/P-384/secp256k1 ciphersuite or
-  # signs with k256 outside tests — either puts a secret scalar on this path.
-  # Reviewed 2026-12-20 (MDK fcc85ed): engine.rs still refuses any ciphersuite
-  # but the default; k256 signing appears only under cfg(test).
-  # review-by: 2027-03-20
-  "RUSTSEC-2026-0387",
-
-  # libcrux-kem 0.0.9 short-seed / short-key decode panics (fixed 0.0.10).
-  # In the lockfile only: hpke-rs 0.7.0 declares `hpke-rs-libcrux` (which pins
-  # `libcrux-kem = "=0.0.9"`) as an optional dep behind its `libcrux` feature,
-  # and Cargo locks an optional dep named by a weak feature (`hpke-rs-libcrux?/std`)
-  # even when nothing enables it. Nothing does: `cargo tree --target all
-  # --all-features -i hpke-rs-libcrux` prints nothing in haven-core, rust_builder
-  # or soak, and cgka-engine's only OpenMLS provider is
-  # `openmls_rust_crypto::RustCrypto` (provider.rs). NOT COMPILED, so unreachable.
-  # Lift when: hpke-rs ships a release pinning libcrux-kem ≥0.0.10. MUST
-  # RE-AUDIT if anything enables hpke-rs `libcrux` or MDK changes provider.
-  # Reviewed 2026-12-20: `cargo tree -i hpke-rs-libcrux` still prints nothing
-  # in all three roots.
-  # review-by: 2027-03-20
-  "RUSTSEC-2026-0330",
-  "RUSTSEC-2026-0331",
-
-  # SQLite < 3.54.0 leaves the tail of a page buffer uninitialised when a -wal
-  # frame is shorter than the database's page (sqlite3WalReadFrame; fixed by
-  # sqlite e5bf119). libsqlite3-sys 0.38.1 at rusqlite@5ae7fdf, SQLCipher 4.17.0
-  # on SQLite 3.53.3 (T-LIBSQLITE-PATCH), is built into haven-core, rust_builder
-  # and soak; audited as a git source, by name and version. No compatible fix:
-  # MDK v0.10.4 needs rusqlite ^0.40.1, so libsqlite3-sys ^0.38.1, and MDK
-  # v0.21.0 still uses this rev; crates.io 0.39.0/0.39.1 need rusqlite 0.41 and
-  # build sqlcipher-src 419.0.6 (SQLite 3.53.4, RUSTSEC-2026-0502).
-  # Reachable via: a crafted database or -wal in Haven's private data directory
-  # only. Nothing a relay or peer sends becomes a file; Android excludes the
-  # directory from backup and device transfer (check_android_no_backup.sh); iOS
-  # has no App Group or file sharing, so the one writer short of root is a
-  # tampered backup restored onto a device, this one or another (IOS-BACKUP:
-  # the data directory is backed up; only its keys stay on this device).
-  # Risk: none. Every shipped open (session-v2.sqlite, circles-v2.db,
-  # tiles-v2.db) is keyed, and SQLCipher checks each page's HMAC, held in the
-  # page's last 64 bytes, before using any byte of it (on by default; neither
-  # Haven nor MDK turns it off), so a short frame fails the check and the page
-  # is wiped. A circles-v2.db its key cannot read is refused, never read
-  # without the key (the unkeyed migration was deleted 2026-12-20,
-  # a_plaintext_file_is_refused_and_left_untouched).
-  # Lift when: MDK >= v0.22.0 (rusqlite 0.41; libsqlite3-sys at rusqlite@0f1ab73,
-  # SQLCipher 4.20.0 / SQLite 3.54.1) and the compiled sqlite3.c reads
-  # SQLITE_VERSION >= 3.54.0 (the advisory matches by version alone).
-  # MUST RE-AUDIT if a shipped path opens a database with no key, turns off
-  # cipher_use_hmac or sets a plaintext header, writes remote bytes to a file in
-  # the data directory, or moves that directory somewhere shared (App Group,
-  # external storage, a desktop build).
-  # Reviewed 2026-12-20 (rusqlite 5ae7fdf, MDK fcc85ed): every shipped open
-  # keys SQLCipher before its first read.
-  # review-by: 2027-03-20
-  "RUSTSEC-2026-0459",
+  "RUSTSEC-2026-0574",
+  "RUSTSEC-2026-0575",
+  "RUSTSEC-2026-0576",
+  "RUSTSEC-2026-0577",
+  "RUSTSEC-2026-0578",
+  "RUSTSEC-2026-0579",
+  "RUSTSEC-2026-0580",
+  "RUSTSEC-2026-0581",
+  "RUSTSEC-2026-0582",
 ]

@@ -1,25 +1,18 @@
 //! Timing constants and helpers for kind:445 outer-event metadata and
 //! publish cadence.
 //!
-//! **Only ONE jitter is live.** `compute_jittered_publish_interval_secs`
-//! samples the next publish delay in
+//! `compute_jittered_publish_interval_secs` samples the next publish delay in
 //! `[nominal*(1-spread), nominal*(1+spread)]` seconds, breaking short-window
 //! fingerprinting of the publish rhythm. It must stay unpredictable to relay
 //! observers, so `OsRng` only — `thread_rng`/`SmallRng` are forbidden by
 //! `clippy::disallowed_methods`.
 //!
-//! `compute_jittered_ttl_secs` is **retired** and has no production caller.
-//! Since the Dark Matter cutover the NIP-40 `expiration` tag is stamped by the
-//! engine from the group's `message-retention.v1` component (0x8005) as the
-//! fixed `LOCATION_MESSAGE_RETENTION_SECS`. The helper is kept, with its unit
-//! tests, as the reference implementation should a per-send TTL path return.
-//! Do not read it as describing the wire.
+//! The NIP-40 `expiration` tag is NOT jittered: the engine stamps it from the
+//! group's `message-retention.v1` component (0x8005) as the fixed
+//! `LOCATION_MESSAGE_RETENTION_SECS`, and a deterministic TTL is a constant-TTL
+//! fingerprint. See `SECURITY.md`, "Outer kind:445 metadata".
 //!
-//! The consequence is recorded rather than hidden: a deterministic TTL IS the
-//! constant-TTL fingerprint the retired sampling existed to prevent. See
-//! `SECURITY.md`, "Outer kind:445 metadata".
-//!
-//! See `SECURITY.md` for the full threat model — in particular, the surviving
+//! See `SECURITY.md` for the full threat model — in particular, the cadence
 //! jitter does NOT address other remaining leaks (stable `h` tag per circle,
 //! predictable ciphertext length).
 
@@ -47,7 +40,7 @@ pub const MAX_UPDATE_INTERVAL_SECS: u64 = 60 * 60;
 ///
 /// Nothing inbound is dropped on it, and nothing inbound is spared by it:
 /// Haven does not judge a message's validity by its `expiration` (Marmot
-/// `transports/nostr.md:190-192`), while `nostr-relay-pool` drops an expired
+/// `transports/nostr.md:190-192`), while the relay pool drops an expired
 /// event on receipt with no grace at all
 /// ([`crate::relay::clock_skew::TOTAL_LOSS_SKEW_SECS`]).
 pub const RECEIVER_EXPIRATION_GRACE_SECS: u64 = 60;
@@ -200,30 +193,6 @@ pub const LOCATION_MESSAGE_RETENTION_SECS: u64 = 228;
 /// of observation at the current 2-minute cadence.
 pub const PUBLISH_INTERVAL_JITTER_FRACTION_BP: u16 = 4_000;
 
-/// Returns a uniformly random TTL in `[interval, 2 * interval]` seconds.
-///
-/// Uses `OsRng` (a thin wrapper over `getrandom` with no internal cache or
-/// PRNG expansion); `gen_range` applies unbiased rejection sampling. The
-/// resulting value MUST be unpredictable to relay observers, so do NOT
-/// swap `OsRng` for `thread_rng()` or `SmallRng`. A repo-level clippy
-/// `disallowed_methods` rule enforces this.
-///
-/// Returns `None` for `interval == 0` so callers omit the expiration tag
-/// entirely instead of producing an already-expired event.
-// Dark Matter: superseded in the lib build — kind-445 TTL now rides the
-// group-level `message-retention.v1` component (`LOCATION_MESSAGE_RETENTION_SECS`
-// above), which the engine applies deterministically. Kept (with its unit
-// tests) as the reference jitter helper should a per-send TTL path return.
-#[allow(dead_code)]
-#[must_use]
-pub fn compute_jittered_ttl_secs(update_interval_secs: u64) -> Option<u64> {
-    if update_interval_secs == 0 {
-        return None;
-    }
-    let mut rng = OsRng;
-    Some(rng.gen_range(update_interval_secs..=2 * update_interval_secs))
-}
-
 /// Clamps the input to `[MIN_UPDATE_INTERVAL_SECS, MAX_UPDATE_INTERVAL_SECS]`.
 ///
 /// Callers at the FFI boundary validate the input before reaching this
@@ -240,13 +209,14 @@ pub fn validate_update_interval_secs(secs: u64) -> u64 {
 /// `[0, 10_000]`. `nominal_secs` is clamped to
 /// `[MIN_UPDATE_INTERVAL_SECS, MAX_UPDATE_INTERVAL_SECS]` before sampling.
 ///
-/// Uses `OsRng` / `gen_range` for the same reasons documented on
-/// `compute_jittered_ttl_secs` — the value MUST be unpredictable to relay
-/// observers, so swapping `OsRng` for `thread_rng()` or `SmallRng` would
-/// violate the security invariant (also enforced by `clippy::disallowed_methods`).
+/// Uses `OsRng` (a thin wrapper over `getrandom` with no internal cache or
+/// PRNG expansion) and `gen_range` (unbiased rejection sampling): the value
+/// MUST be unpredictable to relay observers, so swapping `OsRng` for
+/// `thread_rng()` or `SmallRng` would violate the security invariant (also
+/// enforced by `clippy::disallowed_methods`).
 ///
-/// Returns `None` on `nominal_secs == 0` for parity with the sibling
-/// helper, so callers can distinguish "no schedule" from "schedule now".
+/// Returns `None` on `nominal_secs == 0`, so callers can distinguish "no
+/// schedule" from "schedule now".
 #[must_use]
 pub fn compute_jittered_publish_interval_secs(nominal_secs: u64, spread_bp: u16) -> Option<u64> {
     if nominal_secs == 0 {
@@ -269,54 +239,6 @@ pub fn compute_jittered_publish_interval_secs(nominal_secs: u64, spread_bp: u16)
 mod tests {
     use super::*;
     use std::collections::HashSet;
-
-    #[test]
-    fn jitter_within_bounds() {
-        for _ in 0..1_000 {
-            let v = compute_jittered_ttl_secs(300).expect("non-zero interval");
-            assert!((300..=600).contains(&v), "out of range: {v}");
-        }
-    }
-
-    #[test]
-    fn jitter_distribution_not_degenerate() {
-        let samples: HashSet<u64> = (0..1_000)
-            .map(|_| compute_jittered_ttl_secs(300).expect("non-zero interval"))
-            .collect();
-        assert!(
-            samples.len() > 100,
-            "distribution looks degenerate: {} unique values across 1000 draws",
-            samples.len()
-        );
-    }
-
-    #[test]
-    fn jitter_two_consecutive_calls_differ() {
-        // Probabilistic: 1-in-301 chance of identical draws. Retry up to 10x
-        // gives a failure probability below 10^-24.
-        let mut last = None;
-        for _ in 0..10 {
-            let v = compute_jittered_ttl_secs(300).expect("non-zero interval");
-            if let Some(prev) = last {
-                if prev != v {
-                    return;
-                }
-            }
-            last = Some(v);
-        }
-        panic!("10 consecutive draws all equal — CSPRNG appears non-functional");
-    }
-
-    #[test]
-    fn jitter_zero_interval_returns_none() {
-        assert_eq!(compute_jittered_ttl_secs(0), None);
-    }
-
-    #[test]
-    fn jitter_max_interval_no_overflow() {
-        let v = compute_jittered_ttl_secs(MAX_UPDATE_INTERVAL_SECS).expect("non-zero interval");
-        assert!((MAX_UPDATE_INTERVAL_SECS..=2 * MAX_UPDATE_INTERVAL_SECS).contains(&v));
-    }
 
     #[test]
     fn validate_clamps_below_min() {

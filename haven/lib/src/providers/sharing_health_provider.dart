@@ -61,6 +61,7 @@ import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
+import 'package:haven/src/providers/maintenance_scheduler_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart' show ChangeNoteFfi;
 import 'package:haven/src/services/change_notices.dart';
@@ -173,6 +174,10 @@ enum SharingPausedReason {
   /// This device cannot read its peers' updates.
   stalled,
 
+  /// Every relay of the circle takes messages only from a device that signs
+  /// in to it, which Haven does not do.
+  relaysRequireAuth,
+
   /// A removal the user asked for was dropped unmade; its notice says so.
   removalUnmade,
 
@@ -201,27 +206,27 @@ enum SharingPausedReason {
 /// The [SharingPausedReason] of a core recovery cause. The two the circle's
 /// notice refines ([CircleRecoveryCause.routingCollision],
 /// [CircleRecoveryCause.removalUnmade]) take their notice-backed reading.
-SharingPausedReason pausedReasonOf(CircleRecoveryCause cause) =>
-    switch (cause) {
-      CircleRecoveryCause.disbanded => SharingPausedReason.circleDisbanded,
-      CircleRecoveryCause.removed => SharingPausedReason.circleRemoved,
-      CircleRecoveryCause.unrecoverable =>
-        SharingPausedReason.circleUnrecoverable,
-      CircleRecoveryCause.quarantined => SharingPausedReason.circleQuarantined,
-      CircleRecoveryCause.routingCollision =>
-        SharingPausedReason.routingCollision,
-      CircleRecoveryCause.leaving => SharingPausedReason.leaving,
-      CircleRecoveryCause.stalled => SharingPausedReason.stalled,
-      CircleRecoveryCause.removalUnmade => SharingPausedReason.removalUnmade,
-      CircleRecoveryCause.departureDue => SharingPausedReason.departureDue,
-      CircleRecoveryCause.awaitsForeground =>
-        SharingPausedReason.awaitsForeground,
-      CircleRecoveryCause.awaitingRelays => SharingPausedReason.awaitingRelays,
-      CircleRecoveryCause.acknowledged => SharingPausedReason.acknowledged,
-      CircleRecoveryCause.stagedWithoutRecord =>
-        SharingPausedReason.stagedWithoutRecord,
-      CircleRecoveryCause.storedInput => SharingPausedReason.storedInput,
-    };
+SharingPausedReason pausedReasonOf(
+  CircleRecoveryCause cause,
+) => switch (cause) {
+  CircleRecoveryCause.disbanded => SharingPausedReason.circleDisbanded,
+  CircleRecoveryCause.removed => SharingPausedReason.circleRemoved,
+  CircleRecoveryCause.unrecoverable => SharingPausedReason.circleUnrecoverable,
+  CircleRecoveryCause.quarantined => SharingPausedReason.circleQuarantined,
+  CircleRecoveryCause.routingCollision => SharingPausedReason.routingCollision,
+  CircleRecoveryCause.leaving => SharingPausedReason.leaving,
+  CircleRecoveryCause.stalled => SharingPausedReason.stalled,
+  CircleRecoveryCause.relaysRequireAuth =>
+    SharingPausedReason.relaysRequireAuth,
+  CircleRecoveryCause.removalUnmade => SharingPausedReason.removalUnmade,
+  CircleRecoveryCause.departureDue => SharingPausedReason.departureDue,
+  CircleRecoveryCause.awaitsForeground => SharingPausedReason.awaitsForeground,
+  CircleRecoveryCause.awaitingRelays => SharingPausedReason.awaitingRelays,
+  CircleRecoveryCause.acknowledged => SharingPausedReason.acknowledged,
+  CircleRecoveryCause.stagedWithoutRecord =>
+    SharingPausedReason.stagedWithoutRecord,
+  CircleRecoveryCause.storedInput => SharingPausedReason.storedInput,
+};
 
 /// Whether [reason] stands until something changes the circle itself, so it
 /// is shown the moment it is read. Every other core cause clears in the
@@ -235,6 +240,7 @@ bool isDurablePausedReason(SharingPausedReason reason) => switch (reason) {
   SharingPausedReason.routingUnchecked ||
   SharingPausedReason.leaving ||
   SharingPausedReason.stalled ||
+  SharingPausedReason.relaysRequireAuth ||
   SharingPausedReason.removalUnmade ||
   SharingPausedReason.removalUnmadeUntold => true,
   SharingPausedReason.departureDue ||
@@ -251,15 +257,14 @@ bool isDurablePausedReason(SharingPausedReason reason) => switch (reason) {
 /// Whether [health] is inferred by this side from delivery evidence and the
 /// connection, rather than read from the core: only such a verdict, or
 /// healthy, may stand behind a device-level banner.
-bool isInferredSharingHealth(SharingHealth health) =>
-    switch (health.state) {
-      SharingHealthState.healthy ||
-      SharingHealthState.publishFailing ||
-      SharingHealthState.receiveSilent => true,
-      SharingHealthState.paused =>
-        health.pausedReason == SharingPausedReason.relayDisconnected ||
-            health.pausedReason == SharingPausedReason.receiveSubscriptionLost,
-    };
+bool isInferredSharingHealth(SharingHealth health) => switch (health.state) {
+  SharingHealthState.healthy ||
+  SharingHealthState.publishFailing ||
+  SharingHealthState.receiveSilent => true,
+  SharingHealthState.paused =>
+    health.pausedReason == SharingPausedReason.relayDisconnected ||
+        health.pausedReason == SharingPausedReason.receiveSubscriptionLost,
+};
 
 /// What the sharing pipeline is doing.
 enum SharingHealthState {
@@ -314,8 +319,11 @@ class SharingHealth {
        );
 
   /// Nothing measurably wrong.
-  static const healthy =
-      SharingHealth._(SharingHealthState.healthy, null, null);
+  static const healthy = SharingHealth._(
+    SharingHealthState.healthy,
+    null,
+    null,
+  );
 
   /// Which state this is.
   final SharingHealthState state;
@@ -691,8 +699,8 @@ class SharingHealthNotifier extends Notifier<SharingHealth> {
   /// Dates [_pausedOnScreenSince] from the first moment the engine reads
   /// paused with the app on screen, and clears it otherwise — so a return to
   /// the background, or any un-pause, restarts the confirmation window.
-  void _notePausedOnScreen() => _pausedOnScreenSince =
-      _enginePaused && _foreground.value
+  void _notePausedOnScreen() =>
+      _pausedOnScreenSince = _enginePaused && _foreground.value
       ? (_pausedOnScreenSince ?? _now())
       : null;
 
@@ -834,10 +842,7 @@ class SharingHealthNotifier extends Notifier<SharingHealth> {
   /// still short of its threshold it would arm one on every healthy circle.
   bool _watchedPast(DateTime delivered, Duration threshold, DateTime now) =>
       now.difference(delivered) > threshold &&
-      _stood(
-        delivered.add(threshold - kSharingFaultConfirmationWindow),
-        now,
-      );
+      _stood(delivered.add(threshold - kSharingFaultConfirmationWindow), now);
 
   /// Re-derives the verdict now.
   ///
@@ -1136,6 +1141,7 @@ class SharingHealthNotifier extends Notifier<SharingHealth> {
         ? null
         : (acked.isBefore(peer) ? acked : peer);
     return switch (reason) {
+      SharingPausedReason.relaysRequireAuth ||
       SharingPausedReason.removalUnmade ||
       SharingPausedReason.removalUnmadeUntold ||
       SharingPausedReason.departureDue ||
@@ -1304,9 +1310,7 @@ final sharingRepairProvider = Provider<SharingRepair>((ref) {
 /// Retries loading the selected circle's encrypted state, then re-reads the
 /// circle list so the verdict follows what the engine now holds. Never throws:
 /// a retry that fails leaves the circle quarantined, and the banner says so.
-final sharingQuarantineRetryProvider = Provider<Future<void> Function()>((
-  ref,
-) {
+final sharingQuarantineRetryProvider = Provider<Future<void> Function()>((ref) {
   return () async {
     final circle = ref.read(selectedCircleProvider);
     if (circle == null) return;
@@ -1347,12 +1351,8 @@ Future<EpochRepairResult?> repairSelectedCircleEpoch(Ref ref) async {
     final result = await ref
         .read(circleServiceProvider)
         .repairCircleEpoch(circle, selfPubkeyHex: selfPubkey);
-    // Awaiting its relays shows as every change awaiting them does, at once:
-    // the user's own action made the hold.
-    if (result is EpochRepairAwaitingRelays) {
-      ref
-          .read(sharingHealthProvider.notifier)
-          .recordDeferredSend(sharingCircleKey(circle), byUser: true);
+    if (result is EpochRepairScheduled) {
+      ref.read(maintenanceSchedulerProvider.notifier).wakeForRepair();
     }
     return result;
   } on Object catch (e) {

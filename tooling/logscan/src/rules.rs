@@ -206,8 +206,11 @@ const DART_FRAME: &str =
 ///
 /// Every field is bounded for the same reason. The crate name is a cargo crate
 /// name (`[A-Za-z][A-Za-z0-9_-]*`, which no `<key>=<value>` print can occupy),
-/// the version is a bare semver triple, and the source must open with a scheme
-/// or a path separator, so `(2001:db8::1)` is not a source.
+/// the version is a semver triple, and the source must open with a scheme
+/// or a path separator, so `(2001:db8::1)` is not a source. The one pre-release
+/// tag admitted after the triple is `-rc.<n>`, `n` of at most three digits: a
+/// release candidate is the only pre-release a pinned dependency of this tree
+/// carries, and no hex run fits the tag.
 ///
 /// What is left inside is the residual, and the README states it in one
 /// sentence rather than pretending it away: a 32–63-hex run or a
@@ -220,11 +223,12 @@ const DART_FRAME: &str =
 ///
 /// Both verbs and shapes are verbatim from the `cargo test`, `cargo clippy` and
 /// `cargo build` transcripts of CI run 35244067610 (the run this exemption was
-/// paid for) and from `fixtures/furniture.rust-test.log`; none is guessed from
-/// cargo's source.
+/// paid for) and from `fixtures/furniture.rust-test.log`, and the pre-release
+/// tag from the `cargo test` transcript of CI run 52710583127; none is guessed
+/// from cargo's source.
 const CARGO_STATUS: &str = concat!(
     r"^\s*(?:Compiling|Checking|Downloaded) ",
-    r"[A-Za-z][A-Za-z0-9_-]* v\d+\.\d+\.\d+",
+    r"[A-Za-z][A-Za-z0-9_-]* v\d+\.\d+\.\d+(?:-rc\.\d{1,3})?",
     r"(?: \((?:[a-z+]+)?(?:/|https://)[^)\s]*\))?$",
 );
 
@@ -1203,6 +1207,7 @@ mod tests {
             "  Downloaded geo-types v0.7.19",
             "   Compiling haven-core v0.1.0 (/home/runner/work/Haven-App/Haven-App/haven-core)",
             "   Compiling evil v0.1.0 (git+https://example.invalid/evil?rev=deadbeef)",
+            "   Compiling openmls v0.10.0-rc.1 (https://github.com/openmls/openmls.git?rev=d8f4c85cd43e8ee62723e4ba1d28ec618dd90562#d8f4c85c)",
         ] {
             assert!(
                 engine.is_cargo_status(furniture),
@@ -1220,6 +1225,13 @@ mod tests {
             "   Compiling 0a1b2c3d4e5f60718293a4b5c6d7e8f9 v1.2.3",
             "   Compiling evil v1.2.3 (2001:db8::1)",
             "   Compiling evil v1.2.3 (fix -33.865143,151.209901)",
+            // The one pre-release tag is `-rc.<n>`: a hex run is neither a
+            // tag nor a release-candidate number.
+            "   Compiling evil v1.2.3-5f3a9c2e1b7d408695a4c3e2f1d0b9a8",
+            "   Compiling evil v1.2.3-rc.5f3a9c2e1b7d408695a4c3e2f1d0b9a8",
+            "   Compiling evil v1.2.3-rc.12345678901234567890123456789012",
+            "   Compiling evil v1.2.3-rc.1.5f3a9c2e1b7d408695a4c3e2f1d0b9a8",
+            "   Compiling evil v1.2.3-deadbeefdeadbeefdeadbeefdeadbeef.1",
         ] {
             assert!(
                 !engine.is_cargo_status(stdout),

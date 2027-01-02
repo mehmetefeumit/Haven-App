@@ -17,6 +17,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_task.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart'
     show Circle, DecryptedLocation;
 import 'package:haven/src/services/geolocator_location_service.dart';
@@ -27,6 +28,8 @@ import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/publish_wake_lock.dart';
 import 'package:haven/src/services/relay_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+import '../helpers/fake_background_sends.dart';
 
 /// One seal as the cycle asked for it.
 class SealCall {
@@ -130,6 +133,7 @@ class FakeCircleManager implements CircleManagerFfi {
       ),
       replayed: const [],
       errored: false,
+      changeNewlyAccepted: false,
     );
   }
 
@@ -238,7 +242,9 @@ class FakeIdentityManager implements NostrIdentityManager {
 
 /// A [NostrRelayService] that records publishes and answers with a scripted
 /// acceptance.
-class FakeNostrRelayService extends Fake implements NostrRelayService {
+class FakeNostrRelayService extends Fake
+    with FakeSendsLatch
+    implements NostrRelayService {
   /// Relays that "accept" every publish. Empty means nothing acked.
   List<String> acceptedBy = const ['wss://relay.example'];
 
@@ -341,12 +347,14 @@ class FakeNostrRelayService extends Fake implements NostrRelayService {
   }
 
   /// What each stored-record drive answers.
-  ResumeOutcomeFfi driveOutcome = const ResumeOutcomeFfi(
-    withdrawn: [],
-    requeued: [],
-    replayed: [],
-    errored: false,
-  );
+  ResumeOutcomeFfi nextDrive = driveOutcome();
+
+  /// What each stored-record drive and leave carry-on was told it may send,
+  /// in order.
+  final List<BackgroundSendsFfi?> backgrounds = [];
+
+  /// The token each seal named, in order.
+  final List<BigInt?> sendsEpochs = [];
 
   /// The foreground word each stored-record drive carried, in order.
   final List<bool> drives = [];
@@ -360,13 +368,15 @@ class FakeNostrRelayService extends Fake implements NostrRelayService {
   @override
   Future<ResumeOutcomeFfi> resume({
     required CircleManagerFfi circle,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
-    drives.add(foreground);
+    backgrounds.add(await background());
+    drives.add(inFront());
     await driveGate?.future;
     final error = driveThrows;
     if (error != null) throw error;
-    return driveOutcome;
+    return nextDrive;
   }
 
   /// What each send answers; unset, a send is accepted unless [acceptedBy]
@@ -379,17 +389,20 @@ class FakeNostrRelayService extends Fake implements NostrRelayService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
-    required bool foreground,
-  }) async => (circle as FakeCircleManager).seal(
-    mlsGroupId: mlsGroupId,
-    latitude: latitude,
-    longitude: longitude,
-    foreground: foreground,
-  );
+    required bool Function() inFront,
+    required BigInt? sendsEpoch,
+  }) async {
+    sendsEpochs.add(sendsEpoch);
+    return (circle as FakeCircleManager).seal(
+      mlsGroupId: mlsGroupId,
+      latitude: latitude,
+      longitude: longitude,
+      foreground: inFront(),
+    );
+  }
 
   @override
   Future<LocationPublishFfi> publishLocation({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
   }) async {
     final location = sealed as FakeSealedLocation;
@@ -414,15 +427,20 @@ class FakeNostrRelayService extends Fake implements NostrRelayService {
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
+    backgrounds.add(await background());
     final groupId = mlsGroupId
         .map((b) => b.toRadixString(16).padLeft(2, '0'))
         .join();
-    leaveCarryOns.add((groupId: groupId, foreground: foreground));
+    leaveCarryOns.add((groupId: groupId, foreground: inFront()));
     await onResumeLeave?.call();
     return leaveOutcomes[groupId] ??
-        const LeaveOutcomeFfi(status: LeaveStatusFfi.notLeaving);
+        const LeaveOutcomeFfi(
+          status: LeaveStatusFfi.notLeaving,
+          changeNewlyAccepted: false,
+        );
   }
 }
 
@@ -667,9 +685,7 @@ int _fixSeq = 0;
 class FakeWakeLockChannel {
   /// Installs the handler for the current test and removes it afterwards.
   FakeWakeLockChannel() {
-    TestDefaultBinaryMessengerBinding
-        .instance
-        .defaultBinaryMessenger
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(PublishWakeLock.channel, (call) async {
           switch (call.method) {
             case 'acquire':
@@ -713,9 +729,7 @@ class FakeWakeLockChannel {
   /// Detaches the handler. Call from `tearDown`; the binding keeps mock
   /// handlers across tests otherwise.
   void detach() {
-    TestDefaultBinaryMessengerBinding
-        .instance
-        .defaultBinaryMessenger
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(PublishWakeLock.channel, null);
   }
 }
@@ -824,6 +838,7 @@ class BackgroundTaskHarness {
     required this.sharing,
     required this.location,
     required this.events,
+    required this.permission,
   });
 
   /// Builds and brings up a handler.
@@ -844,17 +859,19 @@ class BackgroundTaskHarness {
     FakeLocationService? location,
     FakeLocationEventService? events,
     PublishStagger? stagger,
+    FakeSendsPermission? permission,
     String dataDir = 'test-data-dir',
   }) async {
     final theManager = manager ?? FakeCircleManager(circles: circles);
     final theRelay = relay ?? FakeNostrRelayService();
     final theSharing = sharing ?? FakeLocationSharingService();
     final theLocation = location ?? FakeLocationService();
+    final thePermission = permission ?? FakeSendsPermission();
     final theEvents = events ?? FakeLocationEventService();
-    final handler = BackgroundLocationTaskHandler(
-      stagger: stagger ?? PublishStagger.none(),
-    )
+    final theStagger = stagger ?? PublishStagger.none();
+    final handler = BackgroundLocationTaskHandler(stagger: theStagger)
       ..overrideRelayService = theRelay
+      ..overrideSendsPermission = thePermission
       ..overrideLocationSharingService = theSharing
       ..overrideLocationService = theLocation
       ..overrideLocationEventService = theEvents
@@ -886,6 +903,7 @@ class BackgroundTaskHarness {
       sharing: theSharing,
       location: theLocation,
       events: theEvents,
+      permission: thePermission,
     );
   }
 
@@ -895,6 +913,7 @@ class BackgroundTaskHarness {
   final FakeLocationSharingService sharing;
   final FakeLocationService location;
   final FakeLocationEventService events;
+  final FakeSendsPermission permission;
 
   /// Fires the real repeat entry point and waits for the cycle it started.
   ///

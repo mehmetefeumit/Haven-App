@@ -56,6 +56,7 @@ import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/app_in_front.dart';
 import '../mocks/mock_circle_service.dart';
 import '../mocks/mock_relay_service.dart';
 
@@ -99,6 +100,7 @@ List<int> _separationsMs(MockCircleService mock) => <int>[
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  keepAppInFront();
 
   ({ProviderContainer container, MockCircleService mock}) build(
     List<Circle> circles,

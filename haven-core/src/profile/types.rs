@@ -1,13 +1,13 @@
 //! Value types for the public-profile module.
 //!
 //! These types wrap the pinned `nostr` crate's [`Metadata`] and describe the
-//! rows the cache layer ([`crate::circle::storage_profile`]) persists. Nothing
+//! rows the cache layer (`crate::circle::storage_profile`) persists. Nothing
 //! here performs I/O; the storage glue lives outside the module boundary so
 //! `profile/` never imports `crate::circle`.
 
 use std::fmt;
 
-use nostr::Metadata;
+use nostr::prelude::Metadata;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -45,7 +45,7 @@ impl ProfileMetadata {
         Self { inner }
     }
 
-    /// Borrows the underlying [`Metadata`] (e.g. for `EventBuilder::metadata`).
+    /// Borrows the underlying [`Metadata`] (e.g. to serialize the kind-0 content).
     #[must_use]
     pub const fn as_metadata(&self) -> &Metadata {
         &self.inner
@@ -257,7 +257,6 @@ impl fmt::Debug for ProfileEdits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::JsonUtil;
 
     #[test]
     fn profile_metadata_debug_redacts_every_field() {

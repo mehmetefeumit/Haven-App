@@ -172,7 +172,13 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
         // inside `setEnabled`) is already queued on the same channel this
         // re-read travels.
         ref.invalidate(iosIndicatorSentenceProvider);
-        _say(messenger, l10n.locationSettingsDisabledSnack);
+        // A store that refused the write changed nothing: sharing goes on.
+        _say(
+          messenger,
+          ref.read(backgroundSharingProvider)
+              ? l10n.locationSettingsErrorSnack
+              : l10n.locationSettingsDisabledSnack,
+        );
       } else {
         // ENABLE — disclosure gate first, then permission gate. On Android 11+
         // without "Allow all the time" a disclosure shown now carries that
@@ -210,10 +216,12 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
             .read(backgroundSharingProvider.notifier)
             .setEnabled(enabled: true);
         if (!mounted) return;
+        final on = ref.read(backgroundSharingProvider);
 
         // A user already at the current disclosure saw no dialog above, so
         // the step is its own dialog, once sharing is on.
-        if (allTimeStatus.missing &&
+        if (on &&
+            allTimeStatus.missing &&
             !disclosureShownNow &&
             (result is EnsurePermissionsGranted ||
                 result is EnsurePermissionsBatteryOptDenied)) {
@@ -235,28 +243,33 @@ class _LocationSettingsPageState extends ConsumerState<LocationSettingsPage>
               ),
             );
 
+          // The store refused the write: nothing was turned on.
+          case _ when !on:
+            _say(messenger, l10n.locationSettingsErrorSnack);
+
           case EnsurePermissionsBatteryOptDenied():
             _say(messenger, l10n.locationSettingsBatteryOptSnack);
 
           case EnsurePermissionsGranted():
           case null:
             _say(messenger, l10n.locationSettingsEnabledSnack);
-            // Refresh the iOS authorization reading now that the Always
-            // escalation prompt (triggered inside setEnabled) has resolved,
-            // and the indicator reading now that `arm()` has run: enabling is
-            // what creates (or, under a confirmed Always, declines to create)
-            // the session that puts the blue bar on screen. Both drive
-            // build(); invalidating re-reads the native state. No-ops on
-            // non-iOS (the providers report always / not held there).
-            ref
-              ..invalidate(iosLocationPermissionProvider)
-              ..invalidate(iosIndicatorSentenceProvider);
         }
 
+        // Refresh the iOS authorization reading now that the Always
+        // escalation prompt (triggered inside setEnabled) has resolved, and
+        // the indicator reading now that `arm()` has run: enabling is what
+        // creates (or, under a confirmed Always, declines to create) the
+        // session that puts the blue bar on screen. Both drive build();
+        // invalidating re-reads the native state. No-ops on non-iOS (the
+        // providers report always / not held there).
+        //
         // Every enable path re-probes the battery-optimization exemption, so
         // re-read the verdict `setEnabled` just persisted. The standing
         // advisory below then appears (or clears) without leaving the page.
-        ref.invalidate(batteryOptimizationDeniedProvider);
+        ref
+          ..invalidate(iosLocationPermissionProvider)
+          ..invalidate(iosIndicatorSentenceProvider)
+          ..invalidate(batteryOptimizationDeniedProvider);
       }
     } on Object catch (e) {
       debugPrint('[LocationSettings] ${e.runtimeType}');

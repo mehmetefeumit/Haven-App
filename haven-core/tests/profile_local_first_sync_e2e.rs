@@ -35,7 +35,9 @@
 //! gate and releases it explicitly.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -48,18 +50,17 @@ use haven_core::profile::{
     set_blossom_server_for_test, set_profile_relays_for_test, uncovered, CachedProfile,
     PendingEdits, ProfileMetadata, ProfileState, PROFILE_SYNC_BACKOFF_SECS,
 };
+use haven_core::relay::dial_witness::DialWatch;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
-use haven_core::relay::{allow_ws_loopback_for_test, normalize_relay_url, RelayManager};
+use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
-use nostr::prelude::ToBech32 as _;
-use nostr::util::BoxedFuture;
-use nostr::{
-    Event, EventBuilder, Filter, JsonUtil as _, Keys, Kind, Metadata, PublicKey, RelayUrl,
-    Timestamp,
+use nostr::prelude::{
+    Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, Metadata, PublicKey, RelayUrl,
+    Timestamp, ToBech32 as _,
 };
-use nostr_relay_builder::builder::RelayBuilder;
-use nostr_relay_builder::prelude::{PolicyResult, QueryPolicy, WritePolicy};
-use nostr_relay_builder::LocalRelay;
+use nostr_sdk::local_relay::{
+    LocalRelay, QueryPolicy, QueryPolicyResult, WritePolicy, WritePolicyResult,
+};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
 
@@ -184,7 +185,7 @@ impl WritePolicy for LedgerWritePolicy {
         &'a self,
         event: &'a Event,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
         Box::pin(async move {
             let author = event.pubkey.to_hex();
             // Both locks are released before the await below — a std guard held
@@ -212,7 +213,7 @@ impl WritePolicy for LedgerWritePolicy {
                     }
                 }
             }
-            PolicyResult::Accept
+            WritePolicyResult::Accept
         })
     }
 }
@@ -228,9 +229,9 @@ struct LedgerQueryPolicy {
 impl QueryPolicy for LedgerQueryPolicy {
     fn admit_query<'a>(
         &'a self,
-        query: &'a Filter,
+        query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
         if let Some(authors) = &query.authors {
             let mut queried = self
                 .ledger
@@ -241,7 +242,7 @@ impl QueryPolicy for LedgerQueryPolicy {
                 *queried.entry(author.to_hex()).or_default() += 1;
             }
         }
-        Box::pin(async { PolicyResult::Accept })
+        Box::pin(async { QueryPolicyResult::Accept })
     }
 }
 
@@ -249,9 +250,11 @@ impl QueryPolicy for LedgerQueryPolicy {
 // The shared hermetic profile plane
 // ===========================================================================
 
-/// The in-process profile relay pool for this binary.
+/// The in-process profile relay pool for this binary, and every relay dial the
+/// binary makes.
 struct ProfilePlane {
     ledger: Arc<EventLedger>,
+    watch: DialWatch,
 }
 
 static PLANE: std::sync::OnceLock<ProfilePlane> = std::sync::OnceLock::new();
@@ -263,7 +266,9 @@ static PLANE: std::sync::OnceLock<ProfilePlane> = std::sync::OnceLock::new();
 /// would stop serving the moment that test finished.
 fn plane() -> &'static ProfilePlane {
     PLANE.get_or_init(|| {
-        let _ = allow_ws_loopback_for_test();
+        let Ok(watch) = DialWatch::arm() else {
+            panic!("this binary's only watch");
+        };
         let ledger = Arc::new(EventLedger::default());
         let ledger_for_relays = Arc::clone(&ledger);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -277,15 +282,14 @@ fn plane() -> &'static ProfilePlane {
                 let relays = runtime.block_on(async {
                     let mut started = Vec::with_capacity(POOL_SIZE);
                     for _ in 0..POOL_SIZE {
-                        let relay = LocalRelay::new(
-                            RelayBuilder::default()
-                                .write_policy(LedgerWritePolicy {
-                                    ledger: Arc::clone(&ledger_for_relays),
-                                })
-                                .query_policy(LedgerQueryPolicy {
-                                    ledger: Arc::clone(&ledger_for_relays),
-                                }),
-                        );
+                        let relay = LocalRelay::builder()
+                            .write_policy(LedgerWritePolicy {
+                                ledger: Arc::clone(&ledger_for_relays),
+                            })
+                            .query_policy(LedgerQueryPolicy {
+                                ledger: Arc::clone(&ledger_for_relays),
+                            })
+                            .build();
                         relay.run().await.expect("local relay runs");
                         let url = relay.url().await.to_string();
                         started.push((relay, url));
@@ -302,25 +306,80 @@ fn plane() -> &'static ProfilePlane {
             })
             .expect("spawn the relay thread");
 
-        let urls: Vec<String> = rx
-            .recv()
-            .expect("the relays started")
-            .iter()
-            .filter_map(|url| normalize_relay_url(url))
-            .collect();
+        let urls = rx.recv().expect("the relays started");
+        set_profile_relays_for_test(urls).expect("install the pool override once per process");
+        let _ = allow_ws_loopback_for_test();
         assert_eq!(
-            urls.len(),
+            profile_relay_pool_default().len(),
             POOL_SIZE,
             "every loopback relay URL must normalize, or the pool underflows",
         );
-        set_profile_relays_for_test(urls).expect("install the pool override once per process");
-        ProfilePlane { ledger }
+        ProfilePlane { ledger, watch }
     })
 }
 
-/// A fresh identity plus its own manager, sharing the hermetic pool.
-fn account() -> (TempDir, CircleManager, Keys, String) {
-    let dir = TempDir::new().expect("temp dir");
+/// The ordinal of the first dial that left this machine: never its URL, which
+/// names a relay (Security Rule 15).
+fn first_dial_off_loopback(dials: &[String]) -> Option<usize> {
+    dials.iter().position(|dial| {
+        !RelayUrl::parse(dial).is_ok_and(|url| {
+            url.host()
+                .is_some_and(|host| host.to_string() == "127.0.0.1")
+        })
+    })
+}
+
+/// An account's directory. Every test holds its account's to its end, and no
+/// test passes having dialled anything but loopback: a sync that reached the
+/// curated pool would publish a test identity's profile on public relays.
+struct Home {
+    dir: TempDir,
+    /// Whether the test's syncs ask any relay.
+    dials: bool,
+}
+
+impl Home {
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        // A second panic would abort the binary and hide the first.
+        if std::thread::panicking() {
+            return;
+        }
+        let dials = plane().watch.dials();
+        assert!(
+            !self.dials || !dials.is_empty(),
+            "premise: the test's syncs dialled a relay",
+        );
+        assert_eq!(
+            first_dial_off_loopback(&dials),
+            None,
+            "a dial, named by its ordinal, left the loopback",
+        );
+    }
+}
+
+/// A fresh identity plus its own manager, sharing the hermetic pool: the one
+/// way this binary makes an account, so none syncs against the curated pool.
+fn account() -> (Home, CircleManager, Keys, String) {
+    account_that(true)
+}
+
+/// As [`account`], for a test whose syncs must ask no relay.
+fn account_that_asks_no_relay() -> (Home, CircleManager, Keys, String) {
+    account_that(false)
+}
+
+fn account_that(dials: bool) -> (Home, CircleManager, Keys, String) {
+    let _ = plane();
+    let dir = Home {
+        dir: TempDir::new().expect("temp dir"),
+        dials,
+    };
     let keys = Keys::generate();
     let manager = CircleManager::new_unencrypted(dir.path(), &keys).expect("manager opens");
     let own_hex = keys.public_key().to_hex();
@@ -368,7 +427,7 @@ async fn sync(manager: &CircleManager, keys: &Keys, now: i64) -> ProfileSyncRepo
 fn signed(keys: &Keys, content: &str, at: u64) -> Event {
     EventBuilder::new(Kind::Metadata, content)
         .custom_created_at(Timestamp::from_secs(at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -515,7 +574,7 @@ async fn publish_photo(
 /// An account whose first pass was taken by the three plane relays and refused
 /// by one [`ScriptedRelay`] of its own: that relay is owed the event.
 struct Scene {
-    _dir: TempDir,
+    _dir: Home,
     manager: CircleManager,
     keys: Keys,
     own_hex: String,
@@ -839,9 +898,8 @@ async fn a_partial_ack_stays_pending_and_owes_only_the_relay_that_missed_it() {
     assert_eq!(debt.covered.len(), POOL_SIZE);
     let owed = uncovered(&pool, &debt.covered);
     assert_eq!(owed.len(), 1);
-    assert_eq!(
-        RelayUrl::parse(&owed[0]).expect("owed url"),
-        RelayUrl::parse(&dead).expect("dead url"),
+    assert!(
+        RelayUrl::parse(&owed[0]).expect("owed url") == RelayUrl::parse(&dead).expect("dead url"),
         "the dead relay is the only one still owed",
     );
 
@@ -877,7 +935,7 @@ async fn a_partial_ack_stays_pending_and_owes_only_the_relay_that_missed_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_underflowed_pool_publishes_nothing_and_paces_the_retry() {
     let plane = plane();
-    let (_dir, manager, keys, own_hex) = account();
+    let (_dir, manager, keys, own_hex) = account_that_asks_no_relay();
 
     manager
         .stage_own_profile_edits(&own_hex, &name_edit("Fail Closed"), NOW)
@@ -1307,7 +1365,7 @@ async fn a_second_timestamp_refusal_does_not_resign_again() {
 
     // A relay that refuses everything as too old is hostile or broken: it may
     // cost the healthy relays one fresh event, never one per pass.
-    let offered: Arc<Mutex<Vec<nostr::EventId>>> = Arc::default();
+    let offered: Arc<Mutex<Vec<nostr::prelude::EventId>>> = Arc::default();
     let log = Arc::clone(&offered);
     sc.relay.on_publish(move |event| {
         log.lock()
@@ -1676,7 +1734,7 @@ async fn a_photo_the_first_server_refuses_is_published_from_the_next_one() {
 async fn photo_owed(
     seed: u8,
     hits: usize,
-) -> (TempDir, CircleManager, Keys, String, Photo, mockito::Mock) {
+) -> (Home, CircleManager, Keys, String, Photo, mockito::Mock) {
     let (dir, manager, keys, own_hex) = account();
     let photo = photo(seed).await;
     let down = upload_mock(&photo, 500, hits).await;
@@ -1762,7 +1820,7 @@ async fn photo_owed_and_a_relay_missed_it(
     seed: u8,
     hits: usize,
 ) -> (
-    TempDir,
+    Home,
     CircleManager,
     Keys,
     String,
@@ -2190,7 +2248,7 @@ async fn a_slow_sync_dates_its_backoff_from_when_it_ends() {
 
 /// An in-process relay that stores what it is sent and serves it back.
 async fn storing_relay() -> (LocalRelay, String) {
-    let relay = LocalRelay::new(RelayBuilder::default());
+    let relay = LocalRelay::new();
     relay.run().await.expect("local relay runs");
     let url = relay.url().await.to_string();
     (relay, url)

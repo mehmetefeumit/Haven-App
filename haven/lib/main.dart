@@ -33,6 +33,7 @@ import 'package:haven/src/services/foreground_liveness_probe.dart';
 import 'package:haven/src/services/identity_secure_storage.dart';
 import 'package:haven/src/services/image_cache_guard.dart';
 import 'package:haven/src/services/ios_background_catchup.dart';
+import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/services/nostr_circle_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/pending_mls_wipe_service.dart';
@@ -281,6 +282,9 @@ Future<void> main() async {
       channelDescription: l10n.fgsChannelDescription,
     );
   }
+
+  // Before any background drive: iOS ends a background window through it.
+  registerIosBackgroundSendsEndHandler(container.read(relayServiceProvider));
 
   // M7-D: Register the iOS background catch-up channel handler.
   // Must run after the ProviderContainer is created (the handler reads

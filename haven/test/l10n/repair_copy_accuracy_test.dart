@@ -12,9 +12,11 @@
 //      before. See `haven-core/src/circle/rotation.rs`.
 //   2. The Repair hint may not name the circle's creator, nor any role: any
 //      member can run the repair.
-//   3. The success string may not say sharing is working again. The repair is
-//      published here; every other member applies it when they next RECEIVE
-//      it, which can be minutes away and longer if a phone is asleep.
+//   3. The answer to a repair may not say sharing is working again. At the tap
+//      it is only scheduled (`CircleManager::repair_epoch_rotation`); every
+//      other member applies it when they next RECEIVE it, which can be minutes
+//      away and longer if a phone is asleep. The English may not say it was
+//      sent either.
 //   4. The halted circle's body may not invite a retry: no retry helps it.
 //   5. The Repair hint keeps its modal "may": several checks decline the key
 //      step silently, so a flat promise would be wrong most of the time.
@@ -25,6 +27,7 @@
 @TestOn('vm')
 library;
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/l10n/app_localizations.dart';
 
@@ -44,7 +47,7 @@ class _Forbidden {
   /// Words naming the circle's creator. Forbidden in the Repair hint.
   final List<String> creator;
 
-  /// Words claiming sharing is working again. Forbidden in the success string.
+  /// Words claiming sharing is working again. Forbidden in the repair answer.
   final List<String> restored;
 
   /// Words inviting another attempt. Forbidden in the terminal string.
@@ -220,7 +223,7 @@ const _forbidden = <String, _Forbidden>{
 /// Every string this guard covers, for one locale.
 List<(String, String)> _repairStrings(AppLocalizations l) => [
   ('sharingHealthRepairAction', l.sharingHealthRepairAction),
-  ('sharingHealthRepairSent', l.sharingHealthRepairSent),
+  ('sharingHealthRepairScheduled', l.sharingHealthRepairScheduled),
   ('sharingHealthBodyUnrecoverable', l.sharingHealthBodyUnrecoverable),
   ('sharingHealthRepairNothingToDo', l.sharingHealthRepairNothingToDo),
   ('sharingHealthRepairHintAnyMember', l.sharingHealthRepairHintAnyMember),
@@ -236,7 +239,10 @@ const _terminalCopy = ['sharingHealthBodyUnrecoverable'];
 /// The forbidden terms [value] contains, given the [terms] that apply to it.
 List<String> violations(String value, List<String> terms) {
   final haystack = value.toLowerCase();
-  return [for (final t in terms) if (haystack.contains(t.toLowerCase())) t];
+  return [
+    for (final t in terms)
+      if (haystack.contains(t.toLowerCase())) t,
+  ];
 }
 
 void main() {
@@ -291,11 +297,11 @@ void main() {
 
       test('does not claim sharing is working again', () {
         expect(
-          violations(l.sharingHealthRepairSent, forbidden.restored),
+          violations(l.sharingHealthRepairScheduled, forbidden.restored),
           isEmpty,
           reason:
               '$code: the others only apply the repair when they next RECEIVE '
-              'it — "${l.sharingHealthRepairSent}"',
+              'it — "${l.sharingHealthRepairScheduled}"',
         );
       });
 
@@ -328,6 +334,16 @@ void main() {
       });
     });
   }
+
+  test('the English repair answer does not say the repair was sent', () {
+    // Nothing leaves the phone at the tap: MDK makes the repair in a later
+    // pass. English only: the translations still carry the older sentence.
+    final sent = RegExp(r'\b(sent|made|done)\b', caseSensitive: false);
+    final l = lookupAppLocalizations(const Locale('en'));
+    expect(l.sharingHealthRepairScheduled, isNot(matches(sent)));
+    expect(l.sharingHealthRepairScheduled, startsWith('Haven will repair'));
+    expect('Repair sent. The others will catch up', matches(sent));
+  });
 
   test('the scanner actually catches a violation', () {
     // Anti-vacuity: without this, an empty term list or a broken `contains`

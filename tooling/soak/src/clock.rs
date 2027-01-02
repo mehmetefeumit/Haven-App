@@ -18,10 +18,22 @@
 //! `check_soak_clock_partition.sh` fails the build on; the type system is the
 //! first half of that guard and the grep is the second.
 //!
-//! Neither type renders its value: an absolute instant is an identifier
+//! A third thing is not an instant but a source of them: [`DeviceClocks`], the
+//! clocks one device's SESSION is opened on. It is real time plus an offset a
+//! scenario may only move forward, the same one for the wall, the uptime and
+//! MDK's convergence clock. The policy offset and the session offset are two
+//! fields a device keeps apart; neither is ever derived from the other.
+//!
+//! Neither instant type renders its value: an absolute instant is an identifier
 //! (Rule 15). Offsets from the run origin are what the timeline carries.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use haven_core::test_seams::{
+    ConvergenceClock, ConvergenceTime, MonotonicClock, SystemWallClock, Timestamp, WallClock,
+};
 
 /// A real, un-offset instant in Unix seconds: the only clock a cursor, anchor
 /// or processor window may ever see.
@@ -100,6 +112,81 @@ impl PolicyNow {
 impl fmt::Debug for PolicyNow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PolicyNow(..)")
+    }
+}
+
+/// The three clocks one device's session runs on, as one: real time plus the
+/// offset [`Self::step`] has added.
+///
+/// Never frozen and never set back: between steps it runs as the machine does,
+/// so nothing decided on it waits for a step, and a session reopened on it
+/// reads no clock fault. One per device, kept across a rig restart — a
+/// process that dies does not turn the phone's clock back.
+pub struct DeviceClocks {
+    started: Instant,
+    started_ms: u64,
+    ahead_ms: AtomicU64,
+}
+
+impl DeviceClocks {
+    /// Clocks that read real time.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            started_ms: SystemWallClock.now_ms(),
+            ahead_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Moves the wall, the uptime and the convergence clock `by` further ahead
+    /// of real time, together: the only way any of them is ever stepped.
+    pub fn step(&self, by: Duration) {
+        let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+        self.ahead_ms.fetch_add(by, Ordering::SeqCst);
+    }
+
+    fn ahead_ms(&self) -> u64 {
+        self.ahead_ms.load(Ordering::SeqCst)
+    }
+}
+
+impl Default for DeviceClocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// Presence-only, for the same reason as `WallNow`.
+impl fmt::Debug for DeviceClocks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DeviceClocks(..)")
+    }
+}
+
+impl WallClock for DeviceClocks {
+    fn now(&self) -> Timestamp {
+        Timestamp(WallClock::now_ms(self) / 1_000)
+    }
+
+    fn now_ms(&self) -> u64 {
+        SystemWallClock.now_ms().saturating_add(self.ahead_ms())
+    }
+}
+
+impl MonotonicClock for DeviceClocks {
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed() + Duration::from_millis(self.ahead_ms())
+    }
+}
+
+impl ConvergenceClock for DeviceClocks {
+    fn now(&self) -> ConvergenceTime {
+        let monotonic_ms = u64::try_from(self.elapsed().as_millis()).unwrap_or(u64::MAX);
+        ConvergenceTime {
+            monotonic_ms,
+            wall_ms: self.started_ms.saturating_add(monotonic_ms),
+        }
     }
 }
 
@@ -186,6 +273,33 @@ mod tests {
         assert!(wall.contains("WallNow"), "{wall}");
         assert!(!policy.contains("1337424242"), "{policy}");
         assert!(policy.contains("PolicyNow"), "{policy}");
+    }
+
+    #[test]
+    fn one_step_moves_all_three_session_clocks_by_the_same_amount() {
+        const STEP: Duration = Duration::from_hours(24);
+        let clocks = DeviceClocks::new();
+        let read = || {
+            (
+                WallClock::now_ms(&clocks),
+                clocks.elapsed(),
+                ConvergenceClock::now(&clocks),
+            )
+        };
+        let (wall, uptime, convergence) = read();
+        clocks.step(STEP);
+        let (wall_after, uptime_after, convergence_after) = read();
+        let step_ms = u64::try_from(STEP.as_millis()).expect("a day");
+        // At least the step, whatever real time passed between the two reads.
+        assert!(wall_after - wall >= step_ms);
+        assert!(uptime_after.checked_sub(uptime).expect("forward") >= STEP);
+        assert!(convergence_after.monotonic_ms - convergence.monotonic_ms >= step_ms);
+        assert!(convergence_after.wall_ms - convergence.wall_ms >= step_ms);
+        assert!(
+            WallClock::now(&clocks).0 >= wall_after / 1_000,
+            "the seconds reading is the same clock"
+        );
+        assert_eq!(format!("{clocks:?}"), "DeviceClocks(..)");
     }
 
     #[test]

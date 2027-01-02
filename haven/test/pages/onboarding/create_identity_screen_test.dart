@@ -15,6 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/pages/onboarding/create_identity_screen.dart';
 import 'package:haven/src/pages/onboarding/import_nsec_screen.dart';
@@ -26,8 +27,9 @@ import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/storage_reset_notice_provider.dart';
 import 'package:haven/src/rust/api.dart'
-    show NostrIdentityManager, PublicIdentity;
+    show DeviceClockComplaintFfi, NostrIdentityManager, PublicIdentity;
 import 'package:haven/src/services/android_background_location.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_service.dart';
 import 'package:haven/src/services/maintenance_service.dart';
@@ -250,7 +252,8 @@ void main() {
       expect(
         service.setDisplayNameCalls,
         isEmpty,
-        reason: 'the own profile row is the save: a name held only on this '
+        reason:
+            'the own profile row is the save: a name held only on this '
             'device is one no relay gets',
       );
       expect(
@@ -452,7 +455,9 @@ void main() {
     });
   });
 
-  testWidgets('an edited name is what gets saved and published', (tester) async {
+  testWidgets('an edited name is what gets saved and published', (
+    tester,
+  ) async {
     final profile = MockProfileService();
 
     await pumpLocalized(
@@ -565,35 +570,34 @@ void main() {
     },
   );
 
-  testWidgets(
-    'resume with an existing chosen name preserves it (no clobber)',
-    (tester) async {
-      final service = _RecordingIdentityService(
-        hasIdentityValue: true,
-        existingDisplayName: 'Alice',
-      );
-      final profile = MockProfileService();
+  testWidgets('resume with an existing chosen name preserves it (no clobber)', (
+    tester,
+  ) async {
+    final service = _RecordingIdentityService(
+      hasIdentityValue: true,
+      existingDisplayName: 'Alice',
+    );
+    final profile = MockProfileService();
 
-      await pumpLocalized(
-        tester,
-        const CreateIdentityScreen(),
-        overrides: buildOverrides(service: service, profileService: profile),
-        settle: false,
-      );
-      // Let initState's async restore replace the random pre-fill with "Alice".
-      await tester.pump();
-      await tester.pump();
-      expect(prefilledName(tester), 'Alice');
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(service: service, profileService: profile),
+      settle: false,
+    );
+    // Let initState's async restore replace the random pre-fill with "Alice".
+    await tester.pump();
+    await tester.pump();
+    expect(prefilledName(tester), 'Alice');
 
     await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
     await pumpFrames(tester);
     await tester.tap(find.byKey(WidgetKeys.locationDisclosureAgree));
     await pumpFrames(tester);
 
-      // The existing name is saved as-is — not overwritten by a fresh random.
-      expect(_savedNames(profile), ['Alice']);
-    },
-  );
+    // The existing name is saved as-is — not overwritten by a fresh random.
+    expect(_savedNames(profile), ['Alice']);
+  });
 
   testWidgets(
     'resume after the name was saved restores the one the profile row holds',
@@ -811,6 +815,135 @@ void main() {
       logs.restore();
     },
   );
+
+  for (final onList in [false, true]) {
+    testWidgets('a relay refusing the ${onList ? 'relay lists' : 'KeyPackage'} '
+        'over the clock names the clock, and a later failure without it does '
+        'not', (tester) async {
+      final maintenance = _FakeMaintenance(MockRelayPreferencesService());
+      if (onList) {
+        maintenance.lists = const RelayListMaintenanceResult(
+          inbox: _refusedList,
+          keyPackage: _refusedList,
+        );
+      } else {
+        maintenance.kpAnswers.add(
+          () async => const KeyPackageMaintenanceFailed(
+            KeyPackageFailureKind.publishNotAcked,
+            clockRejected: DeviceClockComplaintFfi.ahead,
+          ),
+        );
+      }
+      await pumpLocalized(
+        tester,
+        const CreateIdentityScreen(),
+        overrides: buildOverrides(
+          service: _RecordingIdentityService(),
+          maintenance: maintenance,
+        ),
+        settle: false,
+      );
+      await tester.pump();
+      final clockError = lookupAppLocalizations(
+        const Locale('en'),
+      ).onboardingFinishSetupClockError;
+
+      await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+      await pumpFrames(tester);
+      expect(find.text(clockError), findsOneWidget);
+      expect(find.text(setupError), findsNothing);
+      expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsNothing);
+
+      maintenance
+        ..lists = relayListsCurrent
+        ..kpAnswers.add(
+          () async => const KeyPackageMaintenanceFailed(
+            KeyPackageFailureKind.publishNotAcked,
+          ),
+        );
+      await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+      await pumpFrames(tester);
+      expect(find.text(setupError), findsOneWidget);
+      expect(find.text(clockError), findsNothing);
+    });
+  }
+
+  testWidgets('leaving the app during "Finishing setup" shows no failure; the '
+      'return publishes again and enters', (tester) async {
+    final binding = tester.binding;
+    addTearDown(
+      () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+    );
+    final maintenance = _FakeMaintenance(MockRelayPreferencesService());
+    final answer = Completer<KeyPackageMaintenanceOutcome>();
+    maintenance.kpAnswers.add(() => answer.future);
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(
+        service: _RecordingIdentityService(),
+        maintenance: maintenance,
+      ),
+      settle: false,
+    );
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+    await pumpFrames(tester);
+    expect(maintenance.calls, ['relayList', 'kp'], reason: 'premise');
+
+    for (final state in const [
+      AppLifecycleState.inactive,
+      AppLifecycleState.hidden,
+      AppLifecycleState.paused,
+    ]) {
+      binding.handleAppLifecycleStateChanged(state);
+    }
+    answer.complete(const KeyPackageMaintenanceAwaitingForeground());
+    await tester.pump(const Duration(minutes: 5));
+    for (final state in const [
+      AppLifecycleState.hidden,
+      AppLifecycleState.inactive,
+    ]) {
+      binding.handleAppLifecycleStateChanged(state);
+    }
+    await pumpFrames(tester);
+    expect(find.text('Retry'), findsNothing);
+    expect(find.text(setupError), findsNothing);
+    expect(
+      maintenance.calls,
+      hasLength(2),
+      reason: 'nothing is published while the app is away',
+    );
+
+    binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await pumpFrames(tester);
+    expect(maintenance.calls, ['relayList', 'kp', 'relayList', 'kp']);
+    expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsOneWidget);
+  });
+
+  testWidgets('away at the relay lists and back by the KeyPackage shows no '
+      'failure, and the setup completes', (tester) async {
+    final maintenance = _FakeMaintenance(MockRelayPreferencesService())
+      ..listAnswers.add(_waitedLists);
+    await pumpLocalized(
+      tester,
+      const CreateIdentityScreen(),
+      overrides: buildOverrides(
+        service: _RecordingIdentityService(),
+        maintenance: maintenance,
+      ),
+      settle: false,
+    );
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.tap(find.byKey(WidgetKeys.createIdentityCta));
+    await pumpFrames(tester);
+
+    expect(maintenance.calls, ['relayList', 'kp', 'relayList', 'kp']);
+    expect(find.text(setupError), findsNothing);
+    expect(find.byKey(WidgetKeys.locationDisclosureAgree), findsOneWidget);
+  });
 
   testWidgets(
     'a proven failure shows the error at once, not after the full wait',
@@ -2170,10 +2303,7 @@ class _MissingAllTime implements AndroidBackgroundLocation {
 
 /// A KeyPackage tick an own relay acknowledged: this device's current
 /// package is served.
-const _published = KeyPackageMaintenancePublished(
-  relaysAcked: 1,
-  isFreshSlotMinted: true,
-);
+const _published = KeyPackageMaintenancePublished(relaysAcked: 1);
 
 /// A [MaintenanceService] whose two publishing tasks are recorded and
 /// scripted, so the publisher onboarding waits on runs without the bridge.
@@ -2205,7 +2335,8 @@ class _FakeMaintenance extends MaintenanceService {
 
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
-    required bool foreground,
+    required bool Function() inFront,
+    BackgroundSendsRead? background,
   }) async {
     calls.add('relayList');
     seededAtFirstPublish ??= _prefs.didSeed;
@@ -2217,11 +2348,19 @@ class _FakeMaintenance extends MaintenanceService {
         keyPackage: _heldList,
       );
     }
-    return relayListsCurrent;
+    return listAnswers.isEmpty ? lists : listAnswers.removeAt(0);
   }
 
+  /// What successive relay-list steps answer; [lists] once these run out.
+  final List<RelayListMaintenanceResult> listAnswers = [];
+
+  /// What the relay-list step answers.
+  RelayListMaintenanceResult lists = relayListsCurrent;
+
   @override
-  Future<KeyPackageMaintenanceOutcome> maintainKeyPackage() async {
+  Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
+    required bool foreground,
+  }) async {
     calls.add('kp');
     seededAtFirstPublish ??= _prefs.didSeed;
     if (held()) {
@@ -2233,6 +2372,24 @@ class _FakeMaintenance extends MaintenanceService {
     return kpAnswers.removeAt(0)();
   }
 }
+
+/// A list no relay took, each blaming this phone's clock.
+const _refusedList = RelayListCategoryResult(
+  action: RelayListMaintenanceAction.unacknowledged,
+  ownConfirmed: false,
+  respondersProbed: 1,
+  clockRejected: DeviceClockComplaintFfi.ahead,
+);
+
+const _waitedList = RelayListCategoryResult(
+  action: RelayListMaintenanceAction.awaitingForeground,
+  ownConfirmed: false,
+);
+
+const _waitedLists = RelayListMaintenanceResult(
+  inbox: _waitedList,
+  keyPackage: _waitedList,
+);
 
 const _heldList = RelayListCategoryResult(
   action: RelayListMaintenanceAction.awaitingResetAcknowledgement,

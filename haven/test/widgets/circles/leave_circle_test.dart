@@ -23,10 +23,12 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
+import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/widgets/circles/circles_bottom_sheet.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import '../../mocks/background_task_fakes.dart' show FakeLocationSharingService;
 import '../../mocks/mock_circle_service.dart';
 
 final _testIdentity = Identity(
@@ -53,6 +55,7 @@ Widget _buildTestWidget({
   required Circle selectedCircle,
   SharingHealthNotifier Function()? health,
   _RecordingScheduler? scheduler,
+  LocationSharingService? sharing,
 }) {
   return ProviderScope(
     overrides: [
@@ -61,6 +64,8 @@ Widget _buildTestWidget({
         () => scheduler ?? _RecordingScheduler(),
       ),
       circleServiceProvider.overrideWithValue(mockService),
+      if (sharing != null)
+        locationSharingServiceProvider.overrideWithValue(sharing),
       selectedCircleProvider.overrideWith((ref) => selectedCircle),
       identityProvider.overrideWith((_) async => _testIdentity),
       // Stub out location fetching — it reaches into Rust FFI which is
@@ -181,8 +186,8 @@ void main() {
       expect(find.text('Left circle successfully'), findsOneWidget);
     });
 
-    testWidgets("leaving a disbanded circle deletes only this device's copy: "
-        'no leave is sent, and it is left at once', (tester) async {
+    testWidgets('leaving a disbanded circle is the same one leave, which the '
+        'core ends at once', (tester) async {
       setTallViewport(tester);
       final disbanded = TestCircleFactory.createCircle(
         displayName: 'Family',
@@ -199,13 +204,7 @@ void main() {
       await tester.tap(find.text('Leave'));
       await tester.pumpAndSettle();
 
-      expect(service.leaveDisbandedCalledWith, [disbanded.mlsGroupId]);
-      expect(
-        service.methodCalls,
-        isNot(contains('leaveCircle')),
-        reason: 'no member receives anything for a disbanded circle, so no '
-            'leave proposal is staged or sent',
-      );
+      expect(service.leaveCircleCalledWith, [disbanded.mlsGroupId]);
       expect(find.text('Left circle successfully'), findsOneWidget);
     });
 
@@ -228,13 +227,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(service.methodCalls, contains('leaveCircle'));
-      expect(service.leaveDisbandedCalledWith, isEmpty);
       expect(find.text('Left circle successfully'), findsOneWidget);
     });
 
     testWidgets('a leave still being carried on says neither "left" nor an '
-        'error, records the deferred-send cause and arms its follow-up',
-        (tester) async {
+        'error, records the deferred-send cause and arms its follow-up', (
+      tester,
+    ) async {
       setTallViewport(tester);
       final health = _RecordingHealth();
       final scheduler = _RecordingScheduler();
@@ -313,8 +312,59 @@ void main() {
       );
     });
 
-    testWidgets('a leave a carry-on ended closes the open circle sheet',
-        (tester) async {
+    for (final (press, dismissed, state) in const [
+      ('a press', false, CircleEngineState.live),
+      ('a press whose sheet is dismissed', true, CircleEngineState.live),
+      ('a press on an ended circle', false, CircleEngineState.disbanded),
+    ]) {
+      testWidgets('$press forgets the circle left once: its positions, its '
+          'selection, its row', (tester) async {
+        setTallViewport(tester);
+        final circle = TestCircleFactory.createCircle(
+          displayName: 'Family',
+          engineState: state,
+          members: testCircle.members,
+        );
+        final service = MockCircleService(circles: [circle]);
+        if (dismissed) service.leaveCircleGate = Completer<void>();
+        final sharing = FakeLocationSharingService();
+        await tester.pumpWidget(
+          _buildTestWidget(
+            mockService: service,
+            selectedCircle: circle,
+            sharing: sharing,
+          ),
+        );
+        await tester.pumpAndSettle();
+        final container = ProviderScope.containerOf(
+          tester.element(find.byType(CirclesBottomSheet)),
+        );
+        container.read(selectedCircleIdProvider.notifier).state =
+            circle.mlsGroupId;
+        await openLeaveCircleDialog(tester);
+        int listReads() =>
+            service.methodCalls.where((c) => c == 'getVisibleCircles').length;
+        final before = listReads();
+
+        await tester.tap(find.text('Leave'));
+        if (dismissed) {
+          await tester.pump();
+          tester.state<NavigatorState>(find.byType(Navigator)).pop();
+          await tester.pumpAndSettle();
+          expect(sharing.removed, isEmpty, reason: 'premise: not answered yet');
+          service.leaveCircleGate!.complete();
+        }
+        await tester.pumpAndSettle();
+
+        expect(sharing.removed, [circle.mlsGroupId]);
+        expect(container.read(selectedCircleIdProvider), isNull);
+        expect(listReads(), before + 1);
+      });
+    }
+
+    testWidgets('a leave a carry-on ended closes the open circle sheet', (
+      tester,
+    ) async {
       setTallViewport(tester);
       await tester.pumpWidget(
         _buildTestWidget(mockService: mockService, selectedCircle: testCircle),
@@ -340,7 +390,8 @@ void main() {
       expect(
         tester.takeAnnouncements().map((a) => a.message),
         ['Left circle successfully'],
-        reason: 'a screen-reader user is not told the sheet closed because '
+        reason:
+            'a screen-reader user is not told the sheet closed because '
             'the leave ended',
       );
     });
@@ -568,8 +619,9 @@ void main() {
       );
     });
 
-    testWidgets('while this device is leaving, Leave is disabled and says so',
-        (tester) async {
+    testWidgets('while this device is leaving, Leave is disabled and says so', (
+      tester,
+    ) async {
       setTallViewport(tester);
       final circle = circleWith(selfAdmin: false, withOthers: true);
       await tester.pumpWidget(
@@ -599,8 +651,9 @@ void main() {
       expect(tester.widget<OutlinedButton>(button).onPressed, isNull);
     });
 
-    testWidgets("another circle's leave leaves this circle's Leave enabled",
-        (tester) async {
+    testWidgets("another circle's leave leaves this circle's Leave enabled", (
+      tester,
+    ) async {
       setTallViewport(tester);
       final circle = circleWith(selfAdmin: false, withOthers: true);
       await tester.pumpWidget(
@@ -624,11 +677,8 @@ void main() {
       expect(tester.widget<OutlinedButton>(leave).onPressed, isNotNull);
     });
 
-    testWidgets('a circle that ends while its details are open is left as an '
-        'ended circle', (tester) async {
-      // The sheet reads the live circle for its actions (AM-D2-4): a leave
-      // pressed after the disband must not go down the driver path the
-      // driver refuses for an ended circle.
+    testWidgets('a circle that ends while its details are open is left all '
+        'the same', (tester) async {
       setTallViewport(tester);
       final circle = circleWith(selfAdmin: false, withOthers: true);
       final service = MockCircleService(circles: [circle]);
@@ -649,8 +699,8 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Leave'));
       await tester.pumpAndSettle();
-      expect(service.leaveDisbandedCalledWith, [circle.mlsGroupId]);
-      expect(service.methodCalls, isNot(contains('leaveCircle')));
+      expect(service.leaveCircleCalledWith, [circle.mlsGroupId]);
+      expect(find.text('Left circle successfully'), findsOneWidget);
     });
   });
 }

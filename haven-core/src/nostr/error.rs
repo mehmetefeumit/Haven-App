@@ -82,14 +82,9 @@ pub enum NostrError {
 
     /// The engine refused a commit because the group's epoch state is not
     /// `Stable` (a commit is staged, merging, recovering, or unrecoverable).
-    ///
-    /// Haven's stable mapping of `EngineError::InvalidTransition` whose `from`
-    /// token names an `EpochState` variant. Matched on the TOKEN, which
-    /// `EpochState::name()` derives from the enum, never on the surrounding
-    /// message text — see `SessionManager::update_admin_policy`. Carries no
-    /// group id, no epoch, and no state name: the caller already knows which
-    /// circle it asked about, and the state itself is transient engine
-    /// bookkeeping the user cannot act on.
+    /// Carries no group id, no epoch, and no state name: the caller already
+    /// knows which circle it asked about, and the state itself is transient
+    /// engine bookkeeping the user cannot act on.
     #[error("the circle's group state is busy; try again shortly")]
     EpochNotStable,
 
@@ -104,8 +99,8 @@ pub enum NostrError {
     #[error("the circle's group state cannot be repaired on this device")]
     EpochUnrecoverable,
 
-    /// The commit is under a durable fanout row: only the fanout driver may
-    /// confirm it or roll it back. Nothing was changed.
+    /// The commit is under a durable fanout row: only MDK's runtime confirms
+    /// it or rolls it back. Nothing was changed.
     #[error("the commit is resolved by its durable fanout only")]
     FanoutOwned,
 
@@ -117,6 +112,12 @@ pub enum NostrError {
     /// hands back more, and proceeds — or is refused the same way.
     #[error("the engine is held until what stands ahead of this call is cleared")]
     EngineHeld,
+
+    /// The engine did not join on a held Welcome: a change of this device's
+    /// own in its copy of that circle awaits its relays. The Welcome joins
+    /// once that change is resolved.
+    #[error("a change of this device's own is unresolved")]
+    OwnChangeUnresolved,
 
     /// This device asked to leave the circle: nothing is sealed for it.
     #[error("this device is leaving the circle")]
@@ -153,9 +154,9 @@ pub enum NostrError {
     /// What actually puts the marker in a log is the `warn!` at the refusal
     /// itself (`LiveSessionGuard::acquire`): no log site interpolates an error's
     /// `Display`, and the production caller converts this to
-    /// `CircleError::Mls`, whose payload is hidden. The marker in the sentence
-    /// above is the second line of defence, for an FFI surface that flattens
-    /// `Display` rather than a code. Routing still goes through
+    /// `CircleError::SessionHeld`, which does not carry it. The marker in the
+    /// sentence above is the second line of defence, for an FFI surface that
+    /// flattens `Display` rather than a code. Routing still goes through
     /// `is_session_live`, never this prose
     /// (`scripts/ci/check_session_busy_marker_not_routed.sh`).
     #[error(
@@ -216,6 +217,7 @@ impl NostrError {
             Self::EpochUnrecoverable => "epoch-unrecoverable",
             Self::FanoutOwned => "fanout-owned",
             Self::EngineHeld => "engine-held",
+            Self::OwnChangeUnresolved => "own-change-unresolved",
             Self::LeaveInProgress => "leave-in-progress",
             Self::SendBlockedByDeparture => "send-blocked-by-departure",
             Self::GroupNotFound(_) => "group-not-found",
@@ -460,6 +462,7 @@ mod tests {
             NostrError::EpochUnrecoverable.code(),
             NostrError::FanoutOwned.code(),
             NostrError::EngineHeld.code(),
+            NostrError::OwnChangeUnresolved.code(),
             NostrError::LeaveInProgress.code(),
             NostrError::SendBlockedByDeparture.code(),
             NostrError::Serialization(serde_json::from_str::<i32>("!").unwrap_err()).code(),

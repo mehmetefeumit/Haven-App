@@ -1,17 +1,10 @@
-//! Integration tests for MLS module functionality (Dark Matter port, DM-5a).
+//! Integration tests for the MLS module's surface:
 //!
-//! Verifies the DM MLS surface:
-//! - `SessionManager` lifecycle + inspection (unknown-group behavior).
-//! - `MlsGroupContext` over `Arc<SessionManager>` (async).
-//! - `StorageConfig` path derivation (now `session.sqlite`).
-//! - `LocationGroupConfig` / `LocationMessageResult` shapes.
-//! - A black-box re-expression of the peer-`SelfRemove` eviction invariant.
-//!
-//! Pre-migration tests whose SUBJECT was deleted are dropped with a note:
-//! `MdkManager`, `get_messages`, `create_group(pubkey, …)` validation,
-//! `to_location_result(MessageProcessingResult)` and its `Proposal`/`evolution_event`
-//! mapping, `Unprocessable`/`GroupUpdate.evolution_event` variants, and the
-//! two-sessions-on-one-DB test (Rule 14 forbids it).
+//! - what a session answers for a group it does not hold;
+//! - `MlsGroupContext` over an `Arc<SessionHost>`;
+//! - `StorageConfig` path derivation;
+//! - `LocationGroupConfig` / `LocationMessageResult` shapes;
+//! - the eviction of a member who proposed its own removal.
 
 mod helpers;
 
@@ -21,8 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use haven_core::nostr::mls::storage::StorageConfig;
-use haven_core::nostr::mls::types::{GroupId, LocationGroupConfig, LocationMessageResult};
-use haven_core::nostr::mls::{GroupIdExt as _, MlsGroupContext, SessionManager};
+use haven_core::nostr::mls::types::{
+    GroupId, LocationGroupConfig, LocationMessageResult, SendIntent,
+};
+use haven_core::nostr::mls::{GroupIdExt as _, MlsGroupContext, SessionHost};
+use nostr_sdk::prelude::Client;
 
 // Atomic counter for unique test directories
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -41,65 +37,72 @@ fn cleanup_dir(dir: &PathBuf) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-fn new_session(prefix: &str) -> (SessionManager, PathBuf) {
+/// A session that holds no group. Its client has no relay: it sends nothing.
+fn new_session(prefix: &str) -> (SessionHost, PathBuf) {
     let dir = unique_temp_dir(prefix);
-    let keys = nostr::Keys::generate();
-    let session =
-        SessionManager::new_unencrypted(&dir, &keys).expect("should create session manager");
+    let keys = nostr::prelude::Keys::generate();
+    let session = SessionHost::open_unencrypted(&dir, &keys, Client::default())
+        .unwrap_or_else(|_| panic!("the session opens"));
     (session, dir)
 }
 
 // ============================================================================
-// SessionManager Tests
+// A group the session does not hold
 // ============================================================================
 
 mod session_manager_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn manager_find_group_returns_none_for_nonexistent() {
-        let (manager, dir) = new_session("find_group_none");
+    #[test]
+    fn manager_find_group_returns_none_for_nonexistent() {
+        let (session, dir) = new_session("find_group_none");
         let fake = GroupId::from_slice(&[1, 2, 3, 4, 5]);
-        let result = manager.find_group(&fake).await;
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_none(), "unknown group must map to None");
+        assert!(
+            session
+                .read_groups(|groups| groups.find_group(&fake))
+                .is_none(),
+            "unknown group must map to None"
+        );
         cleanup_dir(&dir);
     }
 
-    #[tokio::test]
-    async fn manager_members_fails_for_nonexistent_group() {
-        let (manager, dir) = new_session("members_fail");
+    #[test]
+    fn manager_members_fails_for_nonexistent_group() {
+        let (session, dir) = new_session("members_fail");
         let fake = GroupId::from_slice(&[1, 2, 3, 4, 5]);
-        assert!(manager.members(&fake).await.is_err());
+        assert!(session
+            .read_groups(|groups| groups.member_pubkeys(&fake))
+            .is_err());
         cleanup_dir(&dir);
     }
 
     #[tokio::test]
     async fn manager_leave_group_fails_for_nonexistent_group() {
-        let (manager, dir) = new_session("leave_fail");
+        let (session, dir) = new_session("leave_fail");
         let fake = GroupId::from_slice(&[1, 2, 3, 4, 5]);
-        assert!(manager.leave_group(&fake).await.is_err());
+        let mut drive = session.drive().await.expect("a hold");
+        let left = drive
+            .send_host_change(SendIntent::Leave { group_id: fake })
+            .await;
+        drop(drive);
+        assert!(
+            matches!(left, Ok(Err(_))),
+            "the engine must refuse the leave of a group it does not hold"
+        );
         cleanup_dir(&dir);
     }
 
-    #[tokio::test]
-    async fn manager_epoch_fails_for_nonexistent_group() {
-        let (manager, dir) = new_session("epoch_fail");
+    #[test]
+    fn manager_epoch_fails_for_nonexistent_group() {
+        let (session, dir) = new_session("epoch_fail");
         let fake = GroupId::from_slice(&[9, 9, 9]);
-        assert!(manager.epoch(&fake).await.is_err());
+        assert!(session.read_groups(|groups| groups.epoch(&fake)).is_err());
         cleanup_dir(&dir);
     }
-
-    // DELETED-WITH-SUBJECT: `manager_get_messages_fails_for_nonexistent_group`
-    // (`get_messages` is gone — Haven keeps its own message store), the two
-    // `create_group_with_*_pubkey_fails` tests (`create_group` takes
-    // `Vec<KeyPackage>`, no creator-pubkey-string validation), and
-    // `manager_multiple_instances_same_directory` (Rule 14 forbids two live
-    // `AccountDeviceSession`s on one DB file — divergent hydrated state).
 }
 
 // ============================================================================
-// MlsGroupContext Tests (async, over Arc<SessionManager>)
+// MlsGroupContext Tests
 // ============================================================================
 
 mod mls_group_context_tests {
@@ -121,18 +124,14 @@ mod mls_group_context_tests {
         cleanup_dir(&dir);
     }
 
-    #[tokio::test]
-    async fn context_epoch_fails_for_nonexistent_group_without_leaking_mls_id() {
-        // RE-EXPRESSED: the context no longer surfaces the nostr_group_id in the
-        // error (the engine returns a redacted `MdkError`), but the surviving
-        // privacy invariant (Rule 4/6) is that the REAL MLS group id hex never
-        // appears in the surfaced error.
+    #[test]
+    fn context_epoch_fails_for_nonexistent_group_without_leaking_mls_id() {
         let gid = [99u8; 32];
         let mls_hex = hex::encode(gid);
         let (manager, dir) = new_session("ctx_epoch_fail");
         let context = MlsGroupContext::new(Arc::new(manager), GroupId::from_slice(&gid), "test");
 
-        let err = context.epoch().await.expect_err("missing group must error");
+        let err = context.epoch().expect_err("missing group must error");
         assert!(
             !err.to_string().contains(&mls_hex),
             "the real MLS group id must never appear in the surfaced error"
@@ -140,10 +139,10 @@ mod mls_group_context_tests {
         cleanup_dir(&dir);
     }
 
-    #[tokio::test]
-    async fn context_validate_epoch_fails_for_nonexistent_group() {
+    #[test]
+    fn context_validate_epoch_fails_for_nonexistent_group() {
         let (c, dir) = ctx("ctx_validate_epoch", "test", &[99, 99]);
-        assert!(c.validate_epoch(1).await.is_err());
+        assert!(c.validate_epoch(1).is_err());
         cleanup_dir(&dir);
     }
 
@@ -224,14 +223,12 @@ mod storage_config_tests {
 
     #[test]
     fn in_memory_storage_opens() {
-        // DM re-expression of the deleted `create_storage_unencrypted` factory:
-        // the unencrypted store is now a static in-memory `SqliteAccountStorage`.
         StorageConfig::in_memory_storage().expect("in-memory storage should open");
     }
 }
 
 // ============================================================================
-// LocationGroupConfig Tests (unchanged)
+// LocationGroupConfig Tests
 // ============================================================================
 
 mod location_group_config_tests {
@@ -297,7 +294,7 @@ mod location_group_config_tests {
 }
 
 // ============================================================================
-// LocationMessageResult Tests (new DM variants)
+// LocationMessageResult Tests
 // ============================================================================
 
 mod location_message_result_tests {
@@ -392,10 +389,10 @@ mod production_storage_tests {
     #[ignore = "requires system keyring - run with --ignored flag"]
     fn session_manager_encrypted_creates_successfully() {
         let dir = unique_temp_dir("prod_manager_encrypted");
-        let keys = nostr::Keys::generate();
+        let keys = nostr::prelude::Keys::generate();
         assert!(
-            SessionManager::new(&dir, &keys).is_ok(),
-            "SessionManager should open with a keyring"
+            SessionHost::open_keyed_for_test(&dir, &keys, Client::default()).is_ok(),
+            "the session should open with a keyring"
         );
         cleanup_dir(&dir);
     }
@@ -404,9 +401,10 @@ mod production_storage_tests {
     #[ignore = "requires system keyring - run with --ignored flag"]
     async fn circle_manager_encrypted_creates_successfully() {
         let dir = unique_temp_dir("prod_circle_encrypted");
-        let keys = nostr::Keys::generate();
-        let manager = CircleManager::new(&dir, &keys, None).expect("circle manager with keyring");
-        assert!(manager.get_circles().await.unwrap().is_empty());
+        let keys = nostr::prelude::Keys::generate();
+        let manager = CircleManager::new(&dir, &keys, None, Arc::default())
+            .expect("circle manager with keyring");
+        assert!(manager.get_circles().unwrap().is_empty());
         assert!(manager.get_all_contacts().unwrap().is_empty());
         cleanup_dir(&dir);
     }
@@ -436,130 +434,72 @@ mod production_storage_tests {
 }
 
 // ============================================================================
-// Peer-SelfRemove eviction (RE-EXPRESSED from receiver_side_auto_commit_tests)
-//
-// The pre-migration tests drove `leave_group().evolution_event` +
-// `process_message` → `MessageProcessingResult::Proposal` →
-// `to_location_result().GroupUpdate.evolution_event` + `merge_pending_commit`.
-// That whole taxonomy is engine-internal now. The surviving INVARIANT — a
-// member's `SelfRemove` proposal, once processed + converged by a remaining
-// admin, evicts the leaver and advances the epoch — is re-expressed black-box
-// over the engine loop (ingest → auto-publish → confirm → advance_convergence).
+// The eviction of a member who left
 // ============================================================================
 
 mod selfremove_eviction_tests {
-    use super::helpers;
-    use haven_core::nostr::mls::types::PublishWork;
-    use haven_core::nostr::mls::SessionManager;
+    use std::time::Duration;
 
+    use super::helpers;
+    use haven_core::relay::runtime_transport::DriveMode;
+    use haven_core::relay::scripted_relay::ScriptedRelay;
+    use helpers::drive::{epoch, group_messages, make_a_departure_due, roster};
+
+    /// A member's `SelfRemove` proposal removes nobody by itself. The
+    /// remaining admin commits the eviction once its wait is over and sends
+    /// the commit to the circle's relay; the roster and the epoch are read
+    /// once the relay has acknowledged it.
     #[tokio::test]
     async fn peer_selfremove_evicts_the_leaver_and_advances_epoch() {
-        let g = helpers::setup_two_party_group("selfremove_evict").await;
-        let bob_hex = g.bob_keys.public_key().to_hex();
-        let epoch_before = g.alice.epoch(&g.group_id).await.unwrap();
-        assert_eq!(g.alice.member_pubkeys(&g.group_id).await.unwrap().len(), 2);
+        let relay = ScriptedRelay::start();
+        let g = helpers::setup_two_party_group(&[relay.url()]).await;
+        let (alice, group) = (&g.alice, &g.group_id);
+        let bob_hex = g.bob.pubkey_hex();
+        let epoch_before = epoch(alice, group);
+        assert!(roster(alice, group).len() == 2, "premise: a circle of two");
 
-        // Bob (non-admin) proposes SelfRemove.
-        let leave = g
+        let proposal = g
             .bob
-            .leave_group(&g.group_id)
+            .circle
+            .propose_leave(group)
             .await
             .expect("bob leaves")
             .expect("a first leave in this epoch proposes");
-        let proposal = leave
-            .publish
-            .iter()
-            .find_map(|w| match w {
-                PublishWork::Proposal { msg, .. } => Some(msg.clone()),
-                _ => None,
-            })
-            .expect("SelfRemove proposal");
-        let proposal_event = SessionManager::transport_message_to_event(&proposal).unwrap();
-
-        // Alice (admin) ingests the proposal: Processed, but the removal is NOT
-        // applied yet — the engine schedules a jitter-delayed auto-commit (so
-        // remaining members don't all commit the same SelfRemove at once). The
-        // group is queued for convergence.
-        g.alice
-            .process_event(&proposal_event)
-            .await
-            .expect("alice ingests proposal");
+        make_a_departure_due(alice, group, &proposal).await;
         assert!(
-            g.alice
-                .member_pubkeys(&g.group_id)
-                .await
-                .unwrap()
-                .contains(&bob_hex),
-            "the removal must not apply on the bare proposal (jitter-delayed auto-commit)"
+            roster(alice, group).contains(&bob_hex) && epoch(alice, group) == epoch_before,
+            "the removal must not apply on the bare proposal"
         );
+        let before = group_messages(&relay).len();
 
-        // Advance at each engine deadline; when the auto-commit
-        // surfaces as AutoPublish, CAPTURE its commit (the wire artifact that MUST
-        // reach peers before applying — Rule 13/F13; the DM-3 stopgap confirmed it
-        // without ever publishing it, forking remaining members) and confirm it.
-        let mut evicted = false;
-        let mut captured_commit: Option<haven_core::nostr::mls::types::Event> = None;
+        // MDK may cut one advance short, so the eviction is given a few.
         for _ in 0..8 {
-            let eff = g
-                .alice
-                .stage_unrecorded_for_test(&g.group_id)
-                .await
-                .expect("advance convergence");
-            for w in &eff.publish {
-                if let PublishWork::AutoPublish { pending, msg } = w {
-                    captured_commit = Some(
-                        SessionManager::transport_message_to_event(msg)
-                            .expect("auto-commit converts to a publishable kind-445 event"),
-                    );
-                    g.alice
-                        .confirm_published(*pending)
-                        .await
-                        .expect("confirm auto-commit");
-                }
-            }
-            if !g
-                .alice
-                .member_pubkeys(&g.group_id)
-                .await
-                .unwrap()
-                .contains(&bob_hex)
-            {
-                evicted = true;
+            let host = alice.host();
+            let mut hold = host.receive(DriveMode::Full).await.expect("a hold");
+            let advanced = alice
+                .circle
+                .receive_state()
+                .advance(&mut hold, host, group, Duration::from_secs(5))
+                .await;
+            drop(hold);
+            assert!(matches!(advanced, Ok(Ok(_))), "the circle is not advanced");
+            if !roster(alice, group).contains(&bob_hex) {
                 break;
             }
-            // The proposal's convergence window, then the auto-commit's jitter:
-            // each advance waits for the deadline the engine announces.
-            let Some(wait) = g.alice.receive_retick_after(&g.group_id).await else {
-                break;
-            };
-            tokio::time::sleep(wait).await;
         }
-
         assert!(
-            evicted,
-            "the leaver must be evicted from the admin's roster after the \
-             jitter-delayed SelfRemove auto-commit is confirmed"
+            roster(alice, group) == [alice.pubkey_hex()],
+            "the leaver must be evicted from the admin's roster once its eviction is confirmed"
         );
         assert!(
-            g.alice.epoch(&g.group_id).await.unwrap() > epoch_before,
-            "the admin's epoch must advance past the SelfRemove commit"
+            epoch(alice, group) > epoch_before,
+            "the admin's epoch must advance past the eviction"
         );
 
-        // Strengthen (this test previously MASKED the gap by confirming the
-        // auto-commit without ever publishing it): the auto-commit MUST be a real,
-        // broadcastable kind-445 commit carrying the pseudonymous nostr_group_id —
-        // never the raw MLS group id (Rule 4) — i.e. the exact wire artifact the
-        // old optimistic-confirm path dropped. The cross-member convergence proof
-        // (a third member receiving THIS published commit) lives in
-        // `selfremove_autopublish_e2e`.
-        let commit = captured_commit.expect("the eviction surfaced a publishable auto-commit");
-        assert_eq!(
-            commit.kind,
-            nostr::Kind::Custom(445),
-            "the auto-commit is a kind-445 group message ready for the circle's relays"
-        );
-        helpers::assert_no_raw_mls_group_id_leak(&commit, g.group_id.as_slice(), &g.nostr_group_id);
-
-        g.cleanup();
+        // The commit that evicted bob is the one the circle's relay was sent,
+        // naming the circle by its routing id alone (Security Rule 4).
+        let sent = group_messages(&relay).split_off(before);
+        assert!(sent.len() == 1, "the eviction is one commit on the wire");
+        helpers::assert_no_raw_mls_group_id_leak(&sent[0], group.as_slice(), &g.nostr_group_id);
     }
 }

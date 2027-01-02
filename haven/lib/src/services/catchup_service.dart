@@ -1,19 +1,21 @@
-/// The M7 catch-up service: a thin orchestrator that runs a fork-safe,
-/// receive-only catch-up sweep over every visible circle.
+/// The M7 catch-up service: a thin orchestrator that runs a catch-up sweep
+/// over every visible circle: it receives, then sends what the caller may.
 ///
 /// Used on foreground resume and by the background wake paths. Best-effort — it
-/// never throws into its caller. The heavy lifting (relay fetch, marker-gated
-/// decrypt, cursor advance) happens in Rust; this only resolves the FFI handles
-/// + own pubkey and forwards to [RelayService.runCatchup].
+/// never throws into its caller. The heavy lifting (relay fetch, decrypt,
+/// cursor advance, the hold that sends) happens in Rust; this only resolves the
+/// FFI handles + own pubkey and forwards to [RelayService.runCatchup].
 library;
 
 import 'package:flutter/foundation.dart';
 
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
+import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
 import 'package:haven/src/services/relay_service.dart';
 
-/// Runs receive-only catch-up sweeps.
+/// Runs catch-up sweeps.
 class CatchupService {
   /// Creates a catch-up service over its injected dependencies (so it is
   /// unit-testable without the FFI bridge).
@@ -21,10 +23,16 @@ class CatchupService {
     required Future<CircleManagerFfi> Function() circleManagerFactory,
     required Future<String?> Function() ownPubkeyHex,
     required RelayService relayService,
+    required BackgroundSendsGate gate,
     Future<bool> Function()? isBackgroundSharingEnabled,
+    bool unboundedByOs = false,
+    @visibleForTesting bool Function() inFront = appIsResumed,
   }) : _circleManagerFactory = circleManagerFactory,
        _ownPubkeyHex = ownPubkeyHex,
        _relayService = relayService,
+       _gate = gate,
+       _unboundedByOs = unboundedByOs,
+       _inFront = inFront,
        _isBackgroundSharingEnabled =
            isBackgroundSharingEnabled ??
            BackgroundLocationManager.isBackgroundSharingEnabled;
@@ -32,6 +40,12 @@ class CatchupService {
   final Future<CircleManagerFfi> Function() _circleManagerFactory;
   final Future<String?> Function() _ownPubkeyHex;
   final RelayService _relayService;
+  final BackgroundSendsGate _gate;
+  final bool Function() _inFront;
+
+  /// Whether the operating system sets a background wake of this service no
+  /// window a hold could overrun (Android's WorkManager job).
+  final bool _unboundedByOs;
 
   /// Returns whether the user has enabled background sharing.
   ///
@@ -39,9 +53,9 @@ class CatchupService {
   /// without SharedPreferences plugin setup.
   final Future<bool> Function() _isBackgroundSharingEnabled;
 
-  /// Runs a bounded, receive-only catch-up sweep. Returns
-  /// [CatchupResult.empty] on any failure (no identity, uninitialized manager,
-  /// FFI error) — a background/resume sweep must never throw.
+  /// Runs a bounded catch-up sweep. Returns [CatchupResult.empty] on any
+  /// failure (no identity, uninitialized manager, FFI error) — a
+  /// background/resume sweep must never throw.
   ///
   /// ## `isBackgroundWake` parameter (C3 chokepoint — read carefully)
   ///
@@ -63,8 +77,13 @@ class CatchupService {
   /// feature is about what the OS can do on the user's behalf when the app is
   /// not in use, not about silencing the app while the user is actively using
   /// it.
+  ///
+  /// What the sweep's hold may send is read right before the call: from the
+  /// platform for a wake, from the app's lifecycle in front of the user. It
+  /// ends with [maxDurationSecs], counted from the call, unless the service was
+  /// made `unboundedByOs`.
   Future<CatchupResult> runCatchup({
-    int maxDurationSecs = 20,
+    int maxDurationSecs = kSweepSecs,
     bool isBackgroundWake = false,
   }) async {
     // C3 chokepoint: hard-return before any FFI/relay call if this is a
@@ -102,9 +121,18 @@ class CatchupService {
         return const CatchupResult.empty();
       }
       final circle = await _circleManagerFactory();
+      final window = Duration(seconds: maxDurationSecs);
+      final sends = isBackgroundWake
+          ? await _gate.read(window: _unboundedByOs ? null : window)
+          : await sweepSendsInFront(
+              _gate.latch,
+              inFront: _inFront,
+              window: window,
+            );
       return await _relayService.runCatchup(
         circle: circle,
         ownPubkeyHex: pubkey,
+        sends: sends ?? receiveOnlySends(window),
         maxDurationSecs: maxDurationSecs,
       );
     } on Object catch (e) {
@@ -116,11 +144,16 @@ class CatchupService {
   /// Runs only the redelivery of objects the engine refused, for only the
   /// circles that owe one ([RelayService.runRefusedRefetch]) — no window
   /// sweep. Returns [CatchupResult.empty] on any failure; never throws.
-  Future<CatchupResult> runRefusedRefetch({int maxDurationSecs = 20}) async {
+  Future<CatchupResult> runRefusedRefetch({
+    int maxDurationSecs = kSweepSecs,
+  }) async {
     try {
       final circle = await _circleManagerFactory();
+      final window = Duration(seconds: maxDurationSecs);
       return await _relayService.runRefusedRefetch(
         circle: circle,
+        inFront: _inFront,
+        background: () => _gate.read(window: _unboundedByOs ? null : window),
         maxDurationSecs: maxDurationSecs,
       );
     } on Object catch (e) {

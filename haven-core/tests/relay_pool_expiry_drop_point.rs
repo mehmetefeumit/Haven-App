@@ -3,7 +3,7 @@
 //! the pool's predicate alone (`clock_skew::tests::total_loss_point_is_the_relay_pools_drop_point`).
 //!
 //! A NIP-40 relay refuses to store or serve an expired event, and so does
-//! `nostr-relay-builder`'s database, so the relay here is a bare WebSocket
+//! nostr-sdk's local relay, so the relay here is a bare WebSocket
 //! server that answers the REQ with whatever it is given, then EOSE. Every
 //! frame goes out on one socket in order, so the fence that follows the
 //! lagging location proves the socket delivered: a missing location was
@@ -14,7 +14,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use haven_core::location::LOCATION_MESSAGE_RETENTION_SECS;
 use haven_core::relay::{RelayManager, TOTAL_LOSS_SKEW_SECS};
-use nostr::{Event, EventBuilder, Filter, Keys, Kind, Tag, Timestamp};
+use nostr::prelude::{Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -54,7 +54,7 @@ async fn a_location_lagging_past_the_total_loss_point_is_dropped_by_the_relay_po
                 created_at + LOCATION_MESSAGE_RETENTION_SECS,
             ))
             .custom_created_at(created_at)
-            .sign_with_keys(&author)
+            .finalize(&author)
             .expect("a locally built event signs")
     };
     // Expired one second before it is even sent, so no delivery latency can

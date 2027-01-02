@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/services/ios_background_session_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 
 void main() {
@@ -94,19 +95,22 @@ void main() {
       expect(
         status.alwaysConfirmed,
         isFalse,
-        reason: 'an unconfirmed Always keeps the When-In-Use posture — the '
+        reason:
+            'an unconfirmed Always keeps the When-In-Use posture — the '
             'direction that cannot silently lose background publishing',
       );
       expect(
         status.armed,
         isFalse,
-        reason: 'a handler that reported no arming has measured no tier, and '
+        reason:
+            'a handler that reported no arming has measured no tier, and '
             'the settings copy names no indicator without one',
       );
       expect(
         status.indicatorRequested,
         isTrue,
-        reason: 'the stream handler asks for the indicator when it has no '
+        reason:
+            'the stream handler asks for the indicator when it has no '
             'predicate to read, so an absent reading means asked for',
       );
     });
@@ -131,6 +135,25 @@ void main() {
       expect(status.backgroundActivitySessionHeld, isFalse);
       expect(status.serviceSessionHeld, isFalse);
       expect(status.armed, isFalse);
+    });
+  });
+
+  group("iOS's end calls", () {
+    for (final method in ['backgroundWindowEnded', 'alwaysLost']) {
+      test('$method moves the latch', () async {
+        final latch = FakeLatch();
+        await handleIosBackgroundSendsEnd(MethodCall(method), latch);
+        expect(latch.latchCalls, ['end']);
+      });
+    }
+
+    test('any other call moves nothing, and reads as unanswered', () async {
+      final latch = FakeLatch();
+      await expectLater(
+        handleIosBackgroundSendsEnd(const MethodCall('other'), latch),
+        throwsA(isA<MissingPluginException>()),
+      );
+      expect(latch.latchCalls, isEmpty);
     });
   });
 
@@ -295,7 +318,8 @@ void main() {
       expect(
         status.armed,
         isFalse,
-        reason: 'no CoreLocation session exists off iOS, so nothing about an '
+        reason:
+            'no CoreLocation session exists off iOS, so nothing about an '
             'iOS indicator is ever knowable here',
       );
     });

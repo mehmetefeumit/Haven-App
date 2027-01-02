@@ -19,9 +19,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use haven_core::circle::CircleManager;
 use haven_core::nostr::mls::storage::is_session_live;
-use haven_core::relay::live_sync::StopOutcome;
 use haven_core::relay::RelayManager;
 use serde::Serialize;
 use tokio::time::{Instant, MissedTickBehavior};
@@ -115,17 +113,10 @@ pub async fn kill_and_reopen(
     let engine_restarted = device.core.is_some();
     let specs = device.specs().to_vec();
 
-    if let Some(core) = device.take_engine() {
-        if kind == KillKind::Soft {
-            let outcome = core.stop().await;
-            if outcome == StopOutcome::TimedOut {
-                // The tasks are still running and still hold the guard. Say so
-                // rather than reporting a teardown that did not happen.
-                return Err(RigError::StopTimedOut);
-            }
-        }
-        drop(core);
+    if engine_restarted && kind == KillKind::Soft {
+        device.stop_engine().await?;
     }
+    drop(device.take_engine());
     drop(device.take_manager());
 
     let release = poll_until(RELEASE_BOUND, RESTART_POLL, || async {
@@ -142,20 +133,20 @@ pub async fn kill_and_reopen(
     let started = Instant::now();
     let mut ticker = tokio::time::interval(RESTART_POLL);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let manager = loop {
-        match CircleManager::new_unencrypted(device.dir.path(), &device.keys) {
-            Ok(manager) => break manager,
+    loop {
+        match device.reopen_manager() {
+            Ok(()) => break,
             Err(_) if started.elapsed() < REOPEN_BOUND => {
                 ticker.tick().await;
             }
             Err(_) => return Err(RigError::Timeout(Wait::SessionReopen)),
         }
-    };
+    }
     let reopen = started.elapsed();
-    device.restore_manager(std::sync::Arc::new(manager));
-    // The dead process's publish client goes with it: the reopened one dials
-    // its relays afresh, never through a pool whose relays the dead one's
-    // unanswered sends had cut.
+    // The dead process's publish clients go with it — the session's with its
+    // manager, the harness's here: the reopened one dials its relays afresh,
+    // never through a pool whose relays the dead one's unanswered sends had
+    // cut.
     device.relays = RelayManager::new();
 
     if engine_restarted {

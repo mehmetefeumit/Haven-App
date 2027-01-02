@@ -296,7 +296,7 @@ import 'package:haven/src/providers/background_location_provider.dart'
 import 'package:haven/src/providers/circles_provider.dart'
     show circlesProvider;
 import 'package:haven/src/providers/identity_provider.dart'
-    show identityNotifierProvider, identityProvider;
+    show identityProvider;
 import 'package:haven/src/providers/live_sync_provider.dart'
     show liveSyncEnabled;
 import 'package:haven/src/providers/location_provider.dart'
@@ -328,7 +328,6 @@ import 'package:haven/src/services/background_burst_coordinator.dart'
     show burstBound;
 import 'package:haven/src/services/circle_service.dart'
     show Circle, CircleService, DecryptedLocation;
-import 'package:haven/src/services/fresh_secret.dart' show withFreshSecret;
 import 'package:haven/src/services/geolocator_location_service.dart'
     show GeolocatorLocationService;
 import 'package:haven/src/services/ios_background_session_service.dart'
@@ -561,8 +560,7 @@ const Duration _streamFreshnessWindow = Duration(seconds: 60);
 /// returning in-process.
 ///
 /// The coordinator's budgets already price the publish itself
-/// (`kBurstPublishBudget` is `CONNECTION_TIMEOUT` + `LOCATION_ACK_WINDOW`, and
-/// the one authenticated resend a relay that asked for it is given);
+/// (`kBurstPublishBudget` is `CONNECTION_TIMEOUT` + `LOCATION_ACK_WINDOW`);
 /// what they do not price is strfry storing the event and fanning it out to a
 /// second subscriber, plus the event-loop hops on this side. Both are
 /// sub-second against a localhost relay. It is deliberately NOT sized from CI
@@ -1354,28 +1352,20 @@ void main() {
             'KeyPackage was not found on the relay.',
           );
         }
-        // `withFreshSecret` owns the fetch → validate-32-bytes →
-        // scrub-in-`finally` contract (Security Rule 9).
         await settleLiveSession(tester, container);
-        creation = await withFreshSecret(
-          () => container
-              .read(identityNotifierProvider.notifier)
-              .getSecretBytes(),
-          // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
-          // an invitee whose Welcome never landed never joins. See
-          // `createCircleDelivered`'s doc.
-          (aliceSecret) => createCircleDelivered(
-            manager: aliceManager,
-            relayManager: relayManager,
-            identitySecretBytes: aliceSecret,
-            members: <MemberKeyPackageFfi>[bobKp],
-            name: 'iOS BG Publish Circle',
-            circleType: 'location_sharing',
-            relays: <String>[defaultStrfryUrl],
-            // Bob advertises no inbox relays, so the Welcome-delivery cascade
-            // needs the admin's own relay as a fallback.
-            scenario: 'bg-publish',
-          ),
+        // Publishes Bob's gift-wrapped Welcome and requires every relay ack:
+        // an invitee whose Welcome never landed never joins. See
+        // `createCircleDelivered`'s doc.
+        creation = await createCircleDelivered(
+          manager: aliceManager,
+          relayManager: relayManager,
+          members: <MemberKeyPackageFfi>[bobKp],
+          name: 'iOS BG Publish Circle',
+          circleType: 'location_sharing',
+          relays: <String>[defaultStrfryUrl],
+          // Bob advertises no inbox relays, so the Welcome-delivery cascade
+          // needs the admin's own relay as a fallback.
+          scenario: 'bg-publish',
         );
       } finally {
         await relayManager.shutdown();
@@ -2052,8 +2042,8 @@ void main() {
         //     the moment it publishes, so the tick can only queue, never join
         //     — and what that burst still owes once its publish has been seen
         //     is its teardown: [kOptOutBurstWait], the settle cap plus the
-        //     four bounded lifecycle ops of the pause plus the single-attempt
-        //     publish it may be inside;
+        //     four bounded lifecycle ops of the pause plus the one send it
+        //     may be inside;
         //   * then the driven burst's own links, `oneCircleBurstBound`;
         //   * plus [_relayObservationSlack] for the wire hop this drive sees
         //     it over.

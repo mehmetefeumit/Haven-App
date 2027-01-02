@@ -18,9 +18,11 @@ import 'package:haven/src/providers/live_sync_provider.dart';
 import 'package:haven/src/providers/location_access_provider.dart';
 import 'package:haven/src/providers/location_disclosure_provider.dart';
 import 'package:haven/src/providers/location_provider.dart';
+import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
-import 'package:haven/src/rust/api.dart' show FfiSyncStatusReason;
+import 'package:haven/src/rust/api.dart'
+    show DeviceClockComplaintFfi, FfiSyncStatusReason;
 import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart';
@@ -28,7 +30,8 @@ import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/ios_background_session_service.dart';
 import 'package:haven/src/services/ios_location_auth_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
-import 'package:haven/src/services/relay_service.dart' show InboxRead;
+import 'package:haven/src/services/relay_service.dart'
+    show InboxRead, KeyPackageMaintenanceHealthy;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/diagnostic_report_vocabulary.dart';
@@ -430,6 +433,25 @@ void main() {
       }
       expectClosedVocabulary(text);
     }
+  });
+
+  test('an account a relay refuses over the clock reads as not ready, its '
+      'package still being served', () async {
+    final container = _World().container();
+    container.read(ownReachabilityProvider.notifier)
+      ..recordRelayLists(relayListsCurrent)
+      ..recordKeyPackage(
+        const KeyPackageMaintenanceHealthy(
+          canonicalOnRelays: 1,
+          respondersProbed: 1,
+          publishedCurrent: true,
+          clockRejected: DeviceClockComplaintFfi.ahead,
+        ),
+      );
+    expect(
+      (await _assemble(container)).render().split('\n'),
+      contains('reachability: not-ready'),
+    );
   });
 
   test('the planted world reads as coarse state, line for line', () async {

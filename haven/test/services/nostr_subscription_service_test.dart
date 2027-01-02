@@ -102,17 +102,25 @@ FfiRelayEvent _location(String sender) => FfiRelayEvent(
   nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
   senderPubkey: sender,
   content: '{}',
+  changeNewlyAccepted: false,
 );
 
-FfiRelayEvent _status(FfiSyncStatusReason reason) =>
-    FfiRelayEvent(kind: FfiRelayEventKind.status, statusReason: reason);
+FfiRelayEvent _status(FfiSyncStatusReason reason) => FfiRelayEvent(
+  kind: FfiRelayEventKind.status,
+  statusReason: reason,
+  changeNewlyAccepted: false,
+);
 
-FfiRelayEvent _giftWrap(String json) =>
-    FfiRelayEvent(kind: FfiRelayEventKind.welcome, giftWrapJson: json);
+FfiRelayEvent _giftWrap(String json) => FfiRelayEvent(
+  kind: FfiRelayEventKind.welcome,
+  giftWrapJson: json,
+  changeNewlyAccepted: false,
+);
 
 FfiRelayEvent _groupUpdate() => FfiRelayEvent(
   kind: FfiRelayEventKind.groupUpdate,
   nostrGroupId: Uint8List.fromList(const [1, 2, 3]),
+  changeNewlyAccepted: false,
 );
 
 /// A real [LiveEventRouter] over [circleService] that logs, as they happen,
@@ -157,6 +165,8 @@ LiveEventRouter _loggingRouter(
   onInvitationReceived: () {},
   onStatus: (reason) => log.add('status ${reason.name}'),
 );
+
+final _sends = BackgroundSendsFfi(permitted: true, epoch: BigInt.from(7));
 
 void main() {
   group('NostrSubscriptionService', () {
@@ -417,44 +427,36 @@ void main() {
       },
     );
 
-    test(
-      'unsubscribeCircle throws a generic exception when no session is '
-      'active',
-      () async {
-        final service = NostrSubscriptionService(
-          router: _SpyRouter(),
-          engineFactory: () async => _FakeEngine(),
-        );
-        await expectLater(
-          service.unsubscribeCircle(Uint8List.fromList(List.filled(32, 1))),
-          throwsA(isA<SubscriptionServiceException>()),
-        );
-      },
-    );
+    test('unsubscribeCircle throws a generic exception when no session is '
+        'active', () async {
+      final service = NostrSubscriptionService(
+        router: _SpyRouter(),
+        engineFactory: () async => _FakeEngine(),
+      );
+      await expectLater(
+        service.unsubscribeCircle(Uint8List.fromList(List.filled(32, 1))),
+        throwsA(isA<SubscriptionServiceException>()),
+      );
+    });
 
-    test(
-      'an unsubscribeCircle engine failure throws generically and never '
-      'leaks',
-      () async {
-        final engine = _FakeEngine(failUnsubscribe: true);
-        final service = NostrSubscriptionService(
-          router: _SpyRouter(),
-          engineFactory: () async => engine,
-        );
-        await service.start(groups: const [], inboxRelays: const []);
-        Object? thrown;
-        try {
-          await service.unsubscribeCircle(
-            Uint8List.fromList(List.filled(32, 1)),
-          );
-        } on Object catch (e) {
-          thrown = e;
-        }
-        expect(thrown, isA<SubscriptionServiceException>());
-        expect('$thrown', isNot(contains('deadbeef')));
-        await service.stop();
-      },
-    );
+    test('an unsubscribeCircle engine failure throws generically and never '
+        'leaks', () async {
+      final engine = _FakeEngine(failUnsubscribe: true);
+      final service = NostrSubscriptionService(
+        router: _SpyRouter(),
+        engineFactory: () async => engine,
+      );
+      await service.start(groups: const [], inboxRelays: const []);
+      Object? thrown;
+      try {
+        await service.unsubscribeCircle(Uint8List.fromList(List.filled(32, 1)));
+      } on Object catch (e) {
+        thrown = e;
+      }
+      expect(thrown, isA<SubscriptionServiceException>());
+      expect('$thrown', isNot(contains('deadbeef')));
+      await service.stop();
+    });
   });
 
   group('gift wraps are queued apart from every other event', () {
@@ -468,44 +470,42 @@ void main() {
       log = [];
     });
 
-    test('a gift wrap still in its handler does not delay a location',
-        () async {
-      final unwrapping = Completer<Invitation?>();
-      circleService.processGiftWrappedInvitationHandler =
-          (_) => unwrapping.future;
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _loggingRouter(log, circleService: circleService),
-        engineFactory: () async => engine,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
-      engine.controller
-        ..add(_giftWrap('a'))
-        ..add(_location('peer'));
-      await pumpEventQueue();
+    test(
+      'a gift wrap still in its handler does not delay a location',
+      () async {
+        final unwrapping = Completer<Invitation?>();
+        circleService.processGiftWrappedInvitationHandler = (_) =>
+            unwrapping.future;
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _loggingRouter(log, circleService: circleService),
+          engineFactory: () async => engine,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
+        engine.controller
+          ..add(_giftWrap('a'))
+          ..add(_location('peer'));
+        await pumpEventQueue();
 
-      expect(
-        circleService.methodCalls,
-        ['processGiftWrappedInvitation'],
-        reason: 'the gift wrap is not in its handler',
-      );
-      expect(
-        log,
-        ['location peer'],
-        reason: 'a position waited behind a replayed gift wrap',
-      );
+        expect(circleService.methodCalls, [
+          'processGiftWrappedInvitation',
+        ], reason: 'the gift wrap is not in its handler');
+        expect(log, [
+          'location peer',
+        ], reason: 'a position waited behind a replayed gift wrap');
 
-      unwrapping.complete(null);
-      await service.stop();
-    });
+        unwrapping.complete(null);
+        await service.stop();
+      },
+    );
 
     test("a circle's events keep the order they arrived in, whatever a gift "
         'wrap is doing', () async {
       // A roster reconcile that overtook the location ahead of it would evict
       // a member and then draw them again.
       final unwrapping = Completer<Invitation?>();
-      circleService.processGiftWrappedInvitationHandler =
-          (_) => unwrapping.future;
+      circleService.processGiftWrappedInvitationHandler = (_) =>
+          unwrapping.future;
       final parsing = Completer<void>();
       final engine = _FakeEngine();
       final service = NostrSubscriptionService(
@@ -544,36 +544,38 @@ void main() {
       await service.stop();
     });
 
-    test('gift wraps are unwrapped one at a time, in the order they arrived',
-        () async {
-      // Two copies of one wrap, unwrapped at once, would each find it new.
-      final started = <String>[];
-      final unwrapping = {
-        for (final json in ['a', 'b']) json: Completer<Invitation?>(),
-      };
-      circleService.processGiftWrappedInvitationHandler = (json) {
-        started.add(json);
-        return unwrapping[json]!.future;
-      };
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _loggingRouter(log, circleService: circleService),
-        engineFactory: () async => engine,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
-      engine.controller
-        ..add(_giftWrap('a'))
-        ..add(_giftWrap('b'));
-      await pumpEventQueue();
-      expect(started, ['a']);
+    test(
+      'gift wraps are unwrapped one at a time, in the order they arrived',
+      () async {
+        // Two copies of one wrap, unwrapped at once, would each find it new.
+        final started = <String>[];
+        final unwrapping = {
+          for (final json in ['a', 'b']) json: Completer<Invitation?>(),
+        };
+        circleService.processGiftWrappedInvitationHandler = (json) {
+          started.add(json);
+          return unwrapping[json]!.future;
+        };
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _loggingRouter(log, circleService: circleService),
+          engineFactory: () async => engine,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
+        engine.controller
+          ..add(_giftWrap('a'))
+          ..add(_giftWrap('b'));
+        await pumpEventQueue();
+        expect(started, ['a']);
 
-      unwrapping['a']!.complete(null);
-      await pumpEventQueue();
-      expect(started, ['a', 'b']);
+        unwrapping['a']!.complete(null);
+        await pumpEventQueue();
+        expect(started, ['a', 'b']);
 
-      unwrapping['b']!.complete(null);
-      await service.stop();
-    });
+        unwrapping['b']!.complete(null);
+        await service.stop();
+      },
+    );
 
     test('every event carries the identity it ARRIVED under, one queued '
         'behind a gift wrap included', () async {
@@ -668,32 +670,30 @@ void main() {
       expect(
         engine.disposed,
         isTrue,
-        reason: 'the handle is referenced by nothing after this throw, so if '
+        reason:
+            'the handle is referenced by nothing after this throw, so if '
             'it is not disposed here the guard is held until GC — the database '
             'stays unopenable and no retry can succeed',
       );
     });
 
-    test(
-      'a start failure never logs the raw error text, even in debug builds '
-      '(Rule 8/15)',
-      () async {
-        final logged = LogCapture.install();
-        final engine = _FakeEngine(failStart: true);
-        final service = NostrSubscriptionService(
-          router: _SpyRouter(),
-          engineFactory: () async => engine,
-        );
+    test('a start failure never logs the raw error text, even in debug builds '
+        '(Rule 8/15)', () async {
+      final logged = LogCapture.install();
+      final engine = _FakeEngine(failStart: true);
+      final service = NostrSubscriptionService(
+        router: _SpyRouter(),
+        engineFactory: () async => engine,
+      );
 
-        await expectLater(
-          service.start(groups: const [], inboxRelays: const []),
-          throwsA(isA<SubscriptionServiceException>()),
-        );
+      await expectLater(
+        service.start(groups: const [], inboxRelays: const []),
+        throwsA(isA<SubscriptionServiceException>()),
+      );
 
-        logged.assertContains('Exception');
-        logged.assertNoNeedles(['deadbeefcafef00ddeadbeefcafef00d']);
-      },
-    );
+      logged.assertContains('Exception');
+      logged.assertNoNeedles(['deadbeefcafef00ddeadbeefcafef00d']);
+    });
 
     test('repeated failures do not accumulate live handles', () async {
       // The self-heal retries on a timer, so a persistent failure would
@@ -719,7 +719,8 @@ void main() {
       expect(
         built.every((e) => e.disposed),
         isTrue,
-        reason: 'every abandoned handle must be released, or a retry loop '
+        reason:
+            'every abandoned handle must be released, or a retry loop '
             'permanently blocks both its own next attempt and the foreground '
             "service's reclaim",
       );
@@ -773,32 +774,35 @@ void main() {
     // session to reclaim the MLS database. The stream closing is the only
     // signal that reaches Dart.
 
-    test('the stream closing returns the service to a restartable state',
-        () async {
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
+    test(
+      'the stream closing returns the service to a restartable state',
+      () async {
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
 
-      // The engine dies underneath us.
-      await engine.controller.close();
-      await pumpEventQueue();
+        // The engine dies underneath us.
+        await engine.controller.close();
+        await pumpEventQueue();
 
-      expect(
-        engine.disposed,
-        isTrue,
-        reason: 'the dead handle holds an Arc<CircleManager>, so until it is '
-            'disposed the Rule-14 guard stays registered and a reclaiming '
-            'isolate cannot open the database',
-      );
-      expect(
-        service.isRunning,
-        isFalse,
-        reason: 'the service must not keep claiming to run',
-      );
-    });
+        expect(
+          engine.disposed,
+          isTrue,
+          reason:
+              'the dead handle holds an Arc<CircleManager>, so until it is '
+              'disposed the Rule-14 guard stays registered and a reclaiming '
+              'isolate cannot open the database',
+        );
+        expect(
+          service.isRunning,
+          isFalse,
+          reason: 'the service must not keep claiming to run',
+        );
+      },
+    );
 
     test('a restart after an unexpected close builds a FRESH engine', () async {
       final first = _FakeEngine();
@@ -856,69 +860,77 @@ void main() {
     // Force Stop. The retry is the only lever, and it is only reachable from
     // here — once this method returns nothing holds that core.
 
-    test('a first failure is retried and the second attempt succeeds',
-        () async {
-      final engine = _FakeEngine()..failStopCalls = 1;
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
+    test(
+      'a first failure is retried and the second attempt succeeds',
+      () async {
+        final engine = _FakeEngine()..failStopCalls = 1;
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
 
-      final outcome = await service.stop();
+        final outcome = await service.stop();
 
-      expect(
-        engine.stopCalls,
-        2,
-        reason: 'the reinstalled core is re-joined by a second stopSession; '
-            'giving up after one leaves the guard held forever',
-      );
-      expect(outcome, LiveSyncStopOutcome.stopped);
-      expect(engine.disposed, isTrue);
-    });
+        expect(
+          engine.stopCalls,
+          2,
+          reason:
+              'the reinstalled core is re-joined by a second stopSession; '
+              'giving up after one leaves the guard held forever',
+        );
+        expect(outcome, LiveSyncStopOutcome.stopped);
+        expect(engine.disposed, isTrue);
+      },
+    );
 
-    test('a stop that never drains reports stillHolding, not success',
-        () async {
-      final engine = _FakeEngine()..failStopCalls = 2;
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
+    test(
+      'a stop that never drains reports stillHolding, not success',
+      () async {
+        final engine = _FakeEngine()..failStopCalls = 2;
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
 
-      final outcome = await service.stop();
+        final outcome = await service.stop();
 
-      expect(engine.stopCalls, 2, reason: 'exactly one retry, not a loop');
-      expect(
-        outcome,
-        LiveSyncStopOutcome.stillHolding,
-        reason: 'the caller decides whether to dispose its own manager on '
-            'this answer; reporting success would make it dispose the last '
-            'Dart reference to a guard the engine still holds',
-      );
-    });
+        expect(engine.stopCalls, 2, reason: 'exactly one retry, not a loop');
+        expect(
+          outcome,
+          LiveSyncStopOutcome.stillHolding,
+          reason:
+              'the caller decides whether to dispose its own manager on '
+              'this answer; reporting success would make it dispose the last '
+              'Dart reference to a guard the engine still holds',
+        );
+      },
+    );
 
-    test('a clean stop reports stopped and an absent engine reports idle',
-        () async {
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
+    test(
+      'a clean stop reports stopped and an absent engine reports idle',
+      () async {
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
 
-      expect(
-        await service.stop(),
-        LiveSyncStopOutcome.idle,
-        reason: 'nothing was running, so nothing was holding anything',
-      );
+        expect(
+          await service.stop(),
+          LiveSyncStopOutcome.idle,
+          reason: 'nothing was running, so nothing was holding anything',
+        );
 
-      await service.start(groups: const [], inboxRelays: const []);
-      expect(await service.stop(), LiveSyncStopOutcome.stopped);
-      expect(engine.stopCalls, 1, reason: 'a clean stop is never retried');
-    });
+        await service.start(groups: const [], inboxRelays: const []);
+        expect(await service.stop(), LiveSyncStopOutcome.stopped);
+        expect(engine.stopCalls, 1, reason: 'a clean stop is never retried');
+      },
+    );
 
-    test('a SECOND stop still reports the guard the first one left held',
-        () async {
+    test('a SECOND stop still reports the guard the first one left '
+        'held', () async {
       // [stop] clears `_engine` before it returns, so the next stop finds
       // nothing to stop. Answering `idle` there — "nothing was holding
       // anything" — while the wedged core Rust reinstalled into `SESSION` still
@@ -936,7 +948,8 @@ void main() {
       expect(
         await service.stop(),
         LiveSyncStopOutcome.stillHolding,
-        reason: 'the state is a property of the process-global session, not '
+        reason:
+            'the state is a property of the process-global session, not '
             'of whether this object still has a handle to it',
       );
     });
@@ -963,7 +976,8 @@ void main() {
       expect(
         await service.stop(),
         LiveSyncStopOutcome.idle,
-        reason: 'with the latch discharged, an absent engine is genuinely '
+        reason:
+            'with the latch discharged, an absent engine is genuinely '
             'nothing to stop',
       );
     });
@@ -997,7 +1011,8 @@ void main() {
       expect(
         await service.stop(),
         LiveSyncStopOutcome.stillHolding,
-        reason: 'the start that would have proven the wedge gone did not '
+        reason:
+            'the start that would have proven the wedge gone did not '
             'happen, so the latch must survive it',
       );
     });
@@ -1019,7 +1034,8 @@ void main() {
       expect(
         engine.disposed,
         isTrue,
-        reason: 'the release must already have happened — the observer runs '
+        reason:
+            'the release must already have happened — the observer runs '
             'after it, precisely so it cannot prevent it',
       );
     });
@@ -1050,20 +1066,22 @@ void main() {
   });
 
   group('a start that succeeds', () {
-    test('reports the previous session drained, through the stop callback',
-        () async {
-      // The sharing-health model clears a held session on this report; a
-      // start is the proof, since Rust refuses a second session over a live
-      // one.
-      final seen = <LiveSyncStopOutcome>[];
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => _FakeEngine(),
-        onStopOutcome: seen.add,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
-      expect(seen, [LiveSyncStopOutcome.stopped]);
-    });
+    test(
+      'reports the previous session drained, through the stop callback',
+      () async {
+        // The sharing-health model clears a held session on this report; a
+        // start is the proof, since Rust refuses a second session over a live
+        // one.
+        final seen = <LiveSyncStopOutcome>[];
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => _FakeEngine(),
+          onStopOutcome: seen.add,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
+        expect(seen, [LiveSyncStopOutcome.stopped]);
+      },
+    );
   });
 
   group('who ended a start', () {
@@ -1171,60 +1189,86 @@ void main() {
     test('a burst open hands the engine its budget', () async {
       final (service, engine) = await started();
 
-      await service.openBackgroundBurstWithin(const Duration(seconds: 42));
+      await service.openBackgroundBurstWithin(
+        const Duration(seconds: 42),
+        sends: _sends,
+      );
 
       expect(engine.burstOpenBudgets, [BigInt.from(42000)]);
     });
 
-    test('a start into a burst starts the session into the burst with its '
-        'budget, and claims no foreground even with the app in front',
-        () async {
-      // A session started into a burst is the burst's to pause; a claim would
-      // make it the foreground's, which records and drives commits.
-      TestWidgetsFlutterBinding.ensureInitialized()
-          .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      addTearDown(service.stop);
-
-      await service.startIntoBurst(
-        groups: const [],
-        inboxRelays: const ['wss://inbox.example'],
-        budget: const Duration(seconds: 7),
-      );
-
-      expect(engine.calls, contains('startIntoBurst'));
-      expect(engine.burstStartBudgets, [BigInt.from(7000)]);
-      expect(engine.startInboxRelays, [
-        ['wss://inbox.example'],
-      ]);
-      expect(engine.foregroundClaims, isEmpty);
-      expect(service.isRunning, isTrue);
-    });
-
-    test('a burst opens through the BURST entry point, not the foreground one',
-        () async {
-      // The two Rust entry points exist because only the burst may consume a
-      // position in the inbox fold. Routing a burst through
-      // `resumeAfterBackground` compiles, runs, and silently leaves the fold
-      // never applied — so the distinction is only real if it is pinned here.
+    test('a burst whose word could not be read opens to receive, permitted '
+        'nothing, and makes no maintenance', () async {
       final (service, engine) = await started();
 
-      await service.openBackgroundBurstWithin(const Duration(seconds: 30));
-
-      expect(engine.burstOpenCalls, 1);
-      expect(
-        engine.resumeCalls,
-        0,
-        reason: 'the burst must never take the foreground re-anchor',
+      final opened = await service.openBackgroundBurstWithin(
+        const Duration(seconds: 42),
+        sends: null,
       );
+      await service.runBurstMaintenance(sends: null);
+
+      expect(opened, BurstOpenFfi.opened);
+      expect(engine.burstSends, [(permitted: false, epoch: BigInt.zero)]);
+      expect(engine.burstMaintenanceCalls, 0);
     });
 
-    test('the foreground re-anchor never advances the burst counter',
-        () async {
+    test(
+      'a start into a burst starts the session into the burst with its '
+      'budget, and claims no foreground even with the app in front',
+      () async {
+        // A session started into a burst is the burst's to pause; a claim would
+        // make it the foreground's, which records and drives commits.
+        TestWidgetsFlutterBinding.ensureInitialized()
+            .handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        addTearDown(service.stop);
+
+        await service.startIntoBurst(
+          groups: const [],
+          inboxRelays: const ['wss://inbox.example'],
+          budget: const Duration(seconds: 7),
+          sends: BackgroundSendsFfi(permitted: true, epoch: BigInt.two),
+        );
+
+        expect(engine.calls, contains('startIntoBurst'));
+        expect(engine.burstStartBudgets, [BigInt.from(7000)]);
+        expect(engine.burstSends, [(permitted: true, epoch: BigInt.two)]);
+        expect(engine.startInboxRelays, [
+          ['wss://inbox.example'],
+        ]);
+        expect(engine.foregroundClaims, isEmpty);
+        expect(service.isRunning, isTrue);
+      },
+    );
+
+    test(
+      'a burst opens through the BURST entry point, not the foreground one',
+      () async {
+        // The two Rust entry points exist because only the burst may consume a
+        // position in the inbox fold. Routing a burst through
+        // `resumeAfterBackground` compiles, runs, and silently leaves the fold
+        // never applied — so the distinction is only real if it is pinned here.
+        final (service, engine) = await started();
+
+        await service.openBackgroundBurstWithin(
+          const Duration(seconds: 30),
+          sends: _sends,
+        );
+
+        expect(engine.burstOpenCalls, 1);
+        expect(
+          engine.resumeCalls,
+          0,
+          reason: 'the burst must never take the foreground re-anchor',
+        );
+      },
+    );
+
+    test('the foreground re-anchor never advances the burst counter', () async {
       // The other half of the same promise: an app resume and the health
       // tick's whole-session repair must not consume a fold position, or an
       // active user could go a whole fold period without an inbox REQ.
@@ -1236,28 +1280,33 @@ void main() {
       expect(engine.burstOpenCalls, 0);
     });
 
-    test('a failed burst open throws, and carries none of the FFI detail',
-        () async {
-      // Unlike the foreground re-anchor (retried by the health tick and the
-      // next resume), a burst open has no redundancy: a caller that swallowed
-      // it would then wait out the whole backlog budget on a burst that never
-      // subscribed.
-      final (service, engine) = await started(
-        _FakeEngine(failBurstOpen: true),
-      );
+    test(
+      'a failed burst open throws, and carries none of the FFI detail',
+      () async {
+        // Unlike the foreground re-anchor (retried by the health tick and the
+        // next resume), a burst open has no redundancy: a caller that swallowed
+        // it would then wait out the whole backlog budget on a burst that never
+        // subscribed.
+        final (service, engine) = await started(
+          _FakeEngine(failBurstOpen: true),
+        );
 
-      await expectLater(
-        () => service.openBackgroundBurstWithin(const Duration(seconds: 30)),
-        throwsA(
-          isA<SubscriptionServiceException>().having(
-            (e) => e.message,
-            'message',
-            isNot(contains('deadbeef')),
+        await expectLater(
+          () => service.openBackgroundBurstWithin(
+            const Duration(seconds: 30),
+            sends: _sends,
           ),
-        ),
-      );
-      expect(engine.burstOpenCalls, 1);
-    });
+          throwsA(
+            isA<SubscriptionServiceException>().having(
+              (e) => e.message,
+              'message',
+              isNot(contains('deadbeef')),
+            ),
+          ),
+        );
+        expect(engine.burstOpenCalls, 1);
+      },
+    );
 
     test('opening a burst with no session answers no session, typed, never '
         'opened', () async {
@@ -1269,26 +1318,37 @@ void main() {
       );
 
       expect(
-        await service.openBackgroundBurstWithin(const Duration(seconds: 30)),
+        await service.openBackgroundBurstWithin(
+          const Duration(seconds: 30),
+          sends: _sends,
+        ),
         BurstOpenFfi.noSession,
       );
     });
 
-    test('an engine whose session stopped hands its no-session on, typed',
-        () async {
-      final (service, engine) = await started();
-      engine.burstOpenAnswer = BurstOpenFfi.noSession;
+    test(
+      'an engine whose session stopped hands its no-session on, typed',
+      () async {
+        final (service, engine) = await started();
+        engine.burstOpenAnswer = BurstOpenFfi.noSession;
 
-      expect(
-        await service.openBackgroundBurstWithin(const Duration(seconds: 30)),
-        BurstOpenFfi.noSession,
-      );
-      engine.burstOpenAnswer = BurstOpenFfi.opened;
-      expect(
-        await service.openBackgroundBurstWithin(const Duration(seconds: 30)),
-        BurstOpenFfi.opened,
-      );
-    });
+        expect(
+          await service.openBackgroundBurstWithin(
+            const Duration(seconds: 30),
+            sends: _sends,
+          ),
+          BurstOpenFfi.noSession,
+        );
+        engine.burstOpenAnswer = BurstOpenFfi.opened;
+        expect(
+          await service.openBackgroundBurstWithin(
+            const Duration(seconds: 30),
+            sends: _sends,
+          ),
+          BurstOpenFfi.opened,
+        );
+      },
+    );
 
     test('the backlog outcome is reported as the engine gave it', () async {
       final (service, engine) = await started();
@@ -1328,42 +1388,46 @@ void main() {
       expect(engine.pauseCalls, 1);
     });
 
-    test('a failing settle never throws — the pause behind it must still run',
-        () async {
-      // These are consecutive links on ONE `finally` path. A throw escaping
-      // the settle would skip the pause, so the burst's standing REQs and its
-      // sockets would stay open for the whole gap to the next burst — the
-      // always-on background socket, restored by an error path.
-      final logs = LogCapture.install();
+    test(
+      'a failing settle never throws — the pause behind it must still run',
+      () async {
+        // These are consecutive links on ONE `finally` path. A throw escaping
+        // the settle would skip the pause, so the burst's standing REQs and its
+        // sockets would stay open for the whole gap to the next burst — the
+        // always-on background socket, restored by an error path.
+        final logs = LogCapture.install();
 
-      final (service, engine) = await started(_FakeEngine(failSettle: true));
+        final (service, engine) = await started(_FakeEngine(failSettle: true));
 
-      await expectLater(service.settleBeforePause(), completes);
+        await expectLater(service.settleBeforePause(), completes);
 
-      expect(
-        engine.settleCalls,
-        1,
-        reason: 'anti-vacuity: it was called, and it threw',
-      );
-      final joined = logs.joined;
-      expect(joined, contains('settle failed'));
-      expect(
-        joined,
-        isNot(contains('deadbeef')),
-        reason: 'the FFI detail is remote text (Security Rule 8)',
-      );
-    });
+        expect(
+          engine.settleCalls,
+          1,
+          reason: 'anti-vacuity: it was called, and it threw',
+        );
+        final joined = logs.joined;
+        expect(joined, contains('settle failed'));
+        expect(
+          joined,
+          isNot(contains('deadbeef')),
+          reason: 'the FFI detail is remote text (Security Rule 8)',
+        );
+      },
+    );
 
-    test("a failing pause never throws — it is the caller's finally link",
-        () async {
-      // A throw here would REPLACE whatever failure aborted the burst with a
-      // less informative one, and the caller would lose the error it was
-      // handling.
-      final (service, engine) = await started(_FakeEngine(failPause: true));
+    test(
+      "a failing pause never throws — it is the caller's finally link",
+      () async {
+        // A throw here would REPLACE whatever failure aborted the burst with a
+        // less informative one, and the caller would lose the error it was
+        // handling.
+        final (service, engine) = await started(_FakeEngine(failPause: true));
 
-      await expectLater(service.pauseSubscriptions(), completes);
-      expect(engine.pauseCalls, 1);
-    });
+        await expectLater(service.pauseSubscriptions(), completes);
+        expect(engine.pauseCalls, 1);
+      },
+    );
 
     test('settle and pause with no session are no-ops', () async {
       final service = NostrSubscriptionService(
@@ -1375,8 +1439,7 @@ void main() {
       await expectLater(service.pauseSubscriptions(), completes);
     });
 
-    test('isPaused tracks the engine and is orthogonal to isRunning',
-        () async {
+    test('isPaused tracks the engine and is orthogonal to isRunning', () async {
       final (service, _) = await started();
       expect(service.isPaused, isFalse);
 
@@ -1385,12 +1448,16 @@ void main() {
       expect(
         service.isRunning,
         isTrue,
-        reason: 'a paused session is alive — it simply holds no REQ; a caller '
+        reason:
+            'a paused session is alive — it simply holds no REQ; a caller '
             'that read isRunning as "not paused" would re-anchor it and '
             'silently re-open standing REQs in the background',
       );
 
-      await service.openBackgroundBurstWithin(const Duration(seconds: 30));
+      await service.openBackgroundBurstWithin(
+        const Duration(seconds: 30),
+        sends: _sends,
+      );
       expect(service.isPaused, isFalse);
     });
 
@@ -1429,38 +1496,45 @@ void main() {
       expect(failing.isPaused, isTrue);
 
       await expectLater(
-        () => failing.openBackgroundBurstWithin(const Duration(seconds: 30)),
+        () => failing.openBackgroundBurstWithin(
+          const Duration(seconds: 30),
+          sends: _sends,
+        ),
         throwsA(isA<SubscriptionServiceException>()),
       );
       expect(failing.isPaused, isFalse);
     });
 
-    test('the pool count reports the REQs, where isPaused reports the intent',
-        () async {
-      // The two observables the background-burst promise can be read from, and
-      // the whole reason the count exists: the core raises `paused` as the
-      // FIRST statement of its pause and drops the REQs after it, so there is
-      // a real state — pause entered, subscriptions still registered — in which
-      // an `isPaused` oracle answers "nothing is standing" while something is.
-      final (service, engine) = await started();
-      engine.poolSubscriptions = 3;
+    test(
+      'the pool count reports the REQs, where isPaused reports the intent',
+      () async {
+        // The two observables the background-burst promise can be read from,
+        // and the whole reason the count exists: the core raises `paused` as
+        // the FIRST statement of its pause and drops the REQs after it, so
+        // there is a real state — pause entered, subscriptions still registered
+        // — in which an `isPaused` oracle answers "nothing is standing" while
+        // something is.
+        final (service, engine) = await started();
+        engine.poolSubscriptions = 3;
 
-      expect(service.isPaused, isFalse);
-      expect(await service.poolSubscriptionCount(), 3);
+        expect(service.isPaused, isFalse);
+        expect(await service.poolSubscriptionCount(), 3);
 
-      await service.pauseSubscriptions();
+        await service.pauseSubscriptions();
 
-      expect(service.isPaused, isTrue, reason: 'the intent flag is up');
-      expect(
-        await service.poolSubscriptionCount(),
-        3,
-        reason: 'and the REQs are still registered — an oracle built on the '
-            'flag would already be reporting the promise kept',
-      );
+        expect(service.isPaused, isTrue, reason: 'the intent flag is up');
+        expect(
+          await service.poolSubscriptionCount(),
+          3,
+          reason:
+              'and the REQs are still registered — an oracle built on the '
+              'flag would already be reporting the promise kept',
+        );
 
-      engine.poolSubscriptions = 0;
-      expect(await service.poolSubscriptionCount(), isZero);
-    });
+        engine.poolSubscriptions = 0;
+        expect(await service.poolSubscriptionCount(), isZero);
+      },
+    );
 
     test('a count with no session THROWS rather than answering zero', () async {
       // Zero is the PASSING value of "no standing REQ between bursts", so a
@@ -1477,58 +1551,66 @@ void main() {
       );
     });
 
-    test('a failed count read throws and carries none of the FFI detail',
-        () async {
-      final (service, engine) = await started(_FakeEngine(failPoolCount: true));
+    test(
+      'a failed count read throws and carries none of the FFI detail',
+      () async {
+        final (service, engine) = await started(
+          _FakeEngine(failPoolCount: true),
+        );
 
-      await expectLater(
-        service.poolSubscriptionCount,
-        throwsA(
-          isA<SubscriptionServiceException>().having(
-            (e) => e.message,
-            'message',
-            isNot(contains('deadbeef')),
+        await expectLater(
+          service.poolSubscriptionCount,
+          throwsA(
+            isA<SubscriptionServiceException>().having(
+              (e) => e.message,
+              'message',
+              isNot(contains('deadbeef')),
+            ),
           ),
-        ),
-      );
-      expect(engine.poolCountCalls, 1);
-    });
+        );
+        expect(engine.poolCountCalls, 1);
+      },
+    );
 
-    test('isPaused reads false with no engine, and logs a failed FFI read',
-        () async {
-      final logs = LogCapture.install();
+    test(
+      'isPaused reads false with no engine, and logs a failed FFI read',
+      () async {
+        final logs = LogCapture.install();
 
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => _FakeEngine(),
-      );
-      expect(service.isPaused, isFalse, reason: 'no engine yet');
-      expect(logs.lines, isEmpty, reason: 'no engine is not a failure');
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => _FakeEngine(),
+        );
+        expect(service.isPaused, isFalse, reason: 'no engine yet');
+        expect(logs.lines, isEmpty, reason: 'no engine is not a failure');
 
-      final live = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => _ThrowingPausedEngine(),
-      );
-      await live.start(groups: const [], inboxRelays: const []);
-      addTearDown(live.stop);
+        final live = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => _ThrowingPausedEngine(),
+        );
+        await live.start(groups: const [], inboxRelays: const []);
+        addTearDown(live.stop);
 
-      expect(
-        live.isPaused,
-        isFalse,
-        reason: 'fail safe: a caller that reads "not paused" re-anchors, '
-            'which is the recoverable direction',
-      );
-      // `false` is also what a genuinely un-paused engine answers, so a read
-      // that failed has to be visible somewhere or it is silent.
-      final joined = logs.joined;
-      expect(joined, contains('isPaused read failed'));
-      expect(
-        joined,
-        isNot(contains('deadbeef')),
-        reason: 'the thrown message embeds a fake group id; only the type may '
-            'ever be logged (Security Rule 8)',
-      );
-    });
+        expect(
+          live.isPaused,
+          isFalse,
+          reason:
+              'fail safe: a caller that reads "not paused" re-anchors, '
+              'which is the recoverable direction',
+        );
+        // `false` is also what a genuinely un-paused engine answers, so a read
+        // that failed has to be visible somewhere or it is silent.
+        final joined = logs.joined;
+        expect(joined, contains('isPaused read failed'));
+        expect(
+          joined,
+          isNot(contains('deadbeef')),
+          reason:
+              'the thrown message embeds a fake group id; only the type may '
+              'ever be logged (Security Rule 8)',
+        );
+      },
+    );
   });
 
   // The engine cannot see the screen. Every call that can put its session in
@@ -1606,7 +1688,8 @@ void main() {
             <bool>[],
             [false],
           ],
-          reason: 'only `resumed` is the foreground: anything else handed to '
+          reason:
+              'only `resumed` is the foreground: anything else handed to '
               'the engine as a claim lets a process nobody is looking at '
               'record and drive commits — and a claim that is not made is '
               'not asked of the engine at all',
@@ -1655,29 +1738,31 @@ void main() {
       expect(engine.networkChangeClaims, isEmpty);
     });
 
-    test('a network re-dial the engine refuses never throws and never leaks',
-        () async {
-      enter(AppLifecycleState.resumed);
-      final logs = LogCapture.install();
-      final engine = _FakeEngine(failNetworkChange: true);
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
-      addTearDown(service.stop);
+    test(
+      'a network re-dial the engine refuses never throws and never leaks',
+      () async {
+        enter(AppLifecycleState.resumed);
+        final logs = LogCapture.install();
+        final engine = _FakeEngine(failNetworkChange: true);
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
+        addTearDown(service.stop);
 
-      expect(
-        await service.reconnectAfterNetworkChange(),
-        isFalse,
-        reason: 'a failed re-dial is told apart, so its stamp is withdrawn',
-      );
+        expect(
+          await service.reconnectAfterNetworkChange(),
+          isFalse,
+          reason: 'a failed re-dial is told apart, so its stamp is withdrawn',
+        );
 
-      expect(engine.networkChangeClaims, [true]);
-      logs
-        ..assertContains('[Subscription] network re-dial failed: _Exception')
-        ..assertNoNeedles(const ['wss://relay.example.invalid']);
-    });
+        expect(engine.networkChangeClaims, [true]);
+        logs
+          ..assertContains('[Subscription] network re-dial failed: _Exception')
+          ..assertNoNeedles(const ['wss://relay.example.invalid']);
+      },
+    );
 
     group('settling the claim before a change the user asked for', () {
       NostrSubscriptionService serviceOver(_FakeEngine engine) =>
@@ -1710,37 +1795,44 @@ void main() {
         expect(engine.foregroundClaims, [true, true]);
       });
 
-      test('claims a session that was started before the app was resumed',
-          () async {
-        enter(AppLifecycleState.inactive);
-        final engine = _FakeEngine();
-        final service = serviceOver(engine);
-        await service.start(groups: const [], inboxRelays: const []);
-        addTearDown(service.stop);
-        expect(engine.foregroundClaims, isEmpty, reason: 'premise');
+      test(
+        'claims a session that was started before the app was resumed',
+        () async {
+          enter(AppLifecycleState.inactive);
+          final engine = _FakeEngine();
+          final service = serviceOver(engine);
+          await service.start(groups: const [], inboxRelays: const []);
+          addTearDown(service.stop);
+          expect(engine.foregroundClaims, isEmpty, reason: 'premise');
 
-        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        await service.settleForegroundClaim();
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await service.settleForegroundClaim();
 
-        expect(engine.foregroundClaims, [true]);
-      });
+          expect(engine.foregroundClaims, [true]);
+        },
+      );
 
-      test('asks nothing and waits for nothing while the app is not resumed',
-          () async {
-        enter(AppLifecycleState.paused);
-        final engine = _FakeEngine()..startGate = Completer<void>();
-        final service = serviceOver(engine);
-        final starting = service.start(groups: const [], inboxRelays: const []);
-        addTearDown(() async {
-          engine.startGate!.complete();
-          await starting;
-          await service.stop();
-        });
+      test(
+        'asks nothing and waits for nothing while the app is not resumed',
+        () async {
+          enter(AppLifecycleState.paused);
+          final engine = _FakeEngine()..startGate = Completer<void>();
+          final service = serviceOver(engine);
+          final starting = service.start(
+            groups: const [],
+            inboxRelays: const [],
+          );
+          addTearDown(() async {
+            engine.startGate!.complete();
+            await starting;
+            await service.stop();
+          });
 
-        await service.settleForegroundClaim();
+          await service.settleForegroundClaim();
 
-        expect(engine.foregroundClaims, isEmpty);
-      });
+          expect(engine.foregroundClaims, isEmpty);
+        },
+      );
 
       test('with no session it returns and claims nothing', () async {
         enter(AppLifecycleState.resumed);
@@ -1816,7 +1908,8 @@ void main() {
       expect(
         joined,
         isNot(contains('deadbeef')),
-        reason: 'the thrown message embeds a fake group id; only the type may '
+        reason:
+            'the thrown message embeds a fake group id; only the type may '
             'ever be logged (Security Rule 8)',
       );
     });
@@ -1853,18 +1946,25 @@ void main() {
       expect(
         engine.foregroundClaims,
         isEmpty,
-        reason: 'the app was resumed when the start was ASKED and paused when '
+        reason:
+            'the app was resumed when the start was ASKED and paused when '
             'it finished: a claim read at the call would have put a '
             'backgrounded process in the foreground lifecycle',
       );
       expect(
         engine.pauseCalls,
         1,
-        reason: 'a pause issued during a start never reached the engine: the '
+        reason:
+            'a pause issued during a start never reached the engine: the '
             'session is up, un-paused, behind a pause that believes it ended '
             'it',
       );
-      expect(engine.calls, ['start', 'started', 'pause']);
+      expect(engine.calls, [
+        'start',
+        'started',
+        'leaveFront',
+        'pause',
+      ], reason: 'told in front, it hears the departure once it can');
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await service.stop();
     });
@@ -1900,11 +2000,11 @@ void main() {
       );
       final starting = service.start(groups: const [], inboxRelays: const []);
       await pumpEventQueue();
-      expect(
-        engine.calls,
-        ['start', 'started', 'claim:true'],
-        reason: 'premise: the session is up and its claim is with the engine',
-      );
+      expect(engine.calls, [
+        'start',
+        'started',
+        'claim:true',
+      ], reason: 'premise: the session is up and its claim is with the engine');
 
       binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       final pausing = service.pauseSubscriptions();
@@ -1912,7 +2012,8 @@ void main() {
       expect(
         engine.pauseCalls,
         0,
-        reason: 'the engine cannot be made to drop a claim it is serving: a '
+        reason:
+            'the engine cannot be made to drop a claim it is serving: a '
             'pause waits for the start, claim included',
       );
 
@@ -2000,11 +2101,11 @@ void main() {
       );
       final starting = service.start(groups: const [], inboxRelays: const []);
       await pumpEventQueue();
-      expect(
-        first.calls,
-        ['start', 'started', 'claim:true'],
-        reason: 'premise: the first start is in its claim',
-      );
+      expect(first.calls, [
+        'start',
+        'started',
+        'claim:true',
+      ], reason: 'premise: the first start is in its claim');
       expect(await service.stop(), LiveSyncStopOutcome.stopped);
 
       final asked = service.start(groups: const [], inboxRelays: const []);
@@ -2033,125 +2134,136 @@ void main() {
       () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
     );
 
-    test("the engine's stop is issued while the start is still out, once",
-        () async {
-      final logs = LogCapture.install();
-      final seen = <LiveSyncStopOutcome>[];
-      final engine = _FakeEngine()..startGate = Completer<void>();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-        onStopOutcome: seen.add,
-      );
-      Object? startError;
-      final starting = service
-          .start(groups: const [], inboxRelays: const [])
-          .catchError((Object e) => startError = e);
-      await pumpEventQueue();
-      expect(engine.calls, ['start'], reason: 'premise: still in flight');
+    test(
+      "the engine's stop is issued while the start is still out, once",
+      () async {
+        final logs = LogCapture.install();
+        final seen = <LiveSyncStopOutcome>[];
+        final engine = _FakeEngine()..startGate = Completer<void>();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+          onStopOutcome: seen.add,
+        );
+        Object? startError;
+        final starting = service
+            .start(groups: const [], inboxRelays: const [])
+            .catchError((Object e) => startError = e);
+        await pumpEventQueue();
+        expect(engine.calls, ['start'], reason: 'premise: still in flight');
 
-      // The gate is never opened: nothing but the stop can end this start.
-      final stopping = service.stop();
-      await pumpEventQueue();
-      expect(
-        engine.calls,
-        ['start', 'stop'],
-        reason: 'the stop has not reached the engine while the start is '
-            'still out: it is waiting for a start nothing else can end',
-      );
-      final outcome = await stopping;
-      await starting;
+        // The gate is never opened: nothing but the stop can end this start.
+        final stopping = service.stop();
+        await pumpEventQueue();
+        expect(
+          engine.calls,
+          ['start', 'stop'],
+          reason:
+              'the stop has not reached the engine while the start is '
+              'still out: it is waiting for a start nothing else can end',
+        );
+        final outcome = await stopping;
+        await starting;
 
-      expect(
-        engine.calls,
-        ['start', 'stop'],
-        reason: 'a stop that waited for the start would still be waiting, and '
-            'one that stopped it twice would have torn down a second time',
-      );
-      expect(outcome, LiveSyncStopOutcome.stopped);
-      expect(seen, [LiveSyncStopOutcome.stopped], reason: 'reported once');
-      expect(engine.disposeCalls, 1);
-      expect(engine.foregroundClaims, isEmpty);
-      expect(service.isRunning, isFalse);
-      expect(startError, isA<SubscriptionServiceException>());
-      expect(
-        '$startError',
-        isNot(contains('failed to start')),
-        reason: 'the caller asked for the stop: this is not a failed start',
-      );
-      expect(logs.joined, isNot(contains('start failed')));
-    });
+        expect(
+          engine.calls,
+          ['start', 'stop'],
+          reason:
+              'a stop that waited for the start would still be waiting, and '
+              'one that stopped it twice would have torn down a second time',
+        );
+        expect(outcome, LiveSyncStopOutcome.stopped);
+        expect(seen, [LiveSyncStopOutcome.stopped], reason: 'reported once');
+        expect(engine.disposeCalls, 1);
+        expect(engine.foregroundClaims, isEmpty);
+        expect(service.isRunning, isFalse);
+        expect(startError, isA<SubscriptionServiceException>());
+        expect(
+          '$startError',
+          isNot(contains('failed to start')),
+          reason: 'the caller asked for the stop: this is not a failed start',
+        );
+        expect(logs.joined, isNot(contains('start failed')));
+      },
+    );
 
-    test('a start whose engine is not built yet builds it and starts nothing',
-        () async {
-      final building = Completer<_FakeEngine>();
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () => building.future,
-      );
-      final starting = service
-          .start(groups: const [], inboxRelays: const [])
-          .then<Object?>((_) => null, onError: (Object e) => e);
-      await pumpEventQueue();
+    test(
+      'a start whose engine is not built yet builds it and starts nothing',
+      () async {
+        final building = Completer<_FakeEngine>();
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () => building.future,
+        );
+        final starting = service
+            .start(groups: const [], inboxRelays: const [])
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        await pumpEventQueue();
 
-      var stopped = false;
-      final stopping = service.stop().whenComplete(() => stopped = true);
-      await pumpEventQueue();
-      expect(
-        stopped,
-        isFalse,
-        reason: 'premise: there is no engine to stop yet, so this one waits '
-            'for the factory',
-      );
+        var stopped = false;
+        final stopping = service.stop().whenComplete(() => stopped = true);
+        await pumpEventQueue();
+        expect(
+          stopped,
+          isFalse,
+          reason:
+              'premise: there is no engine to stop yet, so this one waits '
+              'for the factory',
+        );
 
-      building.complete(engine);
-      expect(await starting, isA<SubscriptionServiceException>());
-      expect(await stopping, LiveSyncStopOutcome.idle);
-      expect(
-        engine.calls,
-        isEmpty,
-        reason: 'the session was started behind a stop that had been asked '
-            'for before the engine existed',
-      );
-      expect(engine.disposeCalls, 1, reason: 'the built handle is released');
-      expect(service.isRunning, isFalse);
-    });
+        building.complete(engine);
+        expect(await starting, isA<SubscriptionServiceException>());
+        expect(await stopping, LiveSyncStopOutcome.idle);
+        expect(
+          engine.calls,
+          isEmpty,
+          reason:
+              'the session was started behind a stop that had been asked '
+              'for before the engine existed',
+        );
+        expect(engine.disposeCalls, 1, reason: 'the built handle is released');
+        expect(service.isRunning, isFalse);
+      },
+    );
 
-    test('a start that comes up behind the stop is stopped, never adopted',
-        () async {
-      // The engine's stop can run before the engine has installed the
-      // session it was asked to end. It then stops nothing and the start
-      // succeeds.
-      final engine = _FakeEngine()
-        ..startGate = Completer<void>()
-        ..stopEndsStart = false;
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      final starting = service
-          .start(groups: const [], inboxRelays: const [])
-          .then<Object?>((_) => null, onError: (Object e) => e);
-      await pumpEventQueue();
-      final stopping = service.stop();
-      await pumpEventQueue();
-      expect(engine.calls, ['start', 'stop'], reason: 'premise');
+    test(
+      'a start that comes up behind the stop is stopped, never adopted',
+      () async {
+        // The engine's stop can run before the engine has installed the
+        // session it was asked to end. It then stops nothing and the start
+        // succeeds.
+        final engine = _FakeEngine()
+          ..startGate = Completer<void>()
+          ..stopEndsStart = false;
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        final starting = service
+            .start(groups: const [], inboxRelays: const [])
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        await pumpEventQueue();
+        final stopping = service.stop();
+        await pumpEventQueue();
+        expect(engine.calls, ['start', 'stop'], reason: 'premise');
 
-      engine.startGate!.complete();
-      expect(await starting, isA<SubscriptionServiceException>());
-      expect(await stopping, LiveSyncStopOutcome.stopped);
+        engine.startGate!.complete();
+        expect(await starting, isA<SubscriptionServiceException>());
+        expect(await stopping, LiveSyncStopOutcome.stopped);
 
-      expect(
-        engine.calls,
-        ['start', 'stop', 'started', 'stop'],
-        reason: 'the session that came up is running in the engine with '
-            'nothing in Dart holding it',
-      );
-      expect(engine.foregroundClaims, isEmpty, reason: 'never claimed for');
-      expect(engine.disposeCalls, 1);
-      expect(service.isRunning, isFalse);
-    });
+        expect(
+          engine.calls,
+          ['start', 'stop', 'started', 'stop'],
+          reason:
+              'the session that came up is running in the engine with '
+              'nothing in Dart holding it',
+        );
+        expect(engine.foregroundClaims, isEmpty, reason: 'never claimed for');
+        expect(engine.disposeCalls, 1);
+        expect(service.isRunning, isFalse);
+      },
+    );
 
     test('a start that comes up behind the stop and will not stop is reported '
         'as still holding', () async {
@@ -2180,7 +2292,8 @@ void main() {
       expect(
         await stopping,
         LiveSyncStopOutcome.stillHolding,
-        reason: 'the pause reads `stopped` as a session it may hand to the '
+        reason:
+            'the pause reads `stopped` as a session it may hand to the '
             'foreground service, and releases its own handle on a guard the '
             'engine still holds',
       );
@@ -2188,53 +2301,58 @@ void main() {
       expect(await service.stop(), LiveSyncStopOutcome.stillHolding);
     });
 
-    test("the stop's retry runs on a handle the ended start has not released",
-        () async {
-      final engine = _FakeEngine()
-        ..startGate = Completer<void>()
-        ..failStopCalls = 1;
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      final starting = service
-          .start(groups: const [], inboxRelays: const [])
-          .then<Object?>((_) => null, onError: (Object e) => e);
-      await pumpEventQueue();
+    test(
+      "the stop's retry runs on a handle the ended start has not released",
+      () async {
+        final engine = _FakeEngine()
+          ..startGate = Completer<void>()
+          ..failStopCalls = 1;
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        final starting = service
+            .start(groups: const [], inboxRelays: const [])
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        await pumpEventQueue();
 
-      expect(
-        await service.stop(),
-        LiveSyncStopOutcome.stopped,
-        reason: 'the start it ended disposed the handle under the retry, '
-            'which then could only fail',
-      );
-      expect(await starting, isA<SubscriptionServiceException>());
-      expect(engine.stopCalls, 2);
-      expect(engine.disposeCalls, 1);
-    });
+        expect(
+          await service.stop(),
+          LiveSyncStopOutcome.stopped,
+          reason:
+              'the start it ended disposed the handle under the retry, '
+              'which then could only fail',
+        );
+        expect(await starting, isA<SubscriptionServiceException>());
+        expect(engine.stopCalls, 2);
+        expect(engine.disposeCalls, 1);
+      },
+    );
 
-    test('a stop that never drains is latched through an ended start',
-        () async {
-      final engine = _FakeEngine()
-        ..startGate = Completer<void>()
-        ..failStopCalls = 2;
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      final starting = service
-          .start(groups: const [], inboxRelays: const [])
-          .then<Object?>((_) => null, onError: (Object e) => e);
-      await pumpEventQueue();
+    test(
+      'a stop that never drains is latched through an ended start',
+      () async {
+        final engine = _FakeEngine()
+          ..startGate = Completer<void>()
+          ..failStopCalls = 2;
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        final starting = service
+            .start(groups: const [], inboxRelays: const [])
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        await pumpEventQueue();
 
-      expect(await service.stop(), LiveSyncStopOutcome.stillHolding);
-      await starting;
-      expect(
-        await service.stop(),
-        LiveSyncStopOutcome.stillHolding,
-        reason: 'the guard is still held, and the next pause must be told so',
-      );
-    });
+        expect(await service.stop(), LiveSyncStopOutcome.stillHolding);
+        await starting;
+        expect(
+          await service.stop(),
+          LiveSyncStopOutcome.stillHolding,
+          reason: 'the guard is still held, and the next pause must be told so',
+        );
+      },
+    );
 
     test('a stop issued during a start that fails is not left waiting, and '
         'the service starts again afterwards', () async {
@@ -2265,45 +2383,49 @@ void main() {
       await service.stop();
     });
 
-    test('a stop does not wait for a claim the engine is slow to take',
-        () async {
-      final engine = _FakeEngine()..claimGate = Completer<void>();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      final starting = service.start(groups: const [], inboxRelays: const []);
-      await pumpEventQueue();
-      expect(
-        engine.calls,
-        ['start', 'started', 'claim:true'],
-        reason: 'premise: the session is up and its claim is with the engine',
-      );
+    test(
+      'a stop does not wait for a claim the engine is slow to take',
+      () async {
+        final engine = _FakeEngine()..claimGate = Completer<void>();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        final starting = service.start(groups: const [], inboxRelays: const []);
+        await pumpEventQueue();
+        expect(
+          engine.calls,
+          ['start', 'started', 'claim:true'],
+          reason: 'premise: the session is up and its claim is with the engine',
+        );
 
-      // The claim's gate is still shut.
-      var answered = false;
-      final stopping = service.stop().whenComplete(() => answered = true);
-      await pumpEventQueue();
-      expect(
-        answered,
-        isTrue,
-        reason: 'the stop is waiting for the claim of a session that is '
-            "already this service's to stop",
-      );
-      expect(await stopping, LiveSyncStopOutcome.stopped);
-      expect(engine.calls, ['start', 'started', 'claim:true', 'stop']);
-      expect(engine.disposeCalls, 1);
-      expect(service.isRunning, isFalse);
+        // The claim's gate is still shut.
+        var answered = false;
+        final stopping = service.stop().whenComplete(() => answered = true);
+        await pumpEventQueue();
+        expect(
+          answered,
+          isTrue,
+          reason:
+              'the stop is waiting for the claim of a session that is '
+              "already this service's to stop",
+        );
+        expect(await stopping, LiveSyncStopOutcome.stopped);
+        expect(engine.calls, ['start', 'started', 'claim:true', 'stop']);
+        expect(engine.disposeCalls, 1);
+        expect(service.isRunning, isFalse);
 
-      engine.claimGate!.complete();
-      await expectLater(
-        starting,
-        throwsA(isA<SubscriptionStartEnded>()),
-        reason: 'the start returned normally over an engine a stop had '
-            'already taken: its caller adopts a running set with no session',
-      );
-      expect(service.isRunning, isFalse);
-    });
+        engine.claimGate!.complete();
+        await expectLater(
+          starting,
+          throwsA(isA<SubscriptionStartEnded>()),
+          reason:
+              'the start returned normally over an engine a stop had '
+              'already taken: its caller adopts a running set with no session',
+        );
+        expect(service.isRunning, isFalse);
+      },
+    );
 
     test('a second stop does not wait for the claim of a start the first '
         'one ended', () async {
@@ -2329,7 +2451,8 @@ void main() {
       expect(
         answered,
         isTrue,
-        reason: "a second pause's hand-off, or a logout, waited for a claim "
+        reason:
+            "a second pause's hand-off, or a logout, waited for a claim "
             'on an engine that is already down',
       );
       expect(await second, LiveSyncStopOutcome.idle);
@@ -2339,67 +2462,69 @@ void main() {
       expect(await starting, isA<SubscriptionStartEnded>());
     });
 
-    test('a stop ends a later start too, once an earlier one was adopted',
-        () async {
-      // What says "this start has adopted its engine" is cleared with the
-      // start. Left set, the next start's stop finds nothing to end.
-      final later = _FakeEngine()..startGate = Completer<void>();
-      final queued = [_FakeEngine(), later];
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => queued.removeAt(0),
-      );
-      await service.start(groups: const [], inboxRelays: const []);
-      expect(await service.stop(), LiveSyncStopOutcome.stopped);
+    test(
+      'a stop ends a later start too, once an earlier one was adopted',
+      () async {
+        // What says "this start has adopted its engine" is cleared with the
+        // start. Left set, the next start's stop finds nothing to end.
+        final later = _FakeEngine()..startGate = Completer<void>();
+        final queued = [_FakeEngine(), later];
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => queued.removeAt(0),
+        );
+        await service.start(groups: const [], inboxRelays: const []);
+        expect(await service.stop(), LiveSyncStopOutcome.stopped);
 
-      final starting = service
-          .start(groups: const [], inboxRelays: const [])
-          .then<Object?>((_) => null, onError: (Object e) => e);
-      await pumpEventQueue();
-      expect(later.calls, ['start'], reason: 'premise: still connecting');
+        final starting = service
+            .start(groups: const [], inboxRelays: const [])
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        await pumpEventQueue();
+        expect(later.calls, ['start'], reason: 'premise: still connecting');
 
-      final stopping = service.stop();
-      await pumpEventQueue();
-      expect(
-        later.calls,
-        ['start', 'stop'],
-        reason: 'the stop found no engine and no start it could end',
-      );
-      expect(await stopping, LiveSyncStopOutcome.stopped);
-      expect(await starting, isA<SubscriptionStartEnded>());
-      expect(service.isRunning, isFalse);
-    });
+        final stopping = service.stop();
+        await pumpEventQueue();
+        expect(later.calls, [
+          'start',
+          'stop',
+        ], reason: 'the stop found no engine and no start it could end');
+        expect(await stopping, LiveSyncStopOutcome.stopped);
+        expect(await starting, isA<SubscriptionStartEnded>());
+        expect(service.isRunning, isFalse);
+      },
+    );
 
-    test('a start a stop ends is told apart from one that failed, by type',
-        () async {
-      final ended = _FakeEngine()..startGate = Completer<void>();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => ended,
-      );
-      final starting = service
-          .start(groups: const [], inboxRelays: const [])
-          .then<Object?>((_) => null, onError: (Object e) => e);
-      await pumpEventQueue();
-      await service.stop();
-      expect(await starting, isA<SubscriptionStartEnded>());
+    test(
+      'a start a stop ends is told apart from one that failed, by type',
+      () async {
+        final ended = _FakeEngine()..startGate = Completer<void>();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => ended,
+        );
+        final starting = service
+            .start(groups: const [], inboxRelays: const [])
+            .then<Object?>((_) => null, onError: (Object e) => e);
+        await pumpEventQueue();
+        await service.stop();
+        expect(await starting, isA<SubscriptionStartEnded>());
 
-      final failing = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => _FakeEngine(failStart: true),
-      );
-      Object? failure;
-      try {
-        await failing.start(groups: const [], inboxRelays: const []);
-      } on Object catch (e) {
-        failure = e;
-      }
-      expect(failure, isA<SubscriptionServiceException>());
-      expect(failure, isNot(isA<SubscriptionStartEnded>()));
-    });
+        final failing = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => _FakeEngine(failStart: true),
+        );
+        Object? failure;
+        try {
+          await failing.start(groups: const [], inboxRelays: const []);
+        } on Object catch (e) {
+          failure = e;
+        }
+        expect(failure, isA<SubscriptionServiceException>());
+        expect(failure, isNot(isA<SubscriptionStartEnded>()));
+      },
+    );
 
-    test('a burst opened during a start waits for it, then opens',
-        () async {
+    test('a burst opened during a start waits for it, then opens', () async {
       // It used to throw at once on the missing engine: one failed open
       // counted toward a receive fault that is not one, and a publish with no
       // backlog wait in front of it.
@@ -2414,7 +2539,7 @@ void main() {
       Object? openError;
       var opened = false;
       final opening = service
-          .openBackgroundBurstWithin(const Duration(seconds: 30))
+          .openBackgroundBurstWithin(const Duration(seconds: 30), sends: _sends)
           .then<void>(
             (_) => opened = true,
             onError: (Object e) => openError = e,
@@ -2459,38 +2584,40 @@ void main() {
       await service.stop();
     });
 
-    test('a stop parked on the first of two overlapping starts ends both',
-        () async {
-      final building = Completer<_FakeEngine>();
-      var factoryCalls = 0;
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () {
-          factoryCalls++;
-          return building.future;
-        },
-      );
-      Future<Object?> ended(Future<void> start) =>
-          start.then<Object?>((_) => null, onError: (Object e) => e);
-      final first = ended(
-        service.start(groups: const [], inboxRelays: const []),
-      );
-      final second = ended(
-        service.start(groups: const [], inboxRelays: const []),
-      );
-      final stopping = service.stop();
-      await pumpEventQueue();
+    test(
+      'a stop parked on the first of two overlapping starts ends both',
+      () async {
+        final building = Completer<_FakeEngine>();
+        var factoryCalls = 0;
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () {
+            factoryCalls++;
+            return building.future;
+          },
+        );
+        Future<Object?> ended(Future<void> start) =>
+            start.then<Object?>((_) => null, onError: (Object e) => e);
+        final first = ended(
+          service.start(groups: const [], inboxRelays: const []),
+        );
+        final second = ended(
+          service.start(groups: const [], inboxRelays: const []),
+        );
+        final stopping = service.stop();
+        await pumpEventQueue();
 
-      building.complete(engine);
-      expect(await first, isA<SubscriptionServiceException>());
-      expect(await second, isA<SubscriptionServiceException>());
-      await stopping;
-      expect(factoryCalls, 1);
-      expect(engine.startCalls, 0);
-      expect(engine.disposeCalls, 1);
-      expect(service.isRunning, isFalse);
-    });
+        building.complete(engine);
+        expect(await first, isA<SubscriptionServiceException>());
+        expect(await second, isA<SubscriptionServiceException>());
+        await stopping;
+        expect(factoryCalls, 1);
+        expect(engine.startCalls, 0);
+        expect(engine.disposeCalls, 1);
+        expect(service.isRunning, isFalse);
+      },
+    );
 
     test('a second stop joins the one in flight', () async {
       final seen = <LiveSyncStopOutcome>[];
@@ -2514,7 +2641,8 @@ void main() {
       expect(
         secondAnswered,
         isFalse,
-        reason: 'it answered `idle` while the engine was still stopping: the '
+        reason:
+            'it answered `idle` while the engine was still stopping: the '
             'handoff reads that as a session it may give away',
       );
 
@@ -2601,7 +2729,8 @@ void main() {
       expect(
         ingested,
         isEmpty,
-        reason: "a location of the deleted identity's session reached the "
+        reason:
+            "a location of the deleted identity's session reached the "
             "next identity's location service",
       );
     });
@@ -2626,63 +2755,66 @@ void main() {
       parsing.complete();
       await pumpEventQueue();
 
-      expect(
-        ingested.map((l) => l.senderPubkey),
-        ['peer'],
-        reason: 'a foreground restart lost a peer fix until its next publish',
-      );
+      expect(ingested.map((l) => l.senderPubkey), [
+        'peer',
+      ], reason: 'a foreground restart lost a peer fix until its next publish');
     });
 
-    test('a start asked for while a stop is in flight brings nothing up',
-        () async {
-      final stopping = _FakeEngine()..stopGate = Completer<void>();
-      final fresh = _FakeEngine();
-      var built = 0;
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => built++ == 0 ? stopping : fresh,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
-      final stop = service.stop();
-      await pumpEventQueue();
+    test(
+      'a start asked for while a stop is in flight brings nothing up',
+      () async {
+        final stopping = _FakeEngine()..stopGate = Completer<void>();
+        final fresh = _FakeEngine();
+        var built = 0;
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => built++ == 0 ? stopping : fresh,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
+        final stop = service.stop();
+        await pumpEventQueue();
 
-      await expectLater(
-        service.start(groups: const [], inboxRelays: const []),
-        throwsA(isA<SubscriptionServiceException>()),
-      );
-      expect(
-        fresh.startCalls,
-        0,
-        reason: 'a second session was started over one still being torn '
-            'down, on the same MLS state',
-      );
-      expect(fresh.disposeCalls, 1);
+        await expectLater(
+          service.start(groups: const [], inboxRelays: const []),
+          throwsA(isA<SubscriptionServiceException>()),
+        );
+        expect(
+          fresh.startCalls,
+          0,
+          reason:
+              'a second session was started over one still being torn '
+              'down, on the same MLS state',
+        );
+        expect(fresh.disposeCalls, 1);
 
-      stopping.stopGate!.complete();
-      await stop;
-      expect(service.isRunning, isFalse);
-    });
+        stopping.stopGate!.complete();
+        await stop;
+        expect(service.isRunning, isFalse);
+      },
+    );
 
-    test('a deliberate stop still clears the engine in the call that asked',
-        () async {
-      // `_onStreamClosed` tells a deliberate stop from a death by finding no
-      // engine: the stop that ends the stream must already have cleared it.
-      final engine = _FakeEngine();
-      final service = NostrSubscriptionService(
-        router: _SpyRouter(),
-        engineFactory: () async => engine,
-      );
-      await service.start(groups: const [], inboxRelays: const []);
+    test(
+      'a deliberate stop still clears the engine in the call that asked',
+      () async {
+        // `_onStreamClosed` tells a deliberate stop from a death by finding no
+        // engine: the stop that ends the stream must already have cleared it.
+        final engine = _FakeEngine();
+        final service = NostrSubscriptionService(
+          router: _SpyRouter(),
+          engineFactory: () async => engine,
+        );
+        await service.start(groups: const [], inboxRelays: const []);
 
-      final stopping = service.stop();
-      expect(
-        service.isRunning,
-        isFalse,
-        reason: 'the engine was still held one turn after the stop was asked',
-      );
-      await stopping;
-      expect(engine.stopCalls, 1);
-    });
+        final stopping = service.stop();
+        expect(
+          service.isRunning,
+          isFalse,
+          reason: 'the engine was still held one turn after the stop was asked',
+        );
+        await stopping;
+        expect(engine.stopCalls, 1);
+      },
+    );
   });
 
   group('the strict lifecycle read', () {

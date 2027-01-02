@@ -45,8 +45,10 @@ import 'package:haven/src/services/android_background_location.dart';
 import 'package:haven/src/services/background_burst_coordinator.dart';
 import 'package:haven/src/services/background_idle_waiter.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/foreground_liveness_probe.dart';
+import 'package:haven/src/services/front_departure.dart';
 import 'package:haven/src/services/geolocator_location_service.dart';
 import 'package:haven/src/services/identity_service.dart' show Identity;
 import 'package:haven/src/services/live_sync_resubscriber.dart';
@@ -291,10 +293,9 @@ enum PausedRelayOwner {
 /// Derived from the teardown a cancelled burst still owes, not chosen. Consent
 /// is re-read between links, so what remains is at most:
 ///
-///  * the single-attempt location publish it is already inside —
-///    [kBurstPublishSecs] (`LOCATION_PUBLISH_ATTEMPTS` is 1, so
-///    `CONNECTION_TIMEOUT` 5 s + `LOCATION_ACK_WINDOW` 5 s, and the one
-///    authenticated resend a relay that asked for it is given, 22 s);
+///  * the one send it is already inside: a location ([kBurstPublishSecs]) or
+///    a change ([kBurstChangeSendSecs]), whichever is longer — one session
+///    carries one at a time;
 ///  * its own `settleBeforePause`, capped at [kBurstSettleCapSecs]; and
 ///  * the BOUNDED prefix of its `pauseSubscriptions` —
 ///    [kPauseBoundedSteps] × [kRelayLifecycleOpSecs] = 40 s.
@@ -315,7 +316,9 @@ enum PausedRelayOwner {
 /// [MapShell.releaseBurstPlaneOnOptOut] and [MapShell.reanchorOnResume].
 const Duration kOptOutBurstWait = Duration(
   seconds:
-      kBurstPublishSecs +
+      (kBurstChangeSendSecs > kBurstPublishSecs
+          ? kBurstChangeSendSecs
+          : kBurstPublishSecs) +
       kBurstSettleCapSecs +
       kPauseBoundedSteps * kRelayLifecycleOpSecs,
 );
@@ -868,6 +871,7 @@ class MapShell extends ConsumerStatefulWidget {
     required Future<void> Function() shutdownPublishPool,
     Future<void>? runningBurst,
     Duration burstWait = kOptOutBurstWait,
+    bool Function() inFront = appIsResumed,
   }) async {
     if (runningBurst != null) {
       try {
@@ -883,6 +887,8 @@ class MapShell extends ConsumerStatefulWidget {
         debugPrint('[MapShell] opt-out: burst failed: ${e.runtimeType}');
       }
     }
+    // The user came back during the wait: both planes are the foreground's.
+    if (inFront()) return;
     // Both calls happen HERE, in one synchronous sweep, so neither can starve
     // the other however long it takes to answer.
     final links = <Future<void>>[
@@ -910,8 +916,9 @@ class MapShell extends ConsumerStatefulWidget {
     }
   }
 
-  /// Re-anchors the engine's subscriptions on resume, and AGAIN if a burst
-  /// that was still in flight paused it underneath the foreground.
+  /// Re-anchors the engine's subscriptions on resume, and AGAIN if a burst, a
+  /// settle or a pause that was still in flight took it from under the
+  /// foreground.
   ///
   /// [burstInFlight] is the coordinator's `runningBurst` read at the resume
   /// instant, `null` when no burst was running.
@@ -920,7 +927,7 @@ class MapShell extends ConsumerStatefulWidget {
   /// the coordinator's own consent read (`burstEnabled`) cannot cancel it
   /// either — background sharing is still ON in the foreground. The
   /// coordinator therefore stops its teardown as soon as the foreground owns
-  /// the engine, which makes the common case cost one `isPaused` read here.
+  /// the engine, which makes the common case cost one state read here.
   /// What that cannot stop is a `pauseSubscriptions` ALREADY under way when
   /// the resume landed: it completes, and it completes after the re-anchor
   /// below.
@@ -930,10 +937,16 @@ class MapShell extends ConsumerStatefulWidget {
   /// `_fullRestart` declines while paused; only the heal's own paused-engine
   /// re-anchor ([reanchorPausedEngine]) gets to it, 90-150 s later.
   ///
+  /// A pause this side issued may also not have reached the engine yet, and
+  /// then lands behind the first re-anchor: `endsInFlight` is waited for with
+  /// the burst. What is read after the wait is `needsForegroundOpen`, not
+  /// `isPaused`: a burst whose teardown stopped at the handback leaves the
+  /// session in the burst, which a claim does not end.
+  ///
   /// The wait on [burstInFlight] is BOUNDED by [burstWait], the teardown a
   /// burst in flight still owes ([kOptOutBurstWait]). A burst whose link never
   /// returns — a pause parked behind a held engine lock — never completes, and
-  /// an unbounded wait here never reached the `isPaused` check below at all.
+  /// an unbounded wait here never reached the check below at all.
   /// The bound cancels nothing: the burst runs on, its teardown stops at the
   /// next link because the foreground owns the engine, and a pause that still
   /// lands after this check is the one [reanchorPausedEngine] repairs. The
@@ -948,16 +961,20 @@ class MapShell extends ConsumerStatefulWidget {
     Future<void>? burstInFlight,
     Duration burstWait = kOptOutBurstWait,
   }) async {
+    final ends = engine.endsInFlight;
     await _reanchor(engine);
-    if (burstInFlight == null) return;
+    if (burstInFlight == null && ends == null) return;
     try {
-      await burstInFlight.timeout(burstWait, onTimeout: () {});
+      await Future.wait<void>([
+        ?burstInFlight,
+        ?ends,
+      ]).timeout(burstWait, onTimeout: () => const []);
     } on Object catch (e) {
       debugPrint('[MapShell] resume: burst in flight failed: ${e.runtimeType}');
     }
-    if (!engine.isPaused) return;
+    if (!engine.needsForegroundOpen) return;
     debugPrint(
-      '[MapShell] resume: a burst paused the engine behind the re-anchor — '
+      '[MapShell] resume: the engine was taken behind the re-anchor — '
       're-anchoring again',
     );
     await _reanchor(engine);
@@ -1371,7 +1388,6 @@ class _MapShellState extends ConsumerState<MapShell>
   /// glance after a real gap.
   DateTime? _lastReanchorAt;
 
-
   // ---- Motion-triggered publish state ----
   //
   // Piggybacks on the GPS stream that the map page already consumes
@@ -1447,10 +1463,28 @@ class _MapShellState extends ConsumerState<MapShell>
   /// detach branch and [dispose] reach them without `ref`.
   late final SystemActivityExcursions _excursions;
 
+  /// Hears what a background isolate left word of: a relay took a change, so
+  /// an earlier refusal of one over the clock is answered.
+  void _settleChangeTakenMark() => unawaited(
+    ref
+        .read(changeTakenMarkProvider)
+        .settle(ref.read(clockSkewDetectorProvider)),
+  );
+
   @override
   void initState() {
     super.initState();
     _excursions = ref.read(systemActivityExcursionsProvider);
+    _departure = FrontDeparture(
+      startedInFront: appIsResumed(),
+      leaveFront: () =>
+          (mounted ? ref.read(subscriptionServiceProvider) : _liveSync)
+              ?.leaveFront(),
+      backgroundSharing: () => ref.read(backgroundSharingProvider),
+      endBackgroundSends: () =>
+          (mounted ? ref.read(relayServiceProvider) : _publishPool)
+              ?.endBackgroundSends(),
+    );
     WidgetsBinding.instance.addObserver(this);
     _startTimers(atMount: true);
     if (liveSyncEnabled) _networkReconnector.startAtMount();
@@ -1470,20 +1504,21 @@ class _MapShellState extends ConsumerState<MapShell>
     // The foreground stamp, or — mounted under `paused` — the pause the mount
     // missed, which cancels what `_startTimers` just armed.
     gateMount();
+    if (appIsResumed()) _settleChangeTakenMark();
     // The re-subscriber's running set holds the previous identity's circles:
     // kept across a logout, the next identity's first delta would unsubscribe
     // them on its own session. The next heal installs a fresh one.
-    _identitySub = ref.listenManual<AsyncValue<Identity?>>(
-      identityProvider,
-      (previous, next) {
-        if (MapShell.identityEnded(
-          before: previous?.valueOrNull?.pubkeyHex,
-          after: next.valueOrNull?.pubkeyHex,
-        )) {
-          _forgetLiveSyncInstall();
-        }
-      },
-    );
+    _identitySub = ref.listenManual<AsyncValue<Identity?>>(identityProvider, (
+      previous,
+      next,
+    ) {
+      if (MapShell.identityEnded(
+        before: previous?.valueOrNull?.pubkeyHex,
+        after: next.valueOrNull?.pubkeyHex,
+      )) {
+        _forgetLiveSyncInstall();
+      }
+    });
     // Pre-warm relay service, then fire startup tasks.
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       // Defence in depth: the AppRouter gate should never mount MapShell
@@ -2087,43 +2122,39 @@ class _MapShellState extends ConsumerState<MapShell>
   /// it.
   BackgroundBurstCoordinator _installBurstCoordinator() {
     final scheduler = ref.read(locationPublishSchedulerProvider.notifier);
-    final coordinator =
-        _burstCoordinator ??= BackgroundBurstCoordinator(
-          engine: ref.read(subscriptionServiceProvider),
-          publisher: scheduler,
-          maintenance: ref.read(maintenanceSchedulerProvider.notifier),
-          stagger: ref.read(locationPublishStaggerProvider),
-          shutdownPublishPool: _shutdownPublishPool,
-          // The burst awaits its OWN publishes by structure, but the pool is
-          // not the burst's: the motion trigger, a leave's carry-on or a
-          // drive keeps running while backgrounded on iOS over the same one,
-          // unawaited by the coordinator, and `shutdownPublishPool`
-          // disconnects with no drain. The core forks nothing under it
-          // (`NostrRelayService.inFlightDrives`), but the drive is cut short;
-          // this read lets the teardown wait for every driver entry in
-          // flight. Read off the pool the shutdown closes, so it reads no
-          // provider and holds after an unmount.
-          pendingCommitCritical: () => _publishPool?.inFlightDrives,
-          burstEnabled: () => mounted && ref.read(backgroundSharingProvider),
-          foregrounded: () => _foregroundOwnsEngine,
-          prepareStartIntoBurst: _prepareStartIntoBurst,
-          receiveWithoutSession: liveSyncEnabled
-              ? null
-              : _receiveBeforeBurstSeal,
-          onOpenOutcome: (failures) {
-            if (!mounted) return;
-            MapShell.recordBurstOpenOutcome(
-              ref.read(sharingHealthProvider.notifier),
-              failures,
-            );
-          },
-          onStalled: () {
-            if (!mounted) return;
-            MapShell.recordBurstStalled(
-              ref.read(sharingHealthProvider.notifier),
-            );
-          },
+    final coordinator = _burstCoordinator ??= BackgroundBurstCoordinator(
+      engine: ref.read(subscriptionServiceProvider),
+      publisher: scheduler,
+      maintenance: ref.read(maintenanceSchedulerProvider.notifier),
+      stagger: ref.read(locationPublishStaggerProvider),
+      gate: ref.read(backgroundSendsGateProvider),
+      shutdownPublishPool: _shutdownPublishPool,
+      // The burst awaits its OWN publishes by structure, but the pool is
+      // not the burst's: the motion trigger, a leave's carry-on or a
+      // drive keeps running while backgrounded on iOS over the same one,
+      // unawaited by the coordinator, and `shutdownPublishPool`
+      // disconnects with no drain. The core forks nothing under it
+      // (`NostrRelayService.inFlightDrives`), but the drive is cut short;
+      // this read lets the teardown wait for every driver entry in
+      // flight. Read off the pool the shutdown closes, so it reads no
+      // provider and holds after an unmount.
+      pendingCommitCritical: () => _publishPool?.inFlightDrives,
+      burstEnabled: () => mounted && ref.read(backgroundSharingProvider),
+      foregrounded: () => _foregroundOwnsEngine,
+      prepareStartIntoBurst: _prepareStartIntoBurst,
+      receiveWithoutSession: liveSyncEnabled ? null : _receiveBeforeBurstSeal,
+      onOpenOutcome: (failures) {
+        if (!mounted) return;
+        MapShell.recordBurstOpenOutcome(
+          ref.read(sharingHealthProvider.notifier),
+          failures,
         );
+      },
+      onStalled: () {
+        if (!mounted) return;
+        MapShell.recordBurstStalled(ref.read(sharingHealthProvider.notifier));
+      },
+    );
     _burstScheduler = scheduler;
     // Backgrounded again, whether this built the coordinator or reused it: one
     // instance serves every pause of the mount, so the handback flag has to be
@@ -2170,10 +2201,11 @@ class _MapShellState extends ConsumerState<MapShell>
     final inboxRelays = await ref.read(inboxRelaysProvider.future);
     if (!mounted) return null;
     final groups = LiveSyncResubscriber.groupsForCircles(circles);
-    return () => engine.startIntoBurst(
+    return (BackgroundSendsRead sends) async => engine.startIntoBurst(
       groups: groups,
       inboxRelays: inboxRelays,
       budget: budget,
+      sends: await sends(),
     );
   }
 
@@ -2507,12 +2539,17 @@ class _MapShellState extends ConsumerState<MapShell>
     return true;
   }
 
+  /// What tells the session and the background sends that the app has left.
+  late final FrontDeparture _departure;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // `inactive`/`hidden` are deliberately not distinct from paused/resumed:
-    // iOS always sandwiches `inactive` between the two authoritative states,
-    // so gating on paused/resumed alone cannot strand the foreground-active
-    // hint.
+    _departure.onState(state);
+    // Nothing below acts on `inactive` or `hidden`. A visible Haven goes on
+    // sharing when it only loses the focus, and what may not wait for the
+    // `paused` behind a `hidden` is the departure above. The
+    // foreground-active hint moves with paused/resumed alone: every way out
+    // ends in the one, and every return to the focus in the other.
     //
     // `detached` IS distinct, and is handled below — it is the only lifecycle
     // signal that says this isolate is going away while it can still act.
@@ -2571,6 +2608,7 @@ class _MapShellState extends ConsumerState<MapShell>
   /// the ordinary self-heal, so this is safe to do on a signal that does not
   /// always mean death.
   Future<void> _onDetached() async {
+    _departure.leave();
     // Stop the periodic backstop first: a tick landing mid-teardown would race
     // the stop below with a restart, which is the one thing that could leave a
     // fresh session orphaned instead of releasing the old one.
@@ -2622,7 +2660,10 @@ class _MapShellState extends ConsumerState<MapShell>
   // So it stops there; the resume has redone the rest. Pinned by
   // `test/lints/lifecycle_handler_reread_test.dart`.
   Future<void> _onPaused() async {
-    // FIRST, for the same reason `_onDetached` states: a heal tick landing
+    // Before all else: what follows may wait, and a call already waiting for
+    // the session may not go on as the foreground's.
+    final bgEnabled = _departure.leave();
+    // Then, for the same reason `_onDetached` states: a heal tick landing
     // mid-pause would restart the engine while the Android branch below is
     // stopping it to hand the MLS session over — leaving a FRESH session
     // holding the Rule-14 guard the foreground service is waiting for, which
@@ -2633,8 +2674,6 @@ class _MapShellState extends ConsumerState<MapShell>
     _healBackstop.stop();
     _networkReconnector.stop();
     final turn = _lifecycleTurn;
-
-    final bgEnabled = ref.read(backgroundSharingProvider);
 
     // The engine's stop, as this pause's first act on every branch that stops
     // it. Before this the Android hand-off issued it behind two awaited
@@ -3137,7 +3176,7 @@ class _MapShellState extends ConsumerState<MapShell>
     // `liveSyncEnabled == false` builds and would shadow the unified one.
   }
 
-  /// Runs a fork-safe, cursor-anchored receive-only catch-up sweep (M7).
+  /// Runs a fork-safe, cursor-anchored catch-up sweep (M7).
   ///
   /// Replaces the bare background location poll: a commit that arrives while
   /// backgrounded is applied SAFELY (the sweep gates every decrypt on the
@@ -3166,8 +3205,8 @@ class _MapShellState extends ConsumerState<MapShell>
   // await returns, the pause has then run, and what this method has not yet
   // done — ending the handoff, the heal, every timer — must not land on top
   // of it. It stops for a later pause (or resume) only: an app that is merely
-  // `inactive` again is still on screen, and a detach reaches this shell
-  // behind the `paused` the framework dispatches ahead of it.
+  // `inactive` again is still on screen and still shares, and a `hidden` or a
+  // detach reaches this shell with the `paused` of the same departure.
   Future<void> _onResumed() async {
     final turn = _lifecycleTurn;
     // The pause closed the location service's in-memory cache; nothing is
@@ -3193,6 +3232,10 @@ class _MapShellState extends ConsumerState<MapShell>
     // foreground, so nothing else cancels a burst that started at the pause
     // instant and is still running 1-3 s later when the user comes back.
     _foregroundOwnsEngine = true;
+    // And what the flag cannot reach: a background call past its last read of
+    // it, waiting for the session, sends nothing new. A return from `inactive`
+    // alone has none, and ends nothing of what Haven sent while visible.
+    _departure.comeBack();
     // Take the publish ticks back from the burst coordinator. This one line is
     // the whole of "the foreground publishes directly": with no sink a tick is
     // published here and now, over the engine's own standing subscription,
@@ -3293,6 +3336,10 @@ class _MapShellState extends ConsumerState<MapShell>
       }
     }
 
+    // After the wait above, so a cycle the service was finishing has left its
+    // word.
+    _settleChangeTakenMark();
+
     // End the pause-time MLS handoff before the debounce and before the heal
     // below. Everything that follows — the heal's engine restart, the
     // publisher invalidations, the resume catch-up — needs the circle manager,
@@ -3331,8 +3378,11 @@ class _MapShellState extends ConsumerState<MapShell>
     // materialisation and an FFI NIP-59 unwrap, and every REQ re-advertises
     // that `#p` query. Ten glances must not be ten of those.
     //
-    // A PAUSED engine bypasses the throttle, because the throttle's premise
-    // does not hold for it: "a second re-anchor inside 60 s re-queries a window
+    // An engine only an open brings back bypasses the throttle
+    // (`needsForegroundOpen`: paused, in a burst, or under a settle or pause
+    // that has not returned): a claim, which the heal below makes at every
+    // resume, undoes none of those. The throttle's premise does not hold for a
+    // PAUSED one: "a second re-anchor inside 60 s re-queries a window
     // the first already covered" is true of a LIVE engine, which kept its REQs
     // and its cursors moving. A paused one holds no REQ at all, so it covered
     // nothing, and a glance landing inside 60 s of the last background burst
@@ -3356,7 +3406,7 @@ class _MapShellState extends ConsumerState<MapShell>
     final burstInFlight = _burstCoordinator?.runningBurst;
     final resumeAt = DateTime.now();
     if (liveSyncEnabled &&
-        (engine.isPaused ||
+        (engine.needsForegroundOpen ||
             burstInFlight != null ||
             MapShell.liveReanchorDue(
               redialDue: _networkReconnector.redialDue,

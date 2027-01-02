@@ -1,1252 +1,549 @@
-//! Lifetime-aware `KeyPackage` rotation, end-to-end over in-process relays.
+//! `KeyPackage` rotation, end to end over loopback relays.
 //!
-//! These tests mirror the FFI orchestration in `rust_builder`'s
-//! `maintain_key_package` (which cannot be compiled from `haven-core`): they
-//! mint REAL MLS `KeyPackages` through a real `SessionManager`, read the
-//! lifetime off those bytes, run the pure decision core, publish the resulting
-//! event to a `MockRelay`, and then re-probe the relay to prove what a peer
-//! would actually fetch.
+//! A `KeyPackage` carries an MLS lifetime, and an inviter refuses one that
+//! has run out, so a package is replaced in its own slot long before then.
+//! What these tests hold is that the replacement is new material under the
+//! slot inviters already know, that it wins that slot on every relay, that
+//! healing a relay moves no schedule, and that the key a package leaves
+//! behind opens nothing once it is deleted.
 //!
-//! # What is being defended
-//!
-//! An `OpenMLS` `KeyPackage` stops validating at `Lifetime.not_after` — 84 days
-//! for the default Haven inherits, which is also the Marmot maximum. Past that
-//! instant the kind-30443 is still on the relay, still fetchable, still
-//! well-formed, and every `Add` referencing it fails RFC 9420 validation. The
-//! account becomes **silently uninvitable** with no error anywhere on the
-//! publishing device.
-//!
-//! A heal republishes the tracked package's signed event byte for byte
-//! ([`a_heal_republishes_the_tracked_event_and_the_rotation_clock_does_not_move`]),
-//! and the rotation clock is read off the package, never off an event stamp:
-//! moving a package into another slot signs a NEW event for OLD material
-//! ([`a_repoint_does_not_reset_the_rotation_clock`]). The reference app ages
-//! `KeyPackages` off the event timestamp; had Haven copied it, a re-signed
-//! event would push the rotation out while the real `not_after` ticked down.
+//! Every tick is [`CircleManager::maintain_key_package`], the one the app
+//! runs; the device's clock is stepped where a user would have waited.
 
 mod helpers;
 
-use haven_core::nostr::mls::SessionManager;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use cgka_engine::key_package::{key_package_metadata, KeyPackageMetadata};
+use cgka_traits::maintenance::KeyPackageLifecycleState;
+use haven_core::circle::{CircleConfig, CircleError, MemberKeyPackage, RelayType};
+use haven_core::nostr::mls::types::KeyPackageAdmission;
 use haven_core::relay::maintenance::{
-    build_kp_maintenance_events, build_kp_maintenance_events_reusing, decide_kp_maintenance,
-    kp_event_is_pre_migration, monotonic_kp_created_at, now_secs, read_kp_lifetime,
-    KeyPackageLifetime, KpMaintenanceDecision, RelayKpEntry, RelayKpPerRelay, RelayKpSnapshot,
-    TrackedKpLifetime, TrackedKpSlot,
+    is_conformant_slot_id, key_package_from_event, kp_event_d_tag, kp_event_is_pre_migration,
+    KpMaintenanceAction, KpMaintenanceOutcome,
 };
-use haven_core::relay::{PublishResult, RelayManager};
-use nostr::{Keys, Kind};
-use nostr_relay_builder::MockRelay;
+use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
+use haven_core::relay::{RelayManager, VerifiedEvent};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Kind, Tag, Timestamp};
+use openmls::prelude::tls_codec::Deserialize as _;
+use openmls::prelude::{MlsMessageBodyIn, MlsMessageIn, ProtocolVersion};
+use openmls_rust_crypto::RustCrypto;
 
-use helpers::{cleanup_dir, unique_temp_dir};
+use helpers::{create_key_package_event, CircleMember, ClosedMember};
 
-/// The `OpenMLS`/Marmot maximum lifetime span: 84 days + a 1 h skew margin.
-const SPAN: u64 = 7_261_200;
+const KEY_PACKAGE: Kind = Kind::Custom(30443);
+const DAY_SECS: u64 = 86_400;
+/// Past the spacing of two passes, and far short of anything else due.
+const A_MINUTE: Duration = Duration::from_secs(60);
+/// Past MDK's longest wait before it sends an unacknowledged package again.
+const AN_HOUR: Duration = Duration::from_secs(3_600);
+/// Before the earliest instant MDK schedules a package's refresh for.
+const FIVE_DAYS: Duration = Duration::from_secs(5 * DAY_SECS);
+/// Past the latest instant MDK schedules a package's refresh for.
+const EIGHT_DAYS: Duration = Duration::from_secs(8 * DAY_SECS);
+/// Past a minted package's `not_after`, whatever second it was minted in.
+const THIRTY_ONE_DAYS: Duration = Duration::from_secs(31 * DAY_SECS);
 
-// ---------------------------------------------------------------------------
-// Harness — mirrors the FFI's probe → decide → publish → re-probe loop.
-// ---------------------------------------------------------------------------
-
-/// A device with a live MLS session, standing in for one Haven install.
-struct Device {
-    session: SessionManager,
-    keys: Keys,
-    dir: std::path::PathBuf,
+/// A relay that serves what it keeps, on `device`'s own `KeyPackage` list.
+fn own_relay(device: &CircleMember) -> ScriptedRelay {
+    let own = ScriptedRelay::start();
+    own.serve_kept();
+    device
+        .circle
+        .add_user_relay(own.url(), RelayType::KeyPackage)
+        .expect("an own relay");
+    own
 }
 
-impl Device {
-    fn new(prefix: &str) -> Self {
-        let dir = unique_temp_dir(prefix);
-        let keys = Keys::generate();
-        let session = SessionManager::new_unencrypted(&dir, &keys).expect("session");
-        Self { session, keys, dir }
-    }
+async fn tick(device: &CircleMember) -> KpMaintenanceOutcome {
+    device
+        .circle
+        .maintain_key_package()
+        .await
+        .expect("the tick runs")
 }
 
-impl Drop for Device {
-    fn drop(&mut self) {
-        cleanup_dir(&self.dir);
-    }
+async fn tick_after(device: &CircleMember, wait: Duration) -> KpMaintenanceOutcome {
+    device.clocks.advance(wait);
+    tick(device).await
 }
 
-/// Extracts a kind-30443 event's NIP-33 `d` tag (mirrors the FFI helper).
-fn kp_d_tag(ev: &nostr::Event) -> String {
-    ev.tags
-        .iter()
-        .find_map(|t| {
-            let s = t.as_slice();
-            (s.len() >= 2 && s[0] == "d").then(|| s[1].clone())
-        })
-        .unwrap_or_default()
-}
-
-/// The FFI's per-relay snapshot construction, verbatim.
-async fn kp_snapshot(
-    mgr: &RelayManager,
-    author: nostr::PublicKey,
-    relays: &[String],
-) -> RelayKpSnapshot {
-    let filter = nostr::Filter::new()
-        .kind(Kind::Custom(30443))
-        .author(author)
-        .limit(64);
-    let per_relay = mgr.fetch_events_per_relay(filter, relays).await.unwrap();
-    let mut responders = Vec::new();
-    for o in &per_relay {
-        if !o.responded {
-            continue;
-        }
-        responders.push(RelayKpPerRelay {
-            relay_url: o.relay_url.clone(),
-            canonical: o
-                .events
-                .iter()
-                .map(|ev| RelayKpEntry {
-                    d_tag: kp_d_tag(ev),
-                    event_id: ev.id.to_hex(),
-                    created_at: ev.created_at.as_secs(),
-                    pre_migration: false,
-                })
-                .collect(),
-        });
-    }
-    RelayKpSnapshot { responders }
-}
-
-/// Every kind-30443 the relay currently serves for `author`, newest first.
-async fn fetch_slot(
-    mgr: &RelayManager,
-    author: nostr::PublicKey,
-    relays: &[String],
-    d: &str,
-) -> Vec<nostr::Event> {
-    let filter = nostr::Filter::new()
-        .kind(Kind::Custom(30443))
-        .author(author)
-        .limit(64);
-    let per_relay = mgr.fetch_events_per_relay(filter, relays).await.unwrap();
-    let mut events: Vec<nostr::Event> = per_relay
+fn key_packages_on(relay: &ScriptedRelay) -> Vec<Event> {
+    relay
+        .published()
         .into_iter()
-        .flat_map(|o| o.events)
-        .filter(|e| kp_d_tag(e) == d)
-        .collect();
-    events.sort_by_key(|e| std::cmp::Reverse(e.created_at.as_secs()));
-    events
+        .filter(|event| event.kind == KEY_PACKAGE)
+        .collect()
 }
 
-/// Reads every kind-30443 the relays serve for `author` until `want` holds,
-/// and fails loudly if it never does.
-///
-/// Not a sleep: each attempt is a real REQ → EOSE round trip, and an OK-acked
-/// write is already stored, so the first attempt normally suffices.
-async fn served_until(
-    mgr: &RelayManager,
-    author: nostr::PublicKey,
-    relays: &[String],
-    what: &str,
-    want: impl Fn(&[nostr::Event]) -> bool,
-) -> Vec<nostr::Event> {
-    for _ in 0..25 {
-        let filter = nostr::Filter::new()
-            .kind(Kind::Custom(30443))
-            .author(author)
-            .limit(64);
-        let served: Vec<nostr::Event> = mgr
-            .fetch_events_per_relay(filter, relays)
-            .await
-            .unwrap()
-            .into_iter()
-            .flat_map(|o| o.events)
-            .collect();
-        if want(&served) {
-            return served;
-        }
-    }
-    panic!("the relay never reached the expected state: {what}");
+/// MDK's record of `device`'s `KeyPackage`. It holds private material:
+/// compared, never printed.
+async fn record(device: &CircleMember) -> KeyPackageLifecycleState {
+    device
+        .host()
+        .reading()
+        .await
+        .expect("the session reads")
+        .key_package_maintenance_status()
+        .unwrap_or_else(|_| panic!("the record is read"))
+        .expect("a package is tracked")
 }
 
-/// Asserts every relay in `relays` acknowledged `published`: a relay stores
-/// an event before it acknowledges it, so the next probe reads it.
-fn stored(published: &PublishResult, relays: &[String]) {
-    assert_eq!(
-        published.accepted_by.len(),
-        relays.len(),
-        "every relay acknowledged the write"
-    );
+fn metadata_of(event: &Event) -> KeyPackageMetadata {
+    key_package_metadata(&key_package_from_event(event).expect("a package"))
+        .unwrap_or_else(|_| panic!("the package is read"))
 }
 
-/// A lifetime whose rotation threshold falls exactly at `now`.
-fn lifetime_due_at(now: u64) -> KeyPackageLifetime {
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )]
-    let elapsed = (SPAN as f64 * 0.75) as u64;
-    KeyPackageLifetime::new(now - elapsed, now - elapsed + SPAN)
+/// The public key a Welcome for the package in `event` is sealed to.
+fn init_key(event: &Event) -> Vec<u8> {
+    let bytes = BASE64.decode(&event.content).expect("base64");
+    let MlsMessageBodyIn::KeyPackage(package) = MlsMessageIn::tls_deserialize_exact(&bytes)
+        .expect("a framed MLS message")
+        .extract()
+    else {
+        panic!("the content is a KeyPackage");
+    };
+    package
+        .validate(&RustCrypto::default(), ProtocolVersion::Mls10)
+        .expect("the package validates")
+        .hpke_init_key()
+        .as_slice()
+        .to_vec()
 }
 
-// ---------------------------------------------------------------------------
-// 1. A past-threshold package is re-minted into the SAME `d`.
-// ---------------------------------------------------------------------------
+/// The event in `device`'s own slot as another writer of the account would
+/// sign it, dated `created_at`.
+fn foreign_in_slot(device: &CircleMember, like: &Event, created_at: u64) -> Event {
+    EventBuilder::new(KEY_PACKAGE, like.content.clone())
+        .tags(like.tags.iter().cloned())
+        .custom_created_at(Timestamp::from_secs(created_at))
+        .finalize(&device.keys)
+        .expect("signed")
+}
 
+async fn puts(relay: &ScriptedRelay, event: &Event) {
+    let sent = RelayManager::new()
+        .publish_event(event, &[relay.url().to_owned()])
+        .await
+        .expect("the event is sent");
+    assert_eq!(sent.accepted_by.len(), 1, "premise: the relay serves it");
+}
+
+// ── Replaced in its slot, at its refresh ─────────────────────────────────────
+
+/// A package whose refresh is due is replaced by new material in the slot it
+/// was published in, so an inviter that knows the slot finds the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn past_threshold_package_is_reminted_into_the_same_slot() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
+    let device = CircleMember::new();
+    let own = own_relay(&device);
+    tick(&device).await;
 
-    let dev = Device::new("kprot_remint");
-    let mgr = RelayManager::new();
+    let outcome = tick_after(&device, EIGHT_DAYS).await;
 
-    // Cycle 1: first publish mints material into a fresh slot.
-    let first = build_kp_maintenance_events(&dev.session, &dev.keys, &own, None, None)
-        .await
-        .expect("first publish");
-    let slot_d = first.d_tag.clone();
-    let first_bytes = first.key_package.bytes().to_vec();
-    let published = mgr
-        .publish_event(&first.event, &own)
-        .await
-        .expect("publish");
-    stored(&published, &own);
-
-    // The real lifetime of the real package, read off the package itself.
-    let TrackedKpLifetime::Known(lifetime) = read_kp_lifetime(&first_bytes) else {
-        panic!("a freshly minted KeyPackage must yield a readable lifetime");
-    };
-    assert_eq!(
-        lifetime.not_after - lifetime.not_before,
-        SPAN,
-        "Haven inherits the spec-maximal OpenMLS lifetime"
-    );
-
-    // Cycle 2, simulated at the rotation instant (no 63-day wait: the clock is
-    // an argument, the lifetime comes from the package).
-    let snapshot = kp_snapshot(&mgr, dev.keys.public_key(), &own).await;
-    let decision = decide_kp_maintenance(
-        &snapshot,
-        Some(tracked(&slot_d)),
-        TrackedKpLifetime::Known(lifetime),
-        lifetime.rotate_at(),
-    );
-    let KpMaintenanceDecision::Rotate {
-        existing_d,
-        targets,
-        lifetime_unreadable,
-    } = decision
-    else {
-        panic!("a package at its rotation threshold must Rotate: {decision:?}");
-    };
-    assert_eq!(
-        existing_d, slot_d,
-        "the transport binding requires reusing the SAME `d` for a routine \
-         replacement — a fresh slot would orphan the coordinate peers cached"
-    );
-    assert!(!lifetime_unreadable);
-    assert_eq!(targets, own);
-
-    // Perform the rotation: FRESH material, SAME slot.
-    let second = build_kp_maintenance_events(
-        &dev.session,
-        &dev.keys,
-        &targets,
-        Some(&existing_d),
-        Some(i64::try_from(first.event.created_at.as_secs()).unwrap()),
-    )
-    .await
-    .expect("rotate");
-    assert_eq!(second.d_tag, slot_d, "rotation must not fork the slot");
-    assert_ne!(
-        second.key_package.bytes(),
-        first_bytes.as_slice(),
-        "rotation must mint NEW material, not re-advertise the old package"
-    );
-
-    // The replacement carries its OWN, freshly anchored lifetime.
-    //
-    // `not_after` is `>=` rather than `>` only because both packages are minted
-    // milliseconds apart here; `OpenMLS` anchors `not_after` at the mint instant,
-    // so in production — where the rotation happens ~63 days after the original
-    // mint — this is a strict 63-day extension. What the test CAN prove exactly
-    // is that the replacement re-derives its window from scratch and is current.
-    let TrackedKpLifetime::Known(new_lifetime) = read_kp_lifetime(second.key_package.bytes())
-    else {
-        panic!("the replacement must have a readable lifetime");
+    assert_eq!(outcome.action, KpMaintenanceAction::RotatedExpiringMaterial);
+    let published = key_packages_on(&own);
+    let [first, second] = published.as_slice() else {
+        panic!("one package, and one replacement");
     };
     assert!(
-        new_lifetime.not_after >= lifetime.not_after,
-        "the replacement's window must never end EARLIER than the package it \
-         supersedes"
+        kp_event_d_tag(first).is_some() && kp_event_d_tag(first) == kp_event_d_tag(second),
+        "the replacement is in another slot than the package it replaces"
     );
-    assert_eq!(
-        new_lifetime.not_after - new_lifetime.not_before,
-        SPAN,
-        "the replacement must get a full spec-maximal window, not a remainder \
-         of the old one"
-    );
-    let now = haven_core::relay::maintenance::now_secs();
+    assert!(first.content != second.content, "the same bytes again");
+    assert!(second.created_at > first.created_at);
     assert!(
-        !new_lifetime.is_past_rotation_threshold(now),
-        "the replacement must NOT itself be immediately due — otherwise every \
-         tick would rotate forever"
-    );
-
-    let published = mgr
-        .publish_event(&second.event, &targets)
-        .await
-        .expect("publish rotation");
-    stored(&published, &targets);
-
-    // What a peer now fetches from the slot.
-    let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
-    assert_eq!(
-        served.len(),
-        1,
-        "NIP-33 same-`d` supersession must leave exactly ONE event in the slot, \
-         not a pile of orphaned coordinates"
-    );
-    assert_eq!(
-        served[0].id, second.event.id,
-        "the relay must serve the REPLACEMENT, not the superseded package"
+        init_key(first) != init_key(second),
+        "the replacement is opened by the key of the package it replaces"
     );
 }
 
-// ---------------------------------------------------------------------------
-// 2. A heal is the same event, and no new event moves the rotation clock.
-// ---------------------------------------------------------------------------
-
+/// A relay that fell back to an older publication is sent the tracked event
+/// again, and the package's own schedule and lifetime stay where they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_heal_republishes_the_tracked_event_and_the_rotation_clock_does_not_move() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay_a = MockRelay::run().await.expect("relay a");
-    let relay_b = MockRelay::run().await.expect("relay b");
-    let url_a = relay_a.url().await.to_string();
-    let url_b = relay_b.url().await.to_string();
-    let own = vec![url_a.clone(), url_b.clone()];
-
-    let dev = Device::new("kprot_heal_clock");
-    let mgr = RelayManager::new();
-
-    // Publish to A only; B is the relay that will later "drop" the package.
-    let first = build_kp_maintenance_events(
-        &dev.session,
-        &dev.keys,
-        std::slice::from_ref(&url_a),
-        None,
-        None,
-    )
-    .await
-    .expect("first publish");
-    let slot_d = first.d_tag.clone();
-    let published = mgr
-        .publish_event(&first.event, std::slice::from_ref(&url_a))
-        .await
-        .expect("publish to A");
-    stored(&published, std::slice::from_ref(&url_a));
-    assert!(dev
-        .session
-        .promote_key_package(&first.event.id, now_secs())
-        .await
-        .expect("promote"));
-
-    let tracked_package = dev
-        .session
-        .tracked_key_package()
-        .await
-        .expect("read the record")
-        .expect("a package is tracked");
-    let lifetime = read_kp_lifetime(&tracked_package.package);
-    let TrackedKpLifetime::Known(window) = lifetime else {
-        panic!("expected a readable lifetime");
+    let device = CircleMember::new();
+    let own = own_relay(&device);
+    tick(&device).await;
+    tick_after(&device, EIGHT_DAYS).await;
+    let published = key_packages_on(&own);
+    let [first, second] = published.as_slice() else {
+        panic!("premise: a package and its replacement");
     };
-    let first_id = first.event.id.to_hex();
-    let slot = || TrackedKpSlot {
-        d_tag: &slot_d,
-        event_id: &first_id,
-        created_at: first.event.created_at.as_secs(),
-        adopted: false,
-        replacement_owed: false,
-    };
-
-    // HEAL: B does not serve the slot, so the decision targets B alone.
-    let snapshot = kp_snapshot(&mgr, dev.keys.public_key(), &own).await;
-    let decision = decide_kp_maintenance(
-        &snapshot,
-        Some(slot()),
-        lifetime,
-        // A clock comfortably short of the threshold, so this really is a heal.
-        window.not_before + 1,
-    );
-    let KpMaintenanceDecision::Republish { targets, .. } = decision else {
-        panic!("a fresh package missing from one relay must HEAL: {decision:?}");
-    };
-    assert_eq!(targets, vec![url_b.clone()], "heal B only");
-
-    let frozen = tracked_package
-        .published
-        .expect("the acknowledged event is tracked");
-    let published = mgr
-        .publish_event(&frozen, &targets)
-        .await
-        .expect("publish heal");
-    stored(&published, &targets);
-
-    // B now serves the very event A serves: one signature, one `created_at`.
-    for url in [&url_a, &url_b] {
-        let served = fetch_slot(
-            &mgr,
-            dev.keys.public_key(),
-            std::slice::from_ref(url),
-            &slot_d,
-        )
-        .await;
-        assert_eq!(served.len(), 1);
-        assert_eq!(
-            nostr::JsonUtil::as_json(&served[0]),
-            nostr::JsonUtil::as_json(&first.event),
-            "a heal must republish the signed event byte for byte"
-        );
-    }
-
-    // Healed everywhere: nothing to do, until the package's own threshold.
-    let healed = kp_snapshot(&mgr, dev.keys.public_key(), &own).await;
-    assert_eq!(
-        decide_kp_maintenance(&healed, Some(slot()), lifetime, window.not_before + 1),
-        KpMaintenanceDecision::NoOp
-    );
-    let at_threshold = decide_kp_maintenance(&healed, Some(slot()), lifetime, window.rotate_at());
+    let before = record(&device).await;
     assert!(
-        matches!(at_threshold, KpMaintenanceDecision::Rotate { .. }),
-        "the package must rotate at its own threshold — got {at_threshold:?}"
+        before.refresh_at.is_some(),
+        "premise: a refresh is scheduled"
+    );
+    own.answer(|_| true, vec![Frame::Event(first.clone()), Frame::Eose]);
+
+    let healed = tick_after(&device, AN_HOUR).await;
+
+    assert_eq!(healed.action, KpMaintenanceAction::RepublishedStableD);
+    assert!(
+        key_packages_on(&own)[2..] == [second.clone()],
+        "a heal is the tracked event, once"
+    );
+    let after = record(&device).await;
+    assert!(
+        after.refresh_at == before.refresh_at
+            && after.current_not_after == before.current_not_after
+            && after.current_key_package_ref == before.current_key_package_ref,
+        "a heal moved the package's schedule"
     );
 }
 
-/// A package moved into another slot is the same material under a NEW signed
-/// event: the event's stamp is fresh, the package's lifetime is not, and the
-/// rotation instant is read from the package.
+/// The package going to a relay added later is the same package: its refresh
+/// stays when it was, and it is then replaced on both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_repoint_does_not_reset_the_rotation_clock() {
-    let dev = Device::new("kprot_repoint_clock");
-    let own = vec!["wss://own.example.com".to_string()];
-    let first = build_kp_maintenance_events(&dev.session, &dev.keys, &own, None, Some(1))
-        .await
-        .expect("first publish");
-    let before = read_kp_lifetime(first.key_package.bytes());
-    let TrackedKpLifetime::Known(window) = before else {
-        panic!("expected a readable lifetime");
-    };
+async fn publishing_to_an_added_relay_does_not_reset_the_rotation_clock() {
+    let device = CircleMember::new();
+    let own = own_relay(&device);
+    tick(&device).await;
+    let before = record(&device).await;
+    let refresh = before
+        .refresh_at
+        .expect("premise: a refresh is scheduled")
+        .0;
 
-    let moved = build_kp_maintenance_events_reusing(
-        &dev.keys,
-        first.key_package.bytes(),
-        &own,
-        &"b".repeat(64),
-        Some(i64::try_from(first.event.created_at.as_secs()).unwrap()),
-    )
-    .expect("re-sign the same package");
+    let added = own_relay(&device);
+    tick_after(&device, FIVE_DAYS).await;
     assert!(
-        moved.event.created_at.as_secs() > first.event.created_at.as_secs()
-            && moved.event.id != first.event.id,
-        "precondition: a NEW event with a strictly newer `created_at`"
+        key_packages_on(&added) == key_packages_on(&own)[..1],
+        "premise: the added relay took the same package, once"
     );
-    assert_eq!(moved.key_package.bytes(), first.key_package.bytes());
+    let after = record(&device).await;
+    assert!(
+        after.refresh_at == before.refresh_at
+            && after.current_not_after == before.current_not_after,
+        "a later publication moved the package's schedule"
+    );
 
-    let after = read_kp_lifetime(moved.key_package.bytes());
-    assert_eq!(
-        after, before,
-        "a new event for the same package must not move its lifetime"
-    );
-    let snapshot = RelayKpSnapshot {
-        responders: vec![RelayKpPerRelay {
-            relay_url: own[0].clone(),
-            canonical: vec![RelayKpEntry {
-                d_tag: moved.d_tag.clone(),
-                event_id: moved.event.id.to_hex(),
-                created_at: moved.event.created_at.as_secs(),
-                pre_migration: false,
-            }],
-        }],
-    };
-    let due = decide_kp_maintenance(
-        &snapshot,
-        Some(tracked(&moved.d_tag)),
-        after,
-        window.rotate_at(),
-    );
+    let now = cgka_traits::maintenance::WallClock::now(&*device.clocks).0;
+    let due = Duration::from_secs(refresh - now + 1);
+    let outcome = tick_after(&device, due).await;
+    assert_eq!(outcome.action, KpMaintenanceAction::RotatedExpiringMaterial);
     assert!(
-        matches!(due, KpMaintenanceDecision::Rotate { .. }),
-        "the package rotates at its ORIGINAL threshold — got {due:?}"
+        key_packages_on(&own).last() == key_packages_on(&added).last(),
+        "both relays take the replacement at the original refresh"
     );
 }
 
 /// After the storage reset the account's own pre-reset package is still on
 /// its relays, in its old slot. The slot is adopted, recognised as this
 /// account's own by the pre-migration proof, and refilled in place: one slot,
-/// now serving a Current package (`transports/nostr.md:310-314`).
+/// now serving a current package.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
 async fn a_reset_account_replaces_its_old_slot_in_place() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
-    let dev = Device::new("kprot_reset_slot");
-    let mgr = RelayManager::new();
-
+    let device = CircleMember::new();
+    let own = own_relay(&device);
     let old_slot = "c".repeat(64);
-    let pre_reset = nostr::EventBuilder::new(
-        Kind::Custom(30443),
-        nostr::base64::Engine::encode(
-            &nostr::base64::engine::general_purpose::STANDARD,
-            helpers::twin_key_packages::pre_migration(&dev.keys),
-        ),
+    let pre_reset = EventBuilder::new(
+        KEY_PACKAGE,
+        BASE64.encode(helpers::twin_key_packages::pre_migration(&device.keys)),
     )
-    .tags([nostr::Tag::identifier(old_slot.clone())])
-    .custom_created_at(nostr::Timestamp::from_secs(1_700_000_000))
-    .sign_with_keys(&dev.keys)
-    .expect("sign");
-    mgr.publish_event(&pre_reset, &own)
-        .await
-        .expect("the pre-reset package is on the relay");
-    served_until(
-        &mgr,
-        dev.keys.public_key(),
-        &own,
-        "the pre-reset package",
-        |served| served.iter().any(|e| e.id == pre_reset.id),
-    )
-    .await;
+    .tags([Tag::identifier(old_slot.clone())])
+    .custom_created_at(Timestamp::from_secs(1_700_000_000))
+    .finalize(&device.keys)
+    .expect("signed");
+    assert!(kp_event_is_pre_migration(&pre_reset), "premise");
+    puts(&own, &pre_reset).await;
 
-    // The FFI's snapshot, with the pre-migration reading it takes per event.
-    let probe = || async {
-        let filter = nostr::Filter::new()
-            .kind(Kind::Custom(30443))
-            .author(dev.keys.public_key())
-            .limit(64);
-        let per_relay = mgr.fetch_events_per_relay(filter, &own).await.unwrap();
-        RelayKpSnapshot {
-            responders: per_relay
-                .iter()
-                .filter(|o| o.responded)
-                .map(|o| RelayKpPerRelay {
-                    relay_url: o.relay_url.clone(),
-                    canonical: o
-                        .events
-                        .iter()
-                        .map(|ev| RelayKpEntry {
-                            d_tag: kp_d_tag(ev),
-                            event_id: ev.id.to_hex(),
-                            created_at: ev.created_at.as_secs(),
-                            pre_migration: kp_event_is_pre_migration(ev),
-                        })
-                        .collect(),
-                })
-                .collect(),
-        }
-    };
+    tick(&device).await;
+    tick_after(&device, AN_HOUR).await;
 
-    // Tick 1: nothing tracked, the relay serves a slot: adopt it.
-    let KpMaintenanceDecision::SeedD { d } =
-        decide_kp_maintenance(&probe().await, None, TrackedKpLifetime::Absent, now_secs())
-    else {
-        panic!("a served slot is adopted before anything is published");
-    };
-    assert_eq!(d, old_slot);
-    dev.session
-        .adopt_key_package_slot(&d, now_secs())
-        .await
-        .expect("adopt");
-
-    // Tick 2: the adopted slot holds only this account's pre-reset package.
-    let adopted = dev
-        .session
-        .tracked_key_package()
-        .await
-        .expect("read the record")
-        .expect("the slot is tracked");
-    assert!(adopted.adopted && adopted.package.is_empty());
-    let decision = decide_kp_maintenance(
-        &probe().await,
-        Some(TrackedKpSlot {
-            d_tag: &adopted.slot,
-            event_id: "",
-            created_at: adopted.created_at.unwrap_or(0),
-            adopted: adopted.adopted,
-            replacement_owed: adopted.replacement_owed,
-        }),
-        read_kp_lifetime(&adopted.package),
-        now_secs(),
-    );
-    assert_eq!(
-        decision,
-        KpMaintenanceDecision::Republish {
-            existing_d: Some(old_slot.clone()),
-            targets: own.clone(),
-        }
-    );
-    let replacement = build_kp_maintenance_events(
-        &dev.session,
-        &dev.keys,
-        &own,
-        Some(&old_slot),
-        adopted.created_at.and_then(|at| i64::try_from(at).ok()),
-    )
-    .await
-    .expect("mint into the adopted slot");
-    mgr.publish_event(&replacement.event, &own)
-        .await
-        .expect("publish the replacement");
-    assert!(dev
-        .session
-        .promote_key_package(&replacement.event.id, now_secs())
-        .await
-        .expect("promote"));
-
-    let served = served_until(
-        &mgr,
-        dev.keys.public_key(),
-        &own,
-        "the replacement, alone",
-        |served| served.len() == 1 && served[0].id == replacement.event.id,
-    )
-    .await;
-    assert_eq!(served.len(), 1, "one slot, one event: no second slot");
-    assert_eq!(served[0].id, replacement.event.id);
-    assert_eq!(kp_d_tag(&served[0]), old_slot);
-    assert!(!kp_event_is_pre_migration(&served[0]));
+    let published = key_packages_on(&own);
+    assert_eq!(published.len(), 2, "one replacement, in one slot");
+    let replacement = &published[1];
     assert!(
-        !dev.session
-            .tracked_key_package()
-            .await
-            .expect("read the record")
-            .expect("tracked")
-            .adopted,
-        "the slot is this device's own now"
+        kp_event_d_tag(replacement).as_deref() == Some(old_slot.as_str()),
+        "the replacement left the old slot's package standing"
     );
+    assert!(!kp_event_is_pre_migration(replacement));
+    assert!(replacement.created_at > pre_reset.created_at);
 }
 
-// ---------------------------------------------------------------------------
-// 3. A same-second replacement really does supersede on the relay.
-// ---------------------------------------------------------------------------
+// ── A replacement wins its slot ──────────────────────────────────────────────
 
-/// A `created_at` tie in one addressable slot leaves the winner up to the
-/// RELAY, not the publisher — and relays disagree.
-///
-/// NIP-01 and the Marmot Nostr binding both say a relay SHOULD keep the newest
-/// `created_at` and break a tie on the lowest event id. `MockRelay` does NOT
-/// implement that tie-break: it takes the last write. Both behaviours are
-/// reachable in the wild, which is exactly the problem — a replacement that
-/// ties is decided by whichever rule its relay happens to implement, silently,
-/// and a publisher fanning out to several relays can end up with the slot
-/// resolving DIFFERENTLY on each one.
-///
-/// This test pins the observed behaviour so the divergence is visible in the
-/// suite rather than assumed. If it ever fails because `MockRelay` gained the
-/// NIP-01 tie-break, that is good news: update the expectation to `lower id`.
-/// Either way the conclusion for Haven is unchanged, and it is proved by
-/// [`monotonic_floor_makes_a_same_second_replacement_win_the_slot`]: never emit
-/// a tie in the first place.
-///
-/// Deterministic by construction — both stamps are pinned to a fixed future
-/// second via the monotonic floor's `max(now, prev + 1)`, so nothing here
-/// depends on how the wall clock falls.
+/// A relay keeps the newest event of a slot, and relays disagree over two of
+/// one second. So a replacement is stamped after everything seen in its slot
+/// — one a fast clock dated ahead of this device's included — and no relay is
+/// left a tie to settle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_created_at_tie_leaves_the_slot_winner_up_to_the_relay() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
+async fn a_replacement_is_stamped_after_every_publication_found_in_its_slot() {
+    let device = CircleMember::new();
+    let own = own_relay(&device);
+    tick(&device).await;
+    let first = key_packages_on(&own).pop().expect("premise: published");
+    let now = cgka_traits::maintenance::WallClock::now(&*device.clocks).0;
+    let ahead = foreign_in_slot(&device, &first, now + 240);
+    puts(&own, &ahead).await;
+    own.answer(|_| true, vec![Frame::Event(ahead.clone()), Frame::Eose]);
 
-    let dev = Device::new("kprot_tie");
-    let mgr = RelayManager::new();
-    let slot_d = "aa".repeat(16);
+    tick_after(&device, A_MINUTE).await;
 
-    // A fixed second in the near future, so `max(now, prev + 1)` resolves to it
-    // exactly for both events regardless of when the test runs.
-    let base = haven_core::relay::maintenance::now_secs() + 100;
-    let floor = Some(i64::try_from(base).unwrap() - 1);
-
-    // Two DIFFERENT real packages (different bytes ⇒ different event ids),
-    // stamped at the IDENTICAL second.
-    let a_bytes = dev
-        .session
-        .fresh_key_package()
-        .await
-        .expect("mint a")
-        .bytes()
-        .to_vec();
-    let b_bytes = dev
-        .session
-        .fresh_key_package()
-        .await
-        .expect("mint b")
-        .bytes()
-        .to_vec();
-    let a =
-        build_kp_maintenance_events_reusing(&dev.keys, &a_bytes, &own, &slot_d, floor).expect("a");
-    let b =
-        build_kp_maintenance_events_reusing(&dev.keys, &b_bytes, &own, &slot_d, floor).expect("b");
-    assert_eq!(
-        a.event.created_at, b.event.created_at,
-        "precondition: the two events must genuinely tie"
+    let replacement = key_packages_on(&own).pop().expect("published");
+    assert!(
+        replacement.id != first.id && replacement.id != ahead.id,
+        "the slot kept a publication this device did not make"
     );
-    assert_ne!(a.event.id, b.event.id);
-
-    // Publish the LOWER-id event FIRST, then the higher one. Now the two rules
-    // disagree: NIP-01's tie-break keeps the lower id (the first write), while
-    // last-write-wins keeps the higher id (the second).
-    let (lower_id, higher_id) = if a.event.id.to_hex() < b.event.id.to_hex() {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    let published = mgr
-        .publish_event(&lower_id.event, &own)
-        .await
-        .expect("lower id first");
-    stored(&published, &own);
-    let published = mgr
-        .publish_event(&higher_id.event, &own)
-        .await
-        .expect("higher id second");
-    stored(&published, &own);
-
-    let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
-    assert_eq!(served.len(), 1, "one addressable slot, one event");
-    assert_eq!(
-        served[0].id, higher_id.event.id,
-        "THE HAZARD, observed: this relay let the LAST tying write take the \
-         slot, where NIP-01 says the LOWER event id should have kept it. On a \
-         tie the survivor is decided by the relay's implementation, not by the \
-         publisher — and a client fanning out to several relays can have the \
-         same slot resolve differently on each. So a replacement must never \
-         share a `created_at` with the package it supersedes. (If this starts \
-         failing with the lower id, the relay gained the NIP-01 tie-break; the \
-         conclusion for Haven is unchanged.)"
+    assert!(
+        kp_event_d_tag(&replacement) == kp_event_d_tag(&ahead),
+        "the replacement is in another slot"
+    );
+    assert!(
+        replacement.created_at > ahead.created_at,
+        "the one already in the slot would win it, or tie"
     );
 }
 
-/// And the fix: with the monotonic floor applied, the replacement wins
-/// deterministically even though it is built in the same second.
+/// The replacement is made in the very second the publication it replaces is
+/// dated: it is still dated after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn monotonic_floor_makes_a_same_second_replacement_win_the_slot() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
+async fn a_replacement_within_the_same_second_is_stamped_after_what_it_replaces() {
+    let device = CircleMember::new();
+    let own = own_relay(&device);
+    tick(&device).await;
+    let first = key_packages_on(&own).pop().expect("premise: published");
+    device.clocks.advance(A_MINUTE);
+    let at = cgka_traits::maintenance::WallClock::now(&*device.clocks).0;
+    let foreign = foreign_in_slot(&device, &first, at);
+    own.answer(|_| true, vec![Frame::Event(foreign), Frame::Eose]);
 
-    let dev = Device::new("kprot_same_second");
-    let mgr = RelayManager::new();
-    let slot_d = "bb".repeat(16);
+    tick(&device).await;
 
-    let base = haven_core::relay::maintenance::now_secs() + 100;
-    let base_i64 = i64::try_from(base).unwrap();
-
-    // Repeat until the replacement is the HIGHER-id event, so a regression that
-    // drops the floor cannot pass by accidentally winning the id tie-break.
-    // Bounded, and each round is cheap.
-    let mut attempt = 0;
-    let (old, new) = loop {
-        attempt += 1;
-        assert!(attempt < 32, "could not construct a higher-id replacement");
-        let old_bytes = dev
-            .session
-            .fresh_key_package()
-            .await
-            .expect("mint old")
-            .bytes()
-            .to_vec();
-        let new_bytes = dev
-            .session
-            .fresh_key_package()
-            .await
-            .expect("mint new")
-            .bytes()
-            .to_vec();
-        // `old` lands exactly on `base`; `new` is floored to `base + 1`.
-        let old = build_kp_maintenance_events_reusing(
-            &dev.keys,
-            &old_bytes,
-            &own,
-            &slot_d,
-            Some(base_i64 - 1),
-        )
-        .expect("old");
-        let new = build_kp_maintenance_events_reusing(
-            &dev.keys,
-            &new_bytes,
-            &own,
-            &slot_d,
-            Some(base_i64),
-        )
-        .expect("new");
-        assert_eq!(old.event.created_at.as_secs(), base);
-        assert_eq!(
-            new.event.created_at.as_secs(),
-            base + 1,
-            "the floor must lift the replacement strictly above its predecessor"
-        );
-        if new.event.id.to_hex() > old.event.id.to_hex() {
-            break (old, new);
-        }
-    };
-
-    let published = mgr.publish_event(&old.event, &own).await.expect("old");
-    stored(&published, &own);
-    let published = mgr.publish_event(&new.event, &own).await.expect("new");
-    stored(&published, &own);
-
-    let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
-    assert_eq!(served.len(), 1, "one addressable slot, one event");
-    assert_eq!(
-        served[0].id, new.event.id,
-        "the replacement must win on `created_at` alone — it deliberately has \
-         the HIGHER event id, so without the +1 floor it would LOSE the tie"
+    let replacement = key_packages_on(&own).pop().expect("published");
+    assert!(replacement.id != first.id, "premise: replaced");
+    assert!(
+        replacement.created_at.as_secs() > at,
+        "a tie leaves the slot's winner to each relay"
     );
 }
 
-/// The floor's arithmetic contract, stated where the relay proof can point at
-/// it: with a floor the stamp steps past a collision, without one it lands on it.
-#[test]
-fn without_the_floor_a_rebuild_lands_on_the_identical_stamp() {
-    let t = 1_800_000_000_u64;
-    assert_eq!(
-        monotonic_kp_created_at(None, t).as_secs(),
-        t,
-        "no floor ⇒ a same-second rebuild ties"
-    );
-    assert_eq!(
-        monotonic_kp_created_at(Some(i64::try_from(t).unwrap()), t).as_secs(),
-        t + 1,
-        "floor ⇒ the tie is removed by construction"
-    );
-}
+// ── Not before, and everywhere at once ───────────────────────────────────────
 
-// ---------------------------------------------------------------------------
-// 4. No churn: a fresh package is not re-minted.
-// ---------------------------------------------------------------------------
-
+/// A package young enough is left alone, tick after tick: nothing is sent and
+/// nothing minted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fresh_package_is_not_reminted_and_its_bytes_are_untouched() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
+    let device = CircleMember::new();
+    let own = own_relay(&device);
+    tick(&device).await;
+    let before = record(&device).await;
 
-    let dev = Device::new("kprot_nochurn");
-    let mgr = RelayManager::new();
-
-    let first = build_kp_maintenance_events(&dev.session, &dev.keys, &own, None, None)
-        .await
-        .expect("first");
-    let slot_d = first.d_tag.clone();
-    let bytes = first.key_package.bytes().to_vec();
-    let event_id = first.event.id;
-    let published = mgr
-        .publish_event(&first.event, &own)
-        .await
-        .expect("publish");
-    stored(&published, &own);
-
-    let lifetime = read_kp_lifetime(&bytes);
-    let TrackedKpLifetime::Known(l) = lifetime else {
-        panic!("readable lifetime expected");
-    };
-
-    // Ten ticks spread across the package's whole pre-threshold life. Every one
-    // must be a NoOp: rotation churn is not free — each rotation is a fresh
-    // 30443 publish to the account's own relays, i.e. an observable liveness
-    // beacon, plus a new init key in the engine.
-    for i in 0..10 {
-        let now = l.not_before + (l.rotate_at() - l.not_before) * i / 10;
-        let snap = kp_snapshot(&mgr, dev.keys.public_key(), &own).await;
-        assert_eq!(
-            decide_kp_maintenance(&snap, Some(tracked(&slot_d)), lifetime, now),
-            KpMaintenanceDecision::NoOp,
-            "tick {i} (at {now}, threshold {}) must not rotate",
-            l.rotate_at()
-        );
+    for day in 1..=5 {
+        let outcome = tick_after(&device, Duration::from_secs(DAY_SECS)).await;
+        assert_eq!(outcome.action, KpMaintenanceAction::AlreadyHealthy, "{day}");
     }
 
-    // Nothing was published, nothing changed on the relay, and the bytes are
-    // identical — the strongest form of "no churn".
-    let served = fetch_slot(&mgr, dev.keys.public_key(), &own, &slot_d).await;
-    assert_eq!(served.len(), 1);
-    assert_eq!(
-        served[0].id, event_id,
-        "the relay must serve the SAME event"
-    );
-    let served_bytes = SessionManager::key_package_from_event(&served[0])
-        .expect("parse")
-        .bytes()
-        .to_vec();
-    assert_eq!(
-        served_bytes, bytes,
-        "the on-relay KeyPackage bytes must be byte-for-byte unchanged"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 5. Migration is free — no special-case path.
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_account_published_before_the_feature_rotates_on_its_next_check() {
-    // Keying on `not_after` means there is nothing to migrate: the deciding
-    // value was stamped into the package when it was minted, long before this
-    // code existed. An old install reads as past-threshold on the very next
-    // tick; a young one is left alone. Both are proved here against a REAL
-    // package, with only the CLOCK moved.
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let own = vec![url.clone()];
-
-    let dev = Device::new("kprot_migration");
-    let mgr = RelayManager::new();
-
-    let published = build_kp_maintenance_events(&dev.session, &dev.keys, &own, None, None)
-        .await
-        .expect("legacy publish");
-    let slot_d = published.d_tag.clone();
-    let acknowledged = mgr
-        .publish_event(&published.event, &own)
-        .await
-        .expect("publish");
-    stored(&acknowledged, &own);
-
-    let lifetime = read_kp_lifetime(published.key_package.bytes());
-    let TrackedKpLifetime::Known(l) = lifetime else {
-        panic!("readable lifetime expected");
-    };
-    let snap = kp_snapshot(&mgr, dev.keys.public_key(), &own).await;
-
-    // Day 70 of an 84-day package: due, with no migration step of any kind.
-    let day_70 = l.not_before + 70 * 86_400;
+    assert_eq!(own.offers(), 1, "a fresh package is published once");
+    let after = record(&device).await;
     assert!(
-        matches!(
-            decide_kp_maintenance(&snap, Some(tracked(&slot_d)), lifetime, day_70),
-            KpMaintenanceDecision::Rotate { .. }
-        ),
-        "a package minted 70 days ago must rotate immediately"
-    );
-
-    // Day 10: left alone, so shipping the feature does not stampede every
-    // existing install into a simultaneous republish.
-    let day_10 = l.not_before + 10 * 86_400;
-    assert_eq!(
-        decide_kp_maintenance(&snap, Some(tracked(&slot_d)), lifetime, day_10),
-        KpMaintenanceDecision::NoOp,
-        "a young package must not be churned just because the check is new"
+        after.current_key_package == before.current_key_package
+            && after.authored_signed_event == before.authored_signed_event,
+        "a tick touched a package that is not due"
     );
 }
 
-// ---------------------------------------------------------------------------
-// 6. Rotation beats heal when both apply.
-// ---------------------------------------------------------------------------
-
+/// A relay serves the older package when the refresh falls due: it is not
+/// healed with the package about to be replaced. One replacement is minted,
+/// and every relay takes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn past_threshold_plus_partial_drop_remints_once_to_every_relay() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay_a = MockRelay::run().await.expect("relay a");
-    let relay_b = MockRelay::run().await.expect("relay b");
-    let url_a = relay_a.url().await.to_string();
-    let url_b = relay_b.url().await.to_string();
-    let own = vec![url_a.clone(), url_b.clone()];
+    let device = CircleMember::new();
+    let (a, b) = (own_relay(&device), own_relay(&device));
+    tick(&device).await;
+    let first = key_packages_on(&b).pop().expect("premise: published");
+    tick_after(&device, EIGHT_DAYS).await;
+    b.answer(|_| true, vec![Frame::Event(first), Frame::Eose]);
+    let offers = (a.offers(), b.offers());
 
-    let dev = Device::new("kprot_rotate_beats_heal");
-    let mgr = RelayManager::new();
+    let outcome = tick_after(&device, EIGHT_DAYS).await;
 
-    // A serves the slot; B never received it.
-    let first = build_kp_maintenance_events(
-        &dev.session,
-        &dev.keys,
-        std::slice::from_ref(&url_a),
-        None,
-        None,
-    )
-    .await
-    .expect("first");
-    let slot_d = first.d_tag.clone();
-    let old_bytes = first.key_package.bytes().to_vec();
-    let published = mgr
-        .publish_event(&first.event, std::slice::from_ref(&url_a))
-        .await
-        .expect("publish A");
-    stored(&published, std::slice::from_ref(&url_a));
-
-    let now = haven_core::relay::maintenance::now_secs();
-    let due = lifetime_due_at(now);
-    let snap = kp_snapshot(&mgr, dev.keys.public_key(), &own).await;
-    assert_eq!(snap.responders.len(), 2, "both relays must respond");
-
-    let decision = decide_kp_maintenance(
-        &snap,
-        Some(tracked(&slot_d)),
-        TrackedKpLifetime::Known(due),
-        now,
-    );
-    let KpMaintenanceDecision::Rotate { targets, .. } = decision else {
-        panic!(
-            "past-threshold must dominate the heal branch — healing first would \
-             re-advertise expiring bytes to B and only then rotate: {decision:?}"
-        );
-    };
+    assert_eq!(outcome.action, KpMaintenanceAction::RotatedExpiringMaterial);
     assert_eq!(
-        targets, own,
-        "rotation must reach A too: A is serving material that is about to stop \
-         validating, so it needs the replacement most"
+        (a.offers(), b.offers()),
+        (offers.0 + 1, offers.1 + 1),
+        "one event to each relay: the replacement, and no heal before it"
     );
-
-    // ONE re-mint, published everywhere.
-    let rotated = build_kp_maintenance_events(
-        &dev.session,
-        &dev.keys,
-        &targets,
-        Some(&slot_d),
-        Some(i64::try_from(first.event.created_at.as_secs()).unwrap()),
-    )
-    .await
-    .expect("rotate");
-    assert_ne!(rotated.key_package.bytes(), old_bytes.as_slice());
-    let published = mgr
-        .publish_event(&rotated.event, &targets)
-        .await
-        .expect("publish rotation");
-    stored(&published, &targets);
-
-    for relay_url in &own {
-        let served = fetch_slot(
-            &mgr,
-            dev.keys.public_key(),
-            std::slice::from_ref(relay_url),
-            &slot_d,
-        )
-        .await;
-        assert_eq!(
-            served.len(),
-            1,
-            "each relay must hold exactly one event in the slot"
-        );
-        assert_eq!(
-            served[0].id, rotated.event.id,
-            "every relay must serve the freshly minted replacement"
-        );
-    }
+    let (on_a, on_b) = (key_packages_on(&a), key_packages_on(&b));
+    assert!(
+        on_a.last() == on_b.last() && on_a[on_a.len() - 2].content != on_a[on_a.len() - 1].content,
+        "the relays took two different replacements"
+    );
 }
 
-// ---------------------------------------------------------------------------
-// 7. Reading the lifetime off real material.
-// ---------------------------------------------------------------------------
+// ── What a minted package is ─────────────────────────────────────────────────
 
+/// A minted package is valid now, for the 30 days and the hour of clock skew
+/// the specification fixes for publishing, and is not yet due to be replaced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_real_minted_package_yields_a_spec_maximal_lifetime() {
-    let dev = Device::new("kprot_read");
-    let kp = dev.session.fresh_key_package().await.expect("mint");
+async fn a_real_minted_package_yields_a_spec_target_lifetime() {
+    let device = CircleMember::new();
+    let own = own_relay(&device);
+    tick(&device).await;
 
-    let TrackedKpLifetime::Known(l) = read_kp_lifetime(kp.bytes()) else {
-        panic!("a freshly minted KeyPackage must yield a readable lifetime");
-    };
-    // `foundation/key-packages.md`: "MUST have `not_after - not_before <=
-    // 7,261,200` seconds. The range is 84 days plus a one-hour clock-skew
-    // margin." OpenMLS's default IS that maximum, so the threshold — not a
-    // shorter lifetime — is what has to do the work.
-    assert_eq!(l.not_after - l.not_before, SPAN);
+    let package = metadata_of(&key_packages_on(&own).pop().expect("published"));
+
+    assert_eq!(
+        package.not_after - package.not_before,
+        30 * DAY_SECS + 3_600
+    );
     let now = haven_core::relay::maintenance::now_secs();
     assert!(
-        l.not_before <= now && now < l.not_after,
-        "a fresh package must be current at validation time"
+        package.not_before <= now && now < package.not_after,
+        "a fresh package is valid when it is published"
     );
+    let refresh = record(&device).await.refresh_at.expect("a refresh").0;
+    assert!(now < refresh, "a fresh package is not due to be replaced");
     assert!(
-        !l.is_past_rotation_threshold(now),
-        "a package minted seconds ago must not already be due for rotation"
+        refresh + 20 * DAY_SECS < package.not_after,
+        "a refresh that failed for weeks would still come before the expiry"
     );
-    // ~21 days of slack between rotation and the cliff.
-    assert_eq!((l.not_after - l.rotate_at()) / 86_400, 21);
 }
 
+/// A package whose bytes were changed is never invited with, though the event
+/// around it is signed by its account: its control, untouched, is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_tampered_key_package_reads_as_unreadable_and_forces_a_rotation() {
-    // The unreadable branch, exercised on real-shaped input rather than random
-    // bytes: a valid package whose signature no longer verifies.
-    let dev = Device::new("kprot_tampered");
-    let kp = dev.session.fresh_key_package().await.expect("mint");
-    let mut bytes = kp.bytes().to_vec();
-    // Flip a byte deep in the payload — enough to break the signature without
-    // truncating the TLS framing.
-    let mid = bytes.len() / 2;
-    bytes[mid] ^= 0xFF;
-
-    let tracked = read_kp_lifetime(&bytes);
-    assert!(
-        matches!(
-            tracked,
-            TrackedKpLifetime::Unreadable | TrackedKpLifetime::NotCurrent
-        ),
-        "tampered bytes must never yield a Known lifetime: {tracked:?}"
+async fn a_tampered_key_package_is_never_admitted() {
+    let (inviter, device) = (CircleMember::new(), CircleMember::new());
+    let event = create_key_package_event(
+        device.host(),
+        &device.keys,
+        &["wss://relay.test.com".to_owned()],
+    )
+    .await;
+    let signed = |content: String| {
+        let event = EventBuilder::new(KEY_PACKAGE, content)
+            .tags(event.tags.iter().cloned())
+            .finalize(&device.keys)
+            .expect("signed");
+        VerifiedEvent::verify(event).expect("the event itself is sound")
+    };
+    let untouched = signed(event.content.clone());
+    assert_eq!(
+        inviter.circle.key_package_admission(&untouched, None).await,
+        KeyPackageAdmission::Admissible,
+        "premise: untouched, the package is admitted"
     );
-    assert!(
-        tracked.is_rotation_due(haven_core::relay::maintenance::now_secs()),
-        "an unusable tracked package must force a rotation, not be assumed fresh"
+
+    let mut bytes = BASE64.decode(&event.content).expect("base64");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x01;
+    let tampered = signed(BASE64.encode(bytes));
+
+    assert_eq!(
+        inviter.circle.key_package_admission(&tampered, None).await,
+        KeyPackageAdmission::Unusable,
+        "a package whose signature does not verify was admitted"
     );
 }
 
-// ---------------------------------------------------------------------------
-// 8. The security oracle: deleting an init key really does destroy the ability
-//    to process Welcomes encrypted to that KeyPackage.
-// ---------------------------------------------------------------------------
-
-/// Establishes that `delete_key_package` is not bookkeeping — it destroys the
-/// private HPKE `init_key`, and with it the ability to join through any Welcome
-/// already encrypted to that package.
-///
-/// This is both the point of the `not_after` deletion bound (spec: compromising
-/// a retained `init_key` "lets an attacker decrypt every recorded Welcome
-/// encrypted to that `KeyPackage` and recover the join secrets carried by those
-/// Welcomes") and the OBSERVABLE ORACLE the publish-before-delete proof needs:
-/// without it, "was the old material deleted?" has no answer from outside the
-/// engine, because `delete_key_package` is idempotent and silent.
+/// Deleting a package's private key destroys the ability to open what was
+/// encrypted to it. Two Welcomes are built on one package: the first joins
+/// while the key lives; the second, already made then, opens nothing once the
+/// package's `not_after` has passed and its key is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_an_init_key_makes_welcomes_to_that_package_undecryptable() {
-    use haven_core::nostr::mls::types::{LocationGroupConfig, PublishWork, WelcomeAcceptance};
-
-    let alice = Device::new("kprot_oracle_alice");
-    let bob = Device::new("kprot_oracle_bob");
-    let relays = vec!["wss://relay.test.com".to_string()];
-
-    // Bob publishes a KeyPackage; Alice invites him with it TWICE, so we get two
-    // Welcomes to the SAME package — one used while the key lives, one after it
-    // is deleted. (A last-resort package serves unlimited joins, which is why
-    // retaining its init key is the exposure the spec warns about.)
-    let bob_kp_event = build_kp_maintenance_events(&bob.session, &bob.keys, &relays, None, None)
-        .await
-        .expect("bob kp")
-        .event;
-    let bob_kp = SessionManager::key_package_from_event(&bob_kp_event).expect("parse");
-
-    let make_welcome = |kp: haven_core::nostr::mls::types::KeyPackage, name: &'static str| {
-        let alice_session = &alice.session;
-        let alice_keys = &alice.keys;
-        async move {
-            let config = LocationGroupConfig::new(name)
-                .with_relay("wss://relay.test.com")
-                .with_admin(alice_keys.public_key().to_hex());
-            let created = alice_session
-                .create_group(vec![kp], config)
-                .await
-                .expect("create group");
-            let mut welcome = None;
-            for work in &created.effects.publish {
-                if let PublishWork::FoundingGroupCreated { welcomes } = work {
-                    welcome = Some(
-                        SessionManager::transport_message_to_event(&welcomes[0])
-                            .expect("welcome event"),
-                    );
-                }
-            }
-            welcome.expect("a welcome was produced")
-        }
+    let alice = CircleMember::new();
+    let bob = CircleMember::new();
+    let (own, circles) = (own_relay(&bob), ScriptedRelay::start());
+    tick(&bob).await;
+    let package = key_packages_on(&own).pop().expect("premise: published");
+    let invitation = || async {
+        let invitee = MemberKeyPackage {
+            key_package_event: package.clone(),
+            inbox_relays: vec![own.url().to_owned()],
+            nip65_relays: Vec::new(),
+            nip65_write_relays: Vec::new(),
+        };
+        let config = CircleConfig::new("Oracle").with_relays([circles.url().to_owned()]);
+        alice
+            .circle
+            .create_circle(&alice.keys, vec![invitee], &config)
+            .await
+            .expect("the circle is created")
+            .welcome_events
+            .pop()
+            .expect("a welcome")
+            .event
     };
+    let (before, after) = (invitation().await, invitation().await);
+    helpers::joins(&bob, &before).await;
 
-    let welcome_before = make_welcome(bob_kp.clone(), "Before").await;
-    let welcome_after = make_welcome(bob_kp.clone(), "After").await;
+    bob.clocks.advance(THIRTY_ONE_DAYS);
+    let _ = helpers::drive::finishes(&bob).await;
 
-    // While the init key lives, Bob can join.
-    assert!(
-        matches!(
-            bob.session
-                .accept_welcome(&welcome_before)
-                .await
-                .expect("bob must be able to join while his init key lives"),
-            WelcomeAcceptance::Ingested(_)
-        ),
-        "a live init key joins"
-    );
-
-    // Delete the init key — exactly what the `not_after` bound does.
-    bob.session
-        .delete_key_package(&bob_kp)
+    let refused = match bob
+        .circle
+        .process_gift_wrapped_invitation(&bob.keys, &after)
         .await
-        .expect("delete init key");
-
-    // The second Welcome — already minted, already encrypted to that package —
-    // is now undecryptable. This is the deliberate confidentiality-over-
-    // availability trade the spec names, and the oracle the publish-before-
-    // delete test relies on.
-    let outcome = bob.session.accept_welcome(&welcome_after).await;
-    // Redaction check while we are here (Security Rules 6/8).
-    let text = format!("{outcome:?}");
+    {
+        Ok(_) => bob.circle.accept_invitation(&after.id).await.map(|_| ()),
+        Err(refused) => Err(refused),
+    };
+    let Err(refused) = refused else {
+        panic!("a Welcome was opened with a key whose package had expired");
+    };
     assert!(
-        matches!(outcome, Ok(WelcomeAcceptance::NeedsNewInvite)),
-        "after the init key is deleted, a Welcome encrypted to that \
-         KeyPackage MUST no longer be processable — if this joins, \
-         `delete_key_package` is not actually destroying the private half \
-         and the `not_after` bound is cosmetic: {text}"
-    );
-    assert!(
-        !text.contains(&hex::encode(bob_kp.bytes())),
-        "an MLS error must never echo raw KeyPackage bytes"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// 9. The slot id a first publish mints is the shape the binding fixes.
-// ---------------------------------------------------------------------------
-
-/// The Nostr transport binding does not leave the `d` value free: it is "exactly
-/// one tag, exactly one 64-character lowercase hex value decoding to 32 bytes",
-/// generated "once from 32 random bytes". An event that misses that shape is
-/// malformed, and an inviter "MUST reject malformed or incompatible candidates"
-/// — so a mis-sized slot id costs the account exactly what an expired package
-/// does: invitations that never happen, with nothing to see on this device.
-///
-/// The assertions read the SIGNED event, because the `d` a peer resolves is the
-/// one on the wire, not the field the builder happens to return.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_first_publish_mints_a_binding_shaped_random_slot_id() {
-    let dev = Device::new("kprot_slot_id");
-    let own = vec!["wss://own.example.com".to_string()];
-
-    let first = build_kp_maintenance_events(&dev.session, &dev.keys, &own, None, None)
-        .await
-        .expect("first publish");
-    let d = kp_d_tag(&first.event);
-    assert_eq!(d, first.d_tag, "the wire `d` must be the recorded slot id");
-
-    assert_eq!(d.len(), 64, "slot id must be 64 characters: {d}");
-    assert!(
-        d.chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-        "slot id must be LOWERCASE hex: {d}"
+        matches!(refused, CircleError::NeedsNewInvite),
+        "a Welcome to a deleted key is answered as one that needs a new invitation"
     );
     assert_eq!(
-        hex::decode(&d).expect("slot id must be hex").len(),
-        32,
-        "slot id must decode to 32 bytes: {d}"
-    );
-
-    // Same device, same account, same session: a second slot id that matched
-    // would mean the id is derived from identity or device material, which the
-    // binding forbids outright.
-    let second = build_kp_maintenance_events(&dev.session, &dev.keys, &own, None, None)
-        .await
-        .expect("second mint");
-    assert_ne!(
-        kp_d_tag(&second.event),
-        d,
-        "each fresh slot must be independently random, never derived"
+        bob.circle
+            .get_circles()
+            .expect("the circles are read")
+            .len(),
+        1,
+        "the circle joined while the key lived stands alone"
     );
 }
 
-/// A tracked slot whose last event any served event in the slot is at least
-/// as new as: the slot-presence view these tests pin.
-const fn tracked(d: &str) -> TrackedKpSlot<'_> {
-    TrackedKpSlot {
-        d_tag: d,
-        event_id: "",
-        created_at: 0,
-        adopted: false,
-        replacement_owed: false,
+/// The Nostr binding fixes the slot id: exactly one `d` tag holding exactly
+/// 64 lower-case hex digits, generated from 32 random bytes. An inviter
+/// rejects a package in any other slot, so a mis-shaped one costs the account
+/// every invitation, with nothing to see on this device.
+///
+/// Read off the signed event a relay was sent, which is what an inviter
+/// resolves. The same account on a second device gets another slot: the id is
+/// drawn, never derived from the identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_publish_mints_a_binding_shaped_random_slot_id() {
+    let device = CircleMember::new();
+    let second = ClosedMember {
+        keys: device.keys.clone(),
+        dir: tempfile::TempDir::new().expect("temp dir"),
+        clocks: helpers::drive::MemberClocks::held(),
     }
+    .opened();
+    let mut slots = Vec::new();
+    for device in [&device, &second] {
+        let own = own_relay(device);
+        tick(device).await;
+        let event = key_packages_on(&own).pop().expect("published");
+        let ids: Vec<&Tag> = event
+            .tags
+            .iter()
+            .filter(|tag| tag.as_slice().first().is_some_and(|name| name == "d"))
+            .collect();
+        assert_eq!(ids.len(), 1, "one slot id");
+        assert_eq!(ids[0].as_slice().len(), 2, "and nothing beside it");
+        let slot = ids[0].as_slice()[1].clone();
+        assert!(
+            slot.len() == 64
+                && slot
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "a slot id is 64 lower-case hex digits"
+        );
+        assert!(is_conformant_slot_id(&slot));
+        assert!(
+            record(device).await.stable_slot_id == slot,
+            "the slot on the wire is not the recorded one"
+        );
+        slots.push(slot);
+    }
+    assert!(slots[0] != slots[1], "a slot id was derived, not drawn");
 }

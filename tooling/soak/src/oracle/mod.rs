@@ -65,16 +65,17 @@ use std::fmt;
 use std::time::Duration;
 
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::ConvergedRoster;
+use haven_core::relay::fanout::{LocationPublish, LocationSeal, SealOutcome};
 use haven_core::relay::live_sync::LiveSyncEvent;
+use nostr::prelude::EventId;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::rc::Rc;
 use crate::rig::{
-    CircleTag, DeviceTag, LogDrain, RelayPlane, RelayTag, RigError, SimCircle, SimDevice, SimWorld,
-    Step, TimelineSink,
+    CircleTag, DeviceTag, LogDrain, RelayPlane, RelayTag, RigError, Roster, SimCircle, SimDevice,
+    SimWorld, TimelineSink,
 };
 
 pub use bounds::Recovery;
@@ -275,6 +276,14 @@ pub enum Finding {
     /// No relay's client-facing stream acknowledged the probe, so the send did
     /// not happen — whatever the peer may already hold.
     ProbeNotPublished {
+        /// Who was sending.
+        device: DeviceTag,
+        /// In which circle.
+        circle: CircleTag,
+    },
+    /// Back from an outage, no location left the device within the product's
+    /// own re-dial wait: no relay was reached at all ([`bounds::send_after_outage`]).
+    SendPastRedialWait {
         /// Who was sending.
         device: DeviceTag,
         /// In which circle.
@@ -544,6 +553,7 @@ impl Finding {
     pub const fn class(self) -> &'static str {
         match self {
             Self::ProbeNotPublished { .. } => "probe-not-published",
+            Self::SendPastRedialWait { .. } => "send-past-redial-wait",
             Self::ProbeNotDelivered { .. } => "probe-not-delivered",
             Self::DeliveryEvidenceLost { .. } => "delivery-evidence-lost",
             Self::RowEnvelopeExceeded { .. } => "row-envelope-exceeded",
@@ -622,6 +632,7 @@ impl Finding {
                 vec![circle.to_string()]
             }
             Self::ProbeNotPublished { device, circle }
+            | Self::SendPastRedialWait { device, circle }
             | Self::RowEnvelopeExceeded { device, circle }
             | Self::RosterNotConverged { device, circle }
             | Self::ConvergenceGated { device, circle }
@@ -654,6 +665,7 @@ impl Finding {
     pub const fn rc(self) -> Rc {
         match self {
             Self::ProbeNotPublished { .. }
+            | Self::SendPastRedialWait { .. }
             | Self::ProbeNotDelivered { .. }
             | Self::RosterNotConverged { .. }
             | Self::RosterDiverged { .. }
@@ -704,6 +716,11 @@ impl fmt::Display for Finding {
             Self::ProbeNotPublished { device, circle } => {
                 write!(f, "no relay acknowledged the probe ({device}, {circle})")
             }
+            Self::SendPastRedialWait { device, circle } => write!(
+                f,
+                "no location left the device within the product's re-dial wait after the outage \
+                 ({device}, {circle})"
+            ),
             Self::ProbeNotDelivered { from, to, circle } => {
                 write!(
                     f,
@@ -1111,7 +1128,7 @@ async fn location_round_trip<R: RelayPlane, T: TimelineSink, L: LogDrain>(
             }
         }
     }
-    row_envelope(world, round.row_envelope).await
+    row_envelope(world, round.row_envelope)
 }
 
 /// One ordered pair, one circle, one freshly minted probe.
@@ -1130,42 +1147,9 @@ async fn probe_once<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     let mut deliveries = world.device(to)?.engine()?.bus().subscribe();
 
     let sender = world.device(from)?;
-    // A device brought to the foreground holds its seals while the NIP-77
-    // pass its entry is owed fetches by id (Security Rule 10): a probe sealed
-    // inside that pass would grade the hold, not the device. Bounded: a pass
-    // that never ends is graded by the seal it then holds.
-    let _ = sender
-        .entry_pass_ended(bounds::round_trip(round.recovery))
-        .await?;
-    // Nor inside a REQ's stored replay not yet taken in, which holds seals
-    // the same way and opens again whenever a relay's CLOSED re-issues it.
-    let _ = sender
-        .unread_input_taken_in(circle.mls_group_id(), bounds::round_trip(round.recovery))
-        .await?;
-    let sent = sender
-        .manager()?
-        .seal_location_for_test(circle.mls_group_id(), &probe.as_location())
-        .await;
-    let event = match sent {
-        Ok((event, _, _)) => event,
-        Err(error) => {
-            return Ok(Verdict::Failed(Finding::SendRefused {
-                device: from,
-                circle: circle.tag,
-                cause: undecryptable::classify_send(&error),
-            }))
-        }
-    };
-
-    if world
-        .publish_witnessed(from, std::slice::from_ref(&event))
-        .await?
-        .is_none()
-    {
-        return Ok(Verdict::Failed(Finding::ProbeNotPublished {
-            device: from,
-            circle: circle.tag,
-        }));
+    let deadline = Instant::now() + bounds::round_trip(round.recovery);
+    if let Some(finding) = send_probe(world, sender, circle, probe, round.recovery).await? {
+        return Ok(Verdict::Failed(finding));
     }
 
     let arrival = await_probe(
@@ -1173,7 +1157,11 @@ async fn probe_once<R: RelayPlane, T: TimelineSink, L: LogDrain>(
         circle,
         &sender.pubkey_hex(),
         probe,
-        bounds::round_trip(round.recovery),
+        match round.recovery {
+            // The reader comes back from the same outage as the sender.
+            Recovery::Reconnect => deadline.saturating_duration_since(Instant::now()),
+            _ => bounds::round_trip(round.recovery),
+        },
     )
     .await;
     Ok(match arrival {
@@ -1185,6 +1173,92 @@ async fn probe_once<R: RelayPlane, T: TimelineSink, L: LogDrain>(
         }),
         Arrival::EvidenceLost => Verdict::Failed(Finding::DeliveryEvidenceLost { to }),
     })
+}
+
+/// Seals `probe` for `circle` on `sender` and sends it, the app's own one
+/// call; `None` once a relay of the circle accepted it, else what that failed.
+///
+/// Only input the device fetched and has not taken in is waited out
+/// ([`SimWorld::offer_fix_unheld`]): a probe sealed inside that hold would
+/// grade the hold, not the device.
+///
+/// A location is one attempt per relay, and a relay whose dial just failed is
+/// passed over for the product's re-dial wait, so a device that sent into an
+/// outage reaches nobody until that wait ends, healed relay or not. Coming
+/// back from one, the claim is on its next sends: the same bytes are sealed
+/// again, as the app's next tick would seal its next fix, while no relay is
+/// reached, for [`bounds::send_after_outage`] and no longer. A probe a relay
+/// was handed and did not answer for is not one of those: it fails at once.
+async fn send_probe<R: RelayPlane, T: TimelineSink, L: LogDrain>(
+    world: &SimWorld<R, T, L>,
+    sender: &SimDevice,
+    circle: &SimCircle,
+    probe: ProbeToken,
+    recovery: Recovery,
+) -> Result<Option<Finding>, RigError> {
+    let (device, circle_tag) = (sender.tag, circle.tag);
+    let not_published = Finding::ProbeNotPublished {
+        device,
+        circle: circle_tag,
+    };
+    let refused = |cause| Finding::SendRefused {
+        device,
+        circle: circle_tag,
+        cause,
+    };
+    let after_outage = recovery == Recovery::Reconnect;
+    let deadline = Instant::now()
+        + if after_outage {
+            bounds::send_after_outage()
+        } else {
+            bounds::round_trip(recovery)
+        };
+    let mut ticker = tokio::time::interval(bounds::RESEAL_INTERVAL);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let sent = world
+            .offer_fix_unheld(
+                device,
+                circle.mls_group_id(),
+                &probe.as_location(),
+                deadline.saturating_duration_since(Instant::now()),
+            )
+            .await?;
+        let past_the_wait = Instant::now() >= deadline;
+        let (event, publish) = match sent {
+            Ok(SealOutcome {
+                seal: LocationSeal::Sealed { event, publish, .. },
+                ..
+            }) => (event, publish),
+            Ok(_) => return Ok(Some(refused(undecryptable::Verdict::SendDeferred))),
+            Err(error) => return Ok(Some(refused(undecryptable::classify_send(&error)))),
+        };
+        let reached_nobody = publish == LocationPublish::Unreachable
+            && event.is_some_and(|event| !carried(world, &event.id));
+        match publish {
+            LocationPublish::Accepted if !(after_outage && past_the_wait) => return Ok(None),
+            LocationPublish::Accepted => {}
+            _ if !(after_outage && reached_nobody) => return Ok(Some(not_published)),
+            _ if !past_the_wait => continue,
+            _ => {}
+        }
+        return Ok(Some(Finding::SendPastRedialWait {
+            device,
+            circle: circle_tag,
+        }));
+    }
+}
+
+/// Whether any plane was handed `event`.
+fn carried<R: RelayPlane, T: TimelineSink, L: LogDrain>(
+    world: &SimWorld<R, T, L>,
+    event: &EventId,
+) -> bool {
+    world
+        .all_planes()
+        .filter_map(RelayPlane::plane_ledger)
+        .any(|ledger| ledger.published(event) > 0)
 }
 
 /// What a bounded wait on one peer's bus saw.
@@ -1242,27 +1316,19 @@ async fn await_probe(
 
 /// O1's row-cost half: probing must not leave rows piling up.
 ///
-/// # What this measures at the pinned engine, and what it does not
+/// # What this measures
 ///
-/// PLAN §3.5 names `list_messages` row counts. No such accessor exists on the
-/// product surface at this pin — the only non-mutating stored-row read is
-/// `gating_input_count`, which counts the rows that still GATE a circle's
-/// outbound path rather than every row in the store. It is the right ceiling for
-/// what the envelope is for (a probing round that leaves the send path more
-/// blocked than it found it), and it is emphatically not a measure of total
-/// storage.
-async fn row_envelope<R: RelayPlane, T: TimelineSink, L: LogDrain>(
+/// Whether input the session holds untaken gates a circle's outbound path: 0
+/// or 1, the product's own read. It is the right ceiling for what the envelope
+/// is for (a probing round that leaves the send path more blocked than it found
+/// it), and it is emphatically not a measure of total storage.
+fn row_envelope<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
     envelope: usize,
 ) -> Result<Verdict, RigError> {
     for device in world.devices() {
-        let session = device.session()?;
         for circle in world.circles() {
-            let rows = session
-                .gating_input_count(circle.mls_group_id())
-                .await
-                .map_err(|_| RigError::Core(Step::ReadGatingRows))?;
-            if rows > envelope {
+            if usize::from(device.gated(circle.mls_group_id())?) > envelope {
                 return Ok(Verdict::Failed(Finding::RowEnvelopeExceeded {
                     device: device.tag,
                     circle: circle.tag,
@@ -1276,7 +1342,7 @@ async fn row_envelope<R: RelayPlane, T: TimelineSink, L: LogDrain>(
 /// O2: agreement first, then a send that really works.
 async fn send_path_liveness<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
-    _round: &Round<'_>,
+    round: &Round<'_>,
 ) -> Result<Verdict, RigError> {
     let online: Vec<&SimDevice> = world
         .devices()
@@ -1309,7 +1375,7 @@ async fn send_path_liveness<R: RelayPlane, T: TimelineSink, L: LogDrain>(
 
     for device in &online {
         for circle in world.circles() {
-            let verdict = send_attempt(device, circle).await?;
+            let verdict = send_attempt(world, device, circle, round.recovery).await?;
             if verdict != Verdict::Holds {
                 return Ok(verdict);
             }
@@ -1324,32 +1390,23 @@ async fn circle_agreement(online: &[&SimDevice], circle: &SimCircle) -> Result<V
     let group = circle.mls_group_id();
     let mut agreed: Option<(Vec<String>, bool, u64)> = None;
     for device in online {
-        let session = device.session()?;
-        let roster = session
-            .converged_member_pubkeys(group)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadRoster))?;
-        let ConvergedRoster::Converged {
-            mut member_pubkeys_hex,
+        let Roster::Converged {
+            mut members,
             removed,
-        } = roster
+        } = device.roster(group)?
         else {
             return Ok(Verdict::Failed(Finding::RosterNotConverged {
                 device: device.tag,
                 circle: circle.tag,
             }));
         };
-        member_pubkeys_hex.sort();
-        let epoch = device
-            .manager()?
-            .group_epoch(group)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadEpoch))?;
+        members.sort();
+        let epoch = device.epoch(group)?;
 
         match &agreed {
-            None => agreed = Some((member_pubkeys_hex, removed, epoch)),
-            Some((members, was_removed, first_epoch)) => {
-                if members != &member_pubkeys_hex || *was_removed != removed {
+            None => agreed = Some((members, removed, epoch)),
+            Some((first_members, was_removed, first_epoch)) => {
+                if first_members != &members || *was_removed != removed {
                     return Ok(Verdict::Failed(Finding::RosterDiverged {
                         circle: circle.tag,
                     }));
@@ -1362,22 +1419,13 @@ async fn circle_agreement(online: &[&SimDevice], circle: &SimCircle) -> Result<V
             }
         }
 
-        if session
-            .gating_input_count(group)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadGatingRows))?
-            != 0
-        {
+        if device.gated(group)? {
             return Ok(Verdict::Failed(Finding::ConvergenceGated {
                 device: device.tag,
                 circle: circle.tag,
             }));
         }
-        if session
-            .has_pending_proposal(group)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadGatingRows))?
-        {
+        if device.stored_reads(group, &[]).await?.proposal_pending {
             return Ok(Verdict::Failed(Finding::ProposalUncommitted {
                 device: device.tag,
                 circle: circle.tag,
@@ -1387,38 +1435,22 @@ async fn circle_agreement(online: &[&SimDevice], circle: &SimCircle) -> Result<V
     Ok(Verdict::Holds)
 }
 
-/// One send that must really encrypt.
+/// One send that must really encrypt and reach a relay.
 ///
-/// The event is minted and dropped: an application message advances no epoch and
-/// stages no commit, so the only thing this costs is the encryption itself —
-/// and the only thing it proves, which no read accessor can, is that the engine
-/// would accept one.
-async fn send_attempt(device: &SimDevice, circle: &SimCircle) -> Result<Verdict, RigError> {
+/// An application message advances no epoch and stages no commit, so this costs
+/// one location — and it proves what no read accessor can: the engine accepts
+/// one, and it leaves the device.
+pub(crate) async fn send_attempt<R: RelayPlane, T: TimelineSink, L: LogDrain>(
+    world: &SimWorld<R, T, L>,
+    device: &SimDevice,
+    circle: &SimCircle,
+    recovery: Recovery,
+) -> Result<Verdict, RigError> {
     // Distinct from every O1 probe: a scenario reading its peers' buses must
     // never mistake a liveness attempt for a round's own probe.
     let attempt = ProbeToken::mint(PROBE_SPAN - 1, PROBE_SPAN - 1);
-    // As O1's probe: not inside the pass a foreground entry holds seals for.
-    let _ = device
-        .entry_pass_ended(bounds::round_trip(Recovery::Undisturbed))
-        .await?;
-    let _ = device
-        .unread_input_taken_in(
-            circle.mls_group_id(),
-            bounds::round_trip(Recovery::Undisturbed),
-        )
-        .await?;
-    match device
-        .manager()?
-        .seal_location_for_test(circle.mls_group_id(), &attempt.as_location())
-        .await
-    {
-        Ok(_) => Ok(Verdict::Holds),
-        Err(error) => Ok(Verdict::Failed(Finding::SendRefused {
-            device: device.tag,
-            circle: circle.tag,
-            cause: undecryptable::classify_send(&error),
-        })),
-    }
+    let failed = send_probe(world, device, circle, attempt, recovery).await?;
+    Ok(failed.map_or(Verdict::Holds, Verdict::Failed))
 }
 
 /// O5: every disposition the round collected has an account.
@@ -2077,6 +2109,7 @@ mod tests {
     const fn assert_listed(finding: &Finding) {
         match finding {
             Finding::ProbeNotPublished { .. }
+            | Finding::SendPastRedialWait { .. }
             | Finding::ProbeNotDelivered { .. }
             | Finding::DeliveryEvidenceLost { .. }
             | Finding::RowEnvelopeExceeded { .. }
@@ -2128,6 +2161,7 @@ mod tests {
                 device: DeviceTag::new(0),
                 circle: CircleTag::new(1),
             },
+            Finding::SendPastRedialWait { device, circle },
             Finding::ProbeNotDelivered {
                 from: DeviceTag::new(0),
                 to: DeviceTag::new(1),

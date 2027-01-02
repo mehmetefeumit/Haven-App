@@ -17,7 +17,8 @@
 ///   3. ONE kind-445 peer location published by a `SyntheticUser` (Bob) to the
 ///      CI relay — the update the worker's receive-only sweep would decrypt;
 ///   4. `kBackgroundSharingKey = true` in the REAL (on-disk) SharedPreferences,
-///      so the worker's consent gate passes;
+///      so the worker's consent gate passes, and the background disclosure's
+///      acceptance, which background sends need too;
 ///   5. a registered ~15-min WorkManager periodic task
 ///      ([registerBackgroundCatchup]), whose persisted callback handle points
 ///      at the production `callbackDispatcher`.
@@ -84,6 +85,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'e2e/_lib/circle_creation.dart' show createCircleDelivered;
 import 'e2e/_lib/coordination.dart';
+import 'e2e/_lib/location_disclosure_seed.dart';
 import 'e2e/_lib/m7_worker_ci_oneoff.dart' show registerM7CiOneOffCatchup;
 import 'e2e/_lib/scenario_harness.dart';
 import 'e2e/_lib/synthetic_user.dart' show SyntheticUser;
@@ -112,7 +114,8 @@ void main() {
       expect(
         backgroundCatchupEnabled,
         isTrue,
-        reason: 'm7_worker_setup_test requires backgroundCatchupEnabled=true '
+        reason:
+            'm7_worker_setup_test requires backgroundCatchupEnabled=true '
             '(M7-E). Remove the background-catchup lane if rolling back.',
       );
 
@@ -145,8 +148,8 @@ void main() {
 
       // Alice's CircleManagerFfi at the PRODUCTION data directory — the exact
       // path the worker resolves — so the worker opens the SAME database.
-      final dataDir =
-          await const PathProviderDataDirectory().getDataDirectory();
+      final dataDir = await const PathProviderDataDirectory()
+          .getDataDirectory();
       final aliceManager = await CircleManagerFfi.newInstance(
         dataDir: dataDir,
         identitySecretBytes: aliceSeed,
@@ -170,29 +173,20 @@ void main() {
         );
       }
 
-      final aliceSecret = await aliceIdentity.getSecretBytes();
       // Publishes the Welcomes and requires every relay ack: an invitee whose
       // Welcome never landed never joins. See `createCircleDelivered`'s doc.
-      try {
-        await createCircleDelivered(
-          manager: aliceManager,
-          relayManager: relayManager,
-          identitySecretBytes: aliceSecret,
-          members: <MemberKeyPackageFfi>[bobKp],
-          name: 'M7 Catch-up Circle',
-          circleType: 'location_sharing',
-          relays: <String>[defaultStrfryUrl],
-          // Bob (a SyntheticUser) advertises no inbox relays, so the
-          // Welcome-delivery cascade needs the admin's own relay as a fallback
-          // (mirrors the production admin flow / the FE-2 scenario).
-          scenario: 'm7-setup',
-        );
-      } finally {
-        for (var i = 0; i < aliceSecret.length; i++) {
-          aliceSecret[i] = 0;
-        }
-      }
-
+      await createCircleDelivered(
+        manager: aliceManager,
+        relayManager: relayManager,
+        members: <MemberKeyPackageFfi>[bobKp],
+        name: 'M7 Catch-up Circle',
+        circleType: 'location_sharing',
+        relays: <String>[defaultStrfryUrl],
+        // Bob (a SyntheticUser) advertises no inbox relays, so the
+        // Welcome-delivery cascade needs the admin's own relay as a fallback
+        // (mirrors the production admin flow / the FE-2 scenario).
+        scenario: 'm7-setup',
+      );
 
       // Bob accepts (Welcome → MDK state) — now at the shared MLS epoch.
       final bobCircle = await bob.acceptInvitationViaRelay(relay: relay);
@@ -214,6 +208,8 @@ void main() {
       // REAL (on-disk) prefs — the worker's separate process reads these.
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool(kBackgroundSharingKey, true);
+      // Background sends also need the current disclosure.
+      await seedLocationDisclosuresAccepted(prefs);
 
       // Register the ~15-min WorkManager periodic task (production path).
       await registerBackgroundCatchup();

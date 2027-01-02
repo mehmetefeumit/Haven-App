@@ -21,6 +21,7 @@ import 'dart:io';
 
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/pages/map_shell.dart';
@@ -30,17 +31,26 @@ import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/rust/api.dart'
-    show BacklogOutcomeFfi, BurstOpenFfi, FfiGroupSpec, LiveLifecycleFfi;
+    show
+        BackgroundSendsFfi,
+        BacklogOutcomeFfi,
+        BurstOpenFfi,
+        FfiGroupSpec,
+        LiveLifecycleFfi;
 import 'package:haven/src/services/background_burst_coordinator.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart'
     show Circle, CircleServiceException;
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/nostr_subscription_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/relay_service.dart' show CatchupResult;
 import 'package:haven/src/services/subscription_service.dart';
 
+import '../helpers/fake_background_sends.dart';
+import '../helpers/fake_live_sync_engine.dart';
 import '../mocks/mock_circle_service.dart';
 import 'map_shell_burst_collaborators_test.dart' show methodSource;
 
@@ -49,6 +59,20 @@ const _selfPubkey =
 const _peerPubkey =
     'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 
+/// A router that hands nothing on.
+LiveEventRouter _quietRouter() => LiveEventRouter(
+  circleService: MockCircleService.new,
+  circlesSnapshot: () async => const [],
+  secretBytes: () async => const [],
+  parseLocation: (_, _) async => null,
+  ingestLocation: (_, _) async {},
+  reconcileRoster: (_) async {},
+  onLocationsChanged: () {},
+  onGroupUpdated: (_) {},
+  onInvitationReceived: () {},
+  onStatus: (_) {},
+);
+
 /// Reads a `haven-core` source file, so the Dart mirrors below are pinned to
 /// the Rust they claim to mirror rather than to a comment saying they are.
 String _rustSource(String relative) {
@@ -56,7 +80,8 @@ String _rustSource(String relative) {
   expect(
     file.existsSync(),
     isTrue,
-    reason: '$relative moved — re-derive kOptOutBurstWait against wherever '
+    reason:
+        '$relative moved — re-derive kOptOutBurstWait against wherever '
         'these ceilings live now, do not delete this pin',
   );
   return file.readAsStringSync();
@@ -117,6 +142,15 @@ class _StoredIdentity extends Fake implements IdentityService {
 /// Records the two teardown links the opt-out must always reach.
 class _RecordingEngine implements SubscriptionService {
   @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
+  @override
   LiveLifecycleFfi lifecycle() =>
       isRunning ? LiveLifecycleFfi.launched : LiveLifecycleFfi.noSession;
 
@@ -130,7 +164,7 @@ class _RecordingEngine implements SubscriptionService {
   Completer<void>? wedgePause;
 
   @override
-  Future<void> pauseSubscriptions() async {
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) async {
     pauses++;
     log.add('pause');
     if (throwOnPause) throw const SubscriptionServiceException('no session');
@@ -147,14 +181,22 @@ class _RecordingEngine implements SubscriptionService {
   // Nothing else is reachable from the opt-out edge; a call would be the test
   // silently exercising a different path.
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async =>
-      throw UnimplementedError();
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
 
   @override
   Future<void> startIntoBurst({
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) async => throw UnimplementedError();
 
   @override
@@ -162,7 +204,8 @@ class _RecordingEngine implements SubscriptionService {
       throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() async => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) async =>
+      throw UnimplementedError();
 
   @override
   Future<void> resumeAfterBackground() async => throw UnimplementedError();
@@ -199,6 +242,19 @@ class _RecordingEngine implements SubscriptionService {
 /// The engine as the RESUME edge sees it: it can be paused by something other
 /// than the caller (a burst's teardown), and it counts re-anchors.
 class _ResumeEngine implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => needsOpen ?? isPaused;
+
+  /// What [needsForegroundOpen] answers; when null, it follows [isPaused].
+  bool? needsOpen;
+
+  /// The settles and pauses asked for and not returned.
+  @override
+  Future<void>? endsInFlight;
+
   @override
   LiveLifecycleFfi lifecycle() =>
       isRunning ? LiveLifecycleFfi.launched : LiveLifecycleFfi.noSession;
@@ -238,17 +294,26 @@ class _ResumeEngine implements SubscriptionService {
   // The resume edge touches nothing else; a call would be the test silently
   // exercising a different path.
   @override
-  Future<void> pauseSubscriptions() async => throw UnimplementedError();
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) async =>
+      throw UnimplementedError();
 
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async =>
-      throw UnimplementedError();
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({
+    required BackgroundSendsFfi? sends,
+  }) async => throw UnimplementedError();
 
   @override
   Future<void> startIntoBurst({
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) async => throw UnimplementedError();
 
   @override
@@ -256,7 +321,8 @@ class _ResumeEngine implements SubscriptionService {
       throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() async => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) async =>
+      throw UnimplementedError();
 
   @override
   Future<void> start({
@@ -282,6 +348,15 @@ class _ResumeEngine implements SubscriptionService {
 /// about a loop's shape.
 class _BurstEngine implements SubscriptionService {
   @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
+  @override
   LiveLifecycleFfi lifecycle() =>
       isRunning ? LiveLifecycleFfi.launched : LiveLifecycleFfi.noSession;
 
@@ -290,7 +365,15 @@ class _BurstEngine implements SubscriptionService {
   int pauses = 0;
 
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) async {
+  Future<void> runBurstMaintenance({
+    required BackgroundSendsFfi? sends,
+  }) async {}
+
+  @override
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) async {
     opens++;
     return BurstOpenFfi.opened;
   }
@@ -300,6 +383,7 @@ class _BurstEngine implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) async => throw UnimplementedError();
 
   @override
@@ -307,10 +391,12 @@ class _BurstEngine implements SubscriptionService {
       BacklogOutcomeFfi.settled;
 
   @override
-  Future<void> settleBeforePause() async => settles++;
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) async =>
+      settles++;
 
   @override
-  Future<void> pauseSubscriptions() async => pauses++;
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) async =>
+      pauses++;
 
   @override
   bool get isPaused => pauses > opens;
@@ -381,20 +467,24 @@ class _BurstPublisher implements BurstPublisher {
       throw UnimplementedError();
 
   @override
-  Future<void> publishInBurst(Circle circle, BurstFix fix) async {
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  }) async {
     published.add(circle.displayName);
   }
 }
 
 class _NoMaintenance implements BurstMaintenance {
   @override
-  Future<void> runKeyPackageIfDue(DateTime now) async {}
+  Future<void> runRelayListIfDue(
+    DateTime now,
+    BackgroundSendsRead sends,
+  ) async {}
 
   @override
-  Future<void> runRelayListIfDue(DateTime now) async {}
-
-  @override
-  Future<void> carryOnLeaves() async {}
+  Future<void> carryOnLeaves(BackgroundSendsRead background) async {}
 }
 
 /// In-memory [CircleHealthService] — the persisted half of the health model.
@@ -504,14 +594,18 @@ void main() {
         'plane', () {
       expect(
         flat('_installBurstCoordinator'),
-        contains('receiveWithoutSession: liveSyncEnabled ? null : '
-            '_receiveBeforeBurstSeal,'),
+        contains(
+          'receiveWithoutSession: liveSyncEnabled ? null : '
+          '_receiveBeforeBurstSeal,',
+        ),
       );
       expect(
         flat('_receiveBeforeBurstSeal'),
-        contains('MapShell.catchupCompleted(await ref'
-            '.read(catchupServiceProvider)'
-            '.runCatchup(isBackgroundWake: true))'),
+        contains(
+          'MapShell.catchupCompleted(await ref'
+          '.read(catchupServiceProvider)'
+          '.runCatchup(isBackgroundWake: true))',
+        ),
       );
     });
 
@@ -550,8 +644,11 @@ void main() {
       expect(start, contains('LiveSyncResubscriber.groupsForCircles(circles)'));
       expect(
         start,
-        contains('engine.startIntoBurst(groups: groups, '
-            'inboxRelays: inboxRelays, budget: budget)'),
+        contains(
+          'engine.startIntoBurst(groups: groups, '
+          'inboxRelays: inboxRelays, budget: budget, '
+          'sends: await sends())',
+        ),
       );
     });
 
@@ -670,63 +767,90 @@ void main() {
       expect(
         wanted,
         greaterThan(loaded),
-        reason: 'a consent still loading reads as off, and a session the '
+        reason:
+            'a consent still loading reads as off, and a session the '
             'user wants would never be started into a burst',
       );
     });
   });
 
   group('the mid-pause opt-out leaves no socket', () {
-    test('with no burst in flight it pauses the engine and shuts the pool',
-        () async {
-      // The C4 branch as it runs on a quiet background window: the toggle goes
-      // off between two publish ticks, so nothing is open but the engine is
-      // still subscribed from the last burst.
-      final engine = _RecordingEngine();
-      var shutdowns = 0;
+    test(
+      'with no burst in flight it pauses the engine and shuts the pool',
+      () async {
+        // The C4 branch as it runs on a quiet background window: the toggle
+        // goes off between two publish ticks, so nothing is open but the engine
+        // is still subscribed from the last burst.
+        final engine = _RecordingEngine();
+        var shutdowns = 0;
 
-      await MapShell.releaseBurstPlaneOnOptOut(
-        engine: engine,
-        shutdownPublishPool: () async => shutdowns++,
-      );
+        await MapShell.releaseBurstPlaneOnOptOut(
+          engine: engine,
+          shutdownPublishPool: () async => shutdowns++,
+        );
 
-      expect(engine.pauses, 1);
-      expect(
-        shutdowns,
-        1,
-        reason: 'withdrawn consent must not leave the engine subscribed or a '
-            'publish socket open for the rest of the background window',
-      );
-    });
+        expect(engine.pauses, 1);
+        expect(
+          shutdowns,
+          1,
+          reason:
+              'withdrawn consent must not leave the engine subscribed or a '
+              'publish socket open for the rest of the background window',
+        );
+      },
+    );
 
-    test('a burst in flight reaches its own settle before the engine pauses',
-        () async {
-      // Pausing underneath a running burst would cut its ingest mid-replay and
-      // truncate the settle that exists to keep a commit between SEND and OK
-      // from losing its ack (Security Rule 13). So the edge WAITS.
+    test(
+      'a burst in flight reaches its own settle before the engine pauses',
+      () async {
+        // Pausing underneath a running burst would cut its ingest mid-replay
+        // and truncate the settle that exists to keep a commit between SEND and
+        // OK from losing its ack (Security Rule 13). So the edge WAITS.
+        final engine = _RecordingEngine();
+        final burst = Completer<void>();
+        var shutdowns = 0;
+        var released = false;
+
+        unawaited(
+          MapShell.releaseBurstPlaneOnOptOut(
+            engine: engine,
+            shutdownPublishPool: () async => shutdowns++,
+            runningBurst: burst.future,
+          ).then((_) => released = true),
+        );
+        await pumpEventQueue();
+
+        expect(engine.pauses, 0, reason: 'the burst had not finished yet');
+        expect(shutdowns, 0);
+
+        burst.complete();
+        await pumpEventQueue();
+
+        expect(released, isTrue);
+        expect(engine.pauses, 1);
+        expect(shutdowns, 1);
+      },
+    );
+
+    test('a user who came back during the wait keeps the session and the '
+        'pool: both are the foreground again', () async {
       final engine = _RecordingEngine();
       final burst = Completer<void>();
       var shutdowns = 0;
-      var released = false;
-
-      unawaited(
-        MapShell.releaseBurstPlaneOnOptOut(
-          engine: engine,
-          shutdownPublishPool: () async => shutdowns++,
-          runningBurst: burst.future,
-        ).then((_) => released = true),
+      var inFront = false;
+      final released = MapShell.releaseBurstPlaneOnOptOut(
+        engine: engine,
+        shutdownPublishPool: () async => shutdowns++,
+        runningBurst: burst.future,
+        inFront: () => inFront,
       );
       await pumpEventQueue();
-
-      expect(engine.pauses, 0, reason: 'the burst had not finished yet');
-      expect(shutdowns, 0);
-
+      inFront = true;
       burst.complete();
-      await pumpEventQueue();
+      await released;
 
-      expect(released, isTrue);
-      expect(engine.pauses, 1);
-      expect(shutdowns, 1);
+      expect(engine.pauses, 0);
+      expect(shutdowns, 0);
     });
 
     test('a wedged burst does not hold the opt-out open', () {
@@ -753,7 +877,8 @@ void main() {
         expect(
           engine.pauses,
           0,
-          reason: 'a burst that is merely slow must be allowed to finish its '
+          reason:
+              'a burst that is merely slow must be allowed to finish its '
               'own teardown — the wait is what keeps this edge from cutting a '
               'healthy settle short',
         );
@@ -766,7 +891,8 @@ void main() {
         expect(
           engine.pauses,
           1,
-          reason: 'on expiry the pause is issued anyway; it cannot cut a '
+          reason:
+              'on expiry the pause is issued anyway; it cannot cut a '
               'commit between SEND and OK, because the engine drains its own '
               'in-flight publish gauge before it disconnects',
         );
@@ -810,20 +936,22 @@ void main() {
       expect(shutdowns, 1);
     });
 
-    test('a shutdown that throws never escapes the lifecycle callback',
-        () async {
-      // It is launched with `unawaited` from a `listenManual` callback: an
-      // escaping error there is an unhandled async error, not a caught one.
-      final engine = _RecordingEngine();
+    test(
+      'a shutdown that throws never escapes the lifecycle callback',
+      () async {
+        // It is launched with `unawaited` from a `listenManual` callback: an
+        // escaping error there is an unhandled async error, not a caught one.
+        final engine = _RecordingEngine();
 
-      await expectLater(
-        MapShell.releaseBurstPlaneOnOptOut(
-          engine: engine,
-          shutdownPublishPool: () async => throw StateError('pool boom'),
-        ),
-        completes,
-      );
-    });
+        await expectLater(
+          MapShell.releaseBurstPlaneOnOptOut(
+            engine: engine,
+            shutdownPublishPool: () async => throw StateError('pool boom'),
+          ),
+          completes,
+        );
+      },
+    );
 
     test('a WEDGED pause does not starve the pool shutdown', () {
       // THE failure the sequential shape had. The two links used to be
@@ -859,7 +987,8 @@ void main() {
         expect(
           shutdowns,
           1,
-          reason: 'withdrawn consent must leave no publish socket open, and '
+          reason:
+              'withdrawn consent must leave no publish socket open, and '
               'that promise may not be conditional on the ENGINE being '
               'healthy — a wedged drain is exactly when the sockets matter',
         );
@@ -910,52 +1039,57 @@ void main() {
     // below are the terms.
 
     test('it is the sum of the three ceilings its doc names', () {
+      final sends = [kBurstPublishSecs, kBurstChangeSendSecs]..sort();
       expect(
         kOptOutBurstWait,
-        kBurstPublishBudget + // the single-attempt publish it is inside
+        Duration(seconds: sends.last) + // the one send it is inside
             const Duration(seconds: 18) + // BURST_SETTLE_CAP_SECS
             const Duration(seconds: 4 * 10), // 4 x RELAY_LIFECYCLE_OP_TIMEOUT
-        reason: 'the wait must price what a cancelled burst still owes: its '
-            'publish, its settle, and the BOUNDED prefix of its pause',
+        reason:
+            'the wait must price what a cancelled burst still owes: its '
+            'send, its settle, and the BOUNDED prefix of its pause',
       );
-      expect(kOptOutBurstWait, const Duration(seconds: 90));
+      expect(kOptOutBurstWait, const Duration(seconds: 73));
     });
 
-    test('the burst publish budget is the whole ladder, and it is one attempt',
-        () {
-      // If `LOCATION_PUBLISH_ATTEMPTS` ever stops being 1, the first term is
-      // no longer one connect + one ack window and this derivation is wrong.
-      // The rest is the one authenticated resend (`AUTH_RETRY_MS`): the
-      // connect, two `OK` windows of `AUTH_RETRY_ACK` — the location's own —
-      // and the wait for authentication.
+    test("the location send term is the core's connect and answer, once", () {
       final manager = _rustSource('src/relay/manager.rs');
-      final identity = _rustSource('src/relay/identity.rs');
       expect(
-        manager.contains(
-          'pub const AUTH_RETRY_ACK: Duration = LOCATION_ACK_WINDOW;',
-        ),
-        isTrue,
-        reason: 'the resend no longer waits the location window for its OKs',
+        kBurstPublishSecs,
+        _rustSecs(manager, 'CONNECTION_TIMEOUT') +
+            _rustSecs(manager, 'LOCATION_ACK_WINDOW'),
       );
+      // The core's own sum, so a term it gains (a second attempt, a resend)
+      // fails here rather than leaving the mirror short.
       expect(
-        _rustConst(manager, 'LOCATION_PUBLISH_ATTEMPTS'),
-        1,
-        reason: 'the location ladder is one attempt; the 3-attempt ladder is '
-            'the COMMIT path, which no publish pass takes',
-      );
-      expect(
-        kBurstPublishBudget,
-        Duration(
-          seconds:
-              _rustSecs(manager, 'CONNECTION_TIMEOUT') +
-              _rustSecs(manager, 'LOCATION_ACK_WINDOW') +
-              _rustSecs(manager, 'CONNECTION_TIMEOUT') +
-              2 * _rustSecs(manager, 'LOCATION_ACK_WINDOW') +
-              _rustSecs(identity, 'AUTH_WAIT'),
+        manager,
+        contains(
+          'pub const LOCATION_SEND_MS: u64 =\n'
+          '    (CONNECTION_TIMEOUT.as_secs() + '
+          'LOCATION_ACK_WINDOW.as_secs()) * 1_000;',
         ),
+        reason:
+            'the core re-derived what one location send costs — re-derive '
+            'kBurstPublishSecs with it',
       );
     });
 
+    test("the change send term is the core's CHANGE_BUDGET", () {
+      final budget = _rustFnBody(
+        _rustSource('src/relay/runtime_transport.rs'),
+        'const CHANGE_BUDGET: Budget =',
+      );
+      expect(budget, contains('dial: CONNECTION_TIMEOUT,'));
+      final answer = RegExp(
+        r'answer: Duration::from_secs\((\d+)\),',
+      ).firstMatch(budget);
+      expect(answer, isNotNull, reason: "a change's answer window moved");
+      expect(
+        kBurstChangeSendSecs,
+        _rustSecs(_rustSource('src/relay/manager.rs'), 'CONNECTION_TIMEOUT') +
+            int.parse(answer!.group(1)!),
+      );
+    });
 
     test("the settle cap term is the engine's BURST_SETTLE_CAP_SECS", () {
       expect(
@@ -982,13 +1116,15 @@ void main() {
       expect(
         'RELAY_LIFECYCLE_OP_TIMEOUT'.allMatches(body).length,
         5,
-        reason: 'the pause gained or lost a bounded step — re-derive '
+        reason:
+            'the pause gained or lost a bounded step — re-derive '
             'kOptOutBurstWait rather than leaving it priced for the old one',
       );
       expect(
         body.contains('self.processor.wait_publishes_drained().await'),
         isTrue,
-        reason: 'the uncapped Rule-13 drain is what makes this a BOUND and '
+        reason:
+            'the uncapped Rule-13 drain is what makes this a BOUND and '
             'not an await; if it went away, the wait could become one',
       );
     });
@@ -1073,7 +1209,8 @@ void main() {
       expect(
         engine.reanchors,
         1,
-        reason: 'the foreground re-anchors AT ONCE — it must not wait out a '
+        reason:
+            'the foreground re-anchors AT ONCE — it must not wait out a '
             'burst before the map has a subscription',
       );
 
@@ -1085,27 +1222,98 @@ void main() {
       expect(
         engine.reanchors,
         2,
-        reason: 'a foregrounded app left with a paused engine receives '
+        reason:
+            'a foregrounded app left with a paused engine receives '
             'nothing, and nothing else in the app can see it: every periodic '
             'repair reads isRunning, which a pause leaves true',
       );
       expect(engine.isPaused, isFalse);
     });
 
-    test('a burst that leaves the engine live costs no second re-anchor',
-        () async {
-      // The common case now that the coordinator stops its teardown on the
-      // handback. A second re-anchor is not free: it reconnects the pool and
-      // re-issues every REQ, the inbox one replaying 96 hours of gift wraps
-      // keyed on this npub.
-      final engine = _ResumeEngine();
+    test(
+      'a burst that leaves the engine live costs no second re-anchor',
+      () async {
+        // The common case now that the coordinator stops its teardown on the
+        // handback. A second re-anchor is not free: it reconnects the pool and
+        // re-issues every REQ, the inbox one replaying 96 hours of gift wraps
+        // keyed on this npub.
+        final engine = _ResumeEngine();
 
+        await MapShell.reanchorOnResume(
+          engine: engine,
+          burstInFlight: Future<void>.value(),
+        );
+
+        expect(engine.reanchors, 1);
+      },
+    );
+
+    test('a pause under way at the return, with no burst: open at once, and '
+        'again once it has landed', () async {
+      final pausing = Completer<void>();
+      final engine = _ResumeEngine()
+        ..needsOpen = true
+        ..endsInFlight = pausing.future;
+
+      final resume = MapShell.reanchorOnResume(engine: engine);
+      await pumpEventQueue();
+      expect(engine.reanchors, 1);
+
+      // It lands behind the open, as one queued on the engine's lock does.
+      engine.paused = true;
+      pausing.complete();
+      await resume;
+      expect(engine.reanchors, 2);
+    });
+
+    test('a burst whose teardown stopped at the return leaves a session in '
+        'its burst, which reads no pause: opened again', () async {
+      final engine = _ResumeEngine()..needsOpen = true;
       await MapShell.reanchorOnResume(
         engine: engine,
         burstInFlight: Future<void>.value(),
       );
+      expect(engine.isPaused, isFalse, reason: 'premise');
+      expect(engine.reanchors, 2);
+    });
 
-      expect(engine.reanchors, 1);
+    group('over the real service', () {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      void enter(AppLifecycleState state) =>
+          binding.handleAppLifecycleStateChanged(state);
+      setUp(() => enter(AppLifecycleState.resumed));
+      tearDown(() => enter(AppLifecycleState.resumed));
+
+      test('a leave and a return faster than the first wait of the pause '
+          'still end with the session open', () async {
+        final engine = FakeLiveSyncEngine();
+        final service = NostrSubscriptionService(
+          router: _quietRouter(),
+          engineFactory: () async => engine,
+          background: fakeSendsGate().read,
+        );
+        addTearDown(service.stop);
+        await service.start(groups: const [], inboxRelays: const ['wss://i']);
+        expect(service.needsForegroundOpen, isFalse, reason: 'premise');
+
+        enter(AppLifecycleState.paused);
+        service.leaveFront();
+        final pausing = service.pauseSubscriptions();
+        enter(AppLifecycleState.resumed);
+        expect(engine.pauseCalls, 0, reason: 'premise: nothing waited yet');
+        expect(
+          service.needsForegroundOpen,
+          isTrue,
+          reason: 'the session reads live, and a pause is on its way to it',
+        );
+        await MapShell.reanchorOnResume(engine: service);
+        await pausing;
+
+        expect(engine.pauseCalls, 1);
+        expect(engine.resumeClaims, [true, true]);
+        expect(service.isPaused, isFalse);
+        expect(service.needsForegroundOpen, isFalse);
+      });
     });
 
     test('a burst that FAILS still gets its engine checked', () async {
@@ -1150,7 +1358,8 @@ void main() {
         expect(
           engine.reanchors,
           1,
-          reason: 'a healthy burst still owes up to its teardown; re-anchoring '
+          reason:
+              'a healthy burst still owes up to its teardown; re-anchoring '
               'inside it would race the pause it is about to make',
         );
 
@@ -1161,17 +1370,16 @@ void main() {
       });
     });
 
-    test('a re-anchor that throws never escapes the lifecycle callback',
-        () async {
-      // Launched with `unawaited` from `_onResumed`, where an escaping error
-      // is an unhandled async error rather than a caught one.
-      final engine = _ResumeEngine()..throwOnReanchor = true;
+    test(
+      'a re-anchor that throws never escapes the lifecycle callback',
+      () async {
+        // Launched with `unawaited` from `_onResumed`, where an escaping error
+        // is an unhandled async error rather than a caught one.
+        final engine = _ResumeEngine()..throwOnReanchor = true;
 
-      await expectLater(
-        MapShell.reanchorOnResume(engine: engine),
-        completes,
-      );
-    });
+        await expectLater(MapShell.reanchorOnResume(engine: engine), completes);
+      },
+    );
   });
 
   group('a foregrounded app is never left with a paused engine', () {
@@ -1192,20 +1400,22 @@ void main() {
 
     final t0 = DateTime.utc(2026, 9, 7, 12);
 
-    test('a paused engine is re-anchored with no further pause/resume cycle',
-        () async {
-      final engine = _ResumeEngine()..paused = true;
+    test(
+      'a paused engine is re-anchored with no further pause/resume cycle',
+      () async {
+        final engine = _ResumeEngine()..paused = true;
 
-      final took = await MapShell.reanchorPausedEngine(
-        engine: engine,
-        foregrounded: true,
-        now: t0,
-      );
+        final took = await MapShell.reanchorPausedEngine(
+          engine: engine,
+          foregrounded: true,
+          now: t0,
+        );
 
-      expect(took, isTrue, reason: 'the caller records it as a re-anchor');
-      expect(engine.reanchors, 1);
-      expect(engine.isPaused, isFalse);
-    });
+        expect(took, isTrue, reason: 'the caller records it as a re-anchor');
+        expect(engine.reanchors, 1);
+        expect(engine.isPaused, isFalse);
+      },
+    );
 
     test('a running engine costs one isPaused read and nothing else', () async {
       final engine = _ResumeEngine();
@@ -1343,7 +1553,8 @@ void main() {
       _BurstPublisher publisher,
       BackgroundBurstCoordinator coordinator,
       List<({String key, Circle circle})> ticks,
-    }) harness({required int circles, required bool refuseWindow}) {
+    })
+    harness({required int circles, required bool refuseWindow}) {
       final roster = <String, Circle>{};
       final ticks = <({String key, Circle circle})>[];
       for (var i = 0; i < circles; i++) {
@@ -1367,6 +1578,7 @@ void main() {
           publisher: publisher,
           maintenance: _NoMaintenance(),
           stagger: PublishStagger.none(),
+          gate: fakeSendsGate(),
           shutdownPublishPool: () async {},
           burstEnabled: () => true,
           onOpenOutcome: (_) {},
@@ -1392,7 +1604,8 @@ void main() {
       expect(
         h.publisher.published,
         isEmpty,
-        reason: 'anti-vacuity: the window really did refuse, so the single '
+        reason:
+            'anti-vacuity: the window really did refuse, so the single '
             'open above is not a burst that simply succeeded',
       );
     });
@@ -1410,7 +1623,8 @@ void main() {
         // Unordered: the burst CSPRNG-shuffles its pass so a relay cannot
         // learn a circle ordering from two of them (publish decorrelation).
         unorderedEquals(['circle 0', 'circle 1', 'circle 2', 'circle 3']),
-        reason: 'one burst covers the whole eligible set — the immediate '
+        reason:
+            'one burst covers the whole eligible set — the immediate '
             "pause burst is every circle's publish, which is why the pause "
             'stamps _lastPublishTime for all of them',
       );
@@ -1453,7 +1667,8 @@ void main() {
       expect(
         verdict.pausedReason,
         SharingPausedReason.receiveSubscriptionLost,
-        reason: 'a failed open leaves the burst with no subscription — it '
+        reason:
+            'a failed open leaves the burst with no subscription — it '
             'ingests nothing. Its publishes still ride the separate publish '
             'pool and still get their acks, so naming the send plane would '
             'point the user at a remedy for a fault they do not have',
@@ -1461,7 +1676,8 @@ void main() {
       expect(
         verdict.state,
         isNot(SharingHealthState.publishFailing),
-        reason: 'the send plane is working; saying otherwise is a wrong cause, '
+        reason:
+            'the send plane is working; saying otherwise is a wrong cause, '
             'not a conservative one',
       );
     });
@@ -1522,7 +1738,8 @@ void main() {
       expect(
         verdict.pausedReason,
         SharingPausedReason.receiveSubscriptionLost,
-        reason: 'a burst that never ends holds no receive subscription; its '
+        reason:
+            'a burst that never ends holds no receive subscription; its '
             'remedy, Repair, is the re-anchor',
       );
 

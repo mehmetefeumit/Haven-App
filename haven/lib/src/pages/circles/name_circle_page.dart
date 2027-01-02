@@ -13,14 +13,12 @@ import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/constants/circle_name_policy.dart';
 import 'package:haven/src/constants/profile_refresh_tiers.dart';
 import 'package:haven/src/providers/circles_provider.dart';
-import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/join_watcher_provider.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/stranger_profile_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
-import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/publish_stagger.dart'
     show kMaxCirclesPerAccount;
@@ -340,20 +338,11 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
 
     try {
       final circleService = ref.read(circleServiceProvider);
-      final identityNotifier = ref.read(identityNotifierProvider.notifier);
 
-      // Create the circle using the CircleService. `createCircle` takes raw
-      // bytes (not a `secretProvider`), so fetch fresh via `withFreshSecret`
-      // and let it scrub the copy the instant the call returns — Security
-      // Rule 9: minimize exposure rather than holding a long-lived local.
-      final result = await withFreshSecret(
-        identityNotifier.getSecretBytes,
-        (secret) => circleService.createCircle(
-          identitySecretBytes: secret,
-          memberKeyPackages: widget.memberKeyPackages,
-          name: _nameController.text.trim(),
-          circleType: CircleType.locationSharing,
-        ),
+      final result = await circleService.createCircle(
+        memberKeyPackages: widget.memberKeyPackages,
+        name: _nameController.text.trim(),
+        circleType: CircleType.locationSharing,
       );
 
       // The driver recorded each founding Welcome and sends it from that
@@ -395,53 +384,78 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
       setState(() => _stage = CreationStage.complete);
 
       if (mounted) {
+        final rawName = _nameController.text.trim();
         // Isolated: a right-to-left name must not reorder the sentence.
-        final name = bidiIsolate(_nameController.text.trim());
+        final name = bidiIsolate(rawName);
+        final messenger = ScaffoldMessenger.of(context);
+        // Read in full and spoken, since a SnackBar is not a live region; the
+        // spoken text carries the name raw.
+        void report(String shown, String spoken, {SnackBarAction? action}) {
+          messenger.showSnackBar(
+            longMessageSnackBar(context, shown, action: action),
+          );
+          unawaited(
+            SemanticsService.sendAnnouncement(
+              View.of(context),
+              spoken,
+              Directionality.of(context),
+            ),
+          );
+        }
 
         // Report sending truthfully: sentCount is the number of Welcomes a
         // relay acked, which can be less than `total` (the number of
         // invitees), down to none — the circle exists either way, and the
-        // rest are sent again while the app is open, for up to a day. The
+        // rest are sent again from their records, for up to 95 hours. The
         // message still leads with the circle being created: this screen
         // pops twice on success, so a snackbar reporting only the invitations
         // would leave the user without confirmation of the thing they just
         // did.
-        if (sentCount < total) {
+        //
+        // "Show who" names whose are still owed, under what was shown.
+        SnackBarAction? showWho(String message) => missedInvitationsAction(
+          navigator: Navigator.of(context),
+          l10n: l10n,
+          message: message,
+          unsent: result.unsentNpubs,
+          sent: sentCount,
+          total: total,
+        );
+
+        // A remedy for one person goes with a name only when it can be about
+        // nobody else: the core names who is unsent, not why.
+        SnackBarAction? showWhoAlone(String message) =>
+            result.unsentNpubs.length == 1 ? showWho(message) : null;
+
+        // An invitation that is not sent again is never "sent so far". Too
+        // large comes first: adding that person again would end the same.
+        if (result.welcomeTooLarge) {
+          report(
+            l10n.changeNoteWelcomeTooLarge,
+            l10n.changeNoteWelcomeTooLarge,
+            action: showWhoAlone(l10n.changeNoteWelcomeTooLarge),
+          );
+        } else if (result.reinviteOwed) {
+          final message = l10n.addMemberReinviteNeeded(name);
+          report(
+            message,
+            l10n.addMemberReinviteNeeded(rawName),
+            action: showWhoAlone(message),
+          );
+        } else if (sentCount < total) {
           debugPrint('[CircleCreate] partial invitation send');
-          // It stays up to be read; "Show who" names whose are still owed.
           final message = l10n.nameCircleCreatedSentSoFarSnack(
             name,
             sentCount,
             total,
           );
-          ScaffoldMessenger.of(context).showSnackBar(
-            longMessageSnackBar(
-              context,
-              message,
-              action: missedInvitationsAction(
-                navigator: Navigator.of(context),
-                l10n: l10n,
-                message: message,
-                unsent: result.unsentNpubs,
-                sent: sentCount,
-                total: total,
-              ),
-            ),
-          );
-          // A SnackBar is not a live region; spoken with the name raw.
-          unawaited(
-            SemanticsService.sendAnnouncement(
-              View.of(context),
-              l10n.nameCircleCreatedSentSoFarSnack(
-                _nameController.text.trim(),
-                sentCount,
-                total,
-              ),
-              Directionality.of(context),
-            ),
+          report(
+            message,
+            l10n.nameCircleCreatedSentSoFarSnack(rawName, sentCount, total),
+            action: showWho(message),
           );
         } else {
-          ScaffoldMessenger.of(context).showSnackBar(
+          messenger.showSnackBar(
             SnackBar(content: Text(l10n.nameCircleCreatedSnack(name, total))),
           );
         }
@@ -471,21 +485,6 @@ class _NameCirclePageState extends ConsumerState<NameCirclePage> {
       if (mounted) {
         setState(() {
           _errorMessage = l10n.circleCreateRefusedNoLocationRelay;
-          _isCreating = false;
-          _stage = CreationStage.idle;
-        });
-      }
-    } on CircleFullException catch (_) {
-      // Definitive for these people: the same create is refused the same
-      // way, so no "please try again", and fewer people can help only when
-      // there were several. Precedes the CircleServiceException clause — it
-      // is a subtype.
-      debugPrint('[CircleCreate] circle full');
-      if (mounted) {
-        setState(() {
-          _errorMessage = widget.memberKeyPackages.length == 1
-              ? l10n.circleCreateRefusedCircleFullOne
-              : l10n.circleCreateRefusedCircleFull;
           _isCreating = false;
           _stage = CreationStage.idle;
         });

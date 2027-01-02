@@ -42,7 +42,9 @@ class _Pool implements RelayManagerFfi {
       welcomesDelivered: 0,
       welcomesTotal: 0,
       reinviteOwed: false,
+      welcomeTooLarge: false,
       replayed: [],
+      changeNewlyAccepted: false,
     );
   }
 
@@ -209,8 +211,7 @@ void main() {
     expect(relay.poolOpenForTest, isFalse);
   });
 
-  test('a shutdown during an open shuts the pool that open produces',
-      () async {
+  test('a shutdown during an open shuts the pool that open produces', () async {
     final pool = _Pool();
     final opening = Completer<RelayManagerFfi>();
     final relay = NostrRelayService(openPool: () => opening.future);

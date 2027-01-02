@@ -1,39 +1,25 @@
-//! Building a real circle, and the one publish path the rig has: the
-//! product's own driver.
+//! Building a real circle, and the publish path of what no circle sends.
 //!
 //! # Rule 13 is the product's here
 //!
-//! Every commit the rig makes is staged and sent by haven-core's durable-fanout
-//! driver (`haven_core::relay::fanout::Publishing`), the same entries the app
-//! calls: the commit is recorded before a byte leaves the device, confirmed on a
-//! relay's `OK`, rolled back only when every relay proved it refused, and kept
-//! pending — and sent again, byte for byte, on its relays' schedule — when
-//! nothing is proven. The rig resolves no pending state itself. [`DeviceDriver`]
-//! is one device's driver; what it sent is read back off its transport, never
-//! re-derived.
+//! Every commit, Welcome and location the rig makes is staged, recorded and
+//! sent by MDK's runtime through `CircleManager`'s own entries, the ones the
+//! app calls: the record is written before a byte leaves the device, a commit
+//! is confirmed on a relay's `OK`, rolled back only when every relay proved it
+//! refused, and kept pending — and sent again, byte for byte, on its relays'
+//! schedule — when nothing is proven. The rig resolves no pending state and
+//! sends none of those events itself. What a device sent is read off the
+//! planes' ledgers and its own send records, never re-derived.
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use haven_core::circle::{CircleConfig, MemberKeyPackage};
-use haven_core::nostr::mls::types::{GroupId, TransportMessage};
-use haven_core::nostr::mls::SessionManager;
-use haven_core::relay::fanout::{UnrecordedAnswer, UnrecordedPublisher};
-use haven_core::relay::identity::AuthSendOutcome;
-use haven_core::relay::nip42::Nip42Signer;
-
-use haven_core::relay::fanout::{
-    Claimed, EvolutionStatus, FanoutClock, FanoutSend, FanoutTargetOutcome, Publishing,
-    RelayMappedFanout, Taken, RESUME_BUDGET_MS,
-};
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::fanout::EvolutionStatus;
 use haven_core::relay::live_sync::CircleSpec;
-use haven_core::relay::{FanoutTransport, PublishResult, RelayManager, RelayResult};
-use nostr::Event;
+use nostr::prelude::{Event, EventId, Filter, Kind, SingleLetterTag};
 
-use crate::nemesis::types::DropClass;
 use crate::rig::plane::RelayPlane;
 use crate::rig::{poll_until, sim_magnitude, CircleTag, DeviceTag, RigError, SimDevice, Step};
 
@@ -49,30 +35,34 @@ pub const WITNESS_BOUND: Duration = Duration::from_secs(10);
 /// How often the witness condition is re-read.
 const WITNESS_POLL: Duration = Duration::from_millis(20);
 
-/// How often, and for how long each time, an invitee's inbox is read for a
-/// Welcome another drive delivered.
-const INBOX_POLL: Duration = Duration::from_millis(500);
+/// How often an invitee's inbox is read for the Welcome a change sent it.
+const INBOX_POLL: Duration = Duration::from_millis(200);
 
-/// Where a change the product's driver made stands when its call returns: the
-/// driver's own answer ([`EvolutionStatus`]), one for one.
+/// How far every device's clocks go past MDK's convergence window, which one
+/// advance of a taken-in commit otherwise leaves collecting.
+pub const PAST_THE_WINDOW: Duration = Duration::from_secs(2);
+
+/// How many drives a post-join self-update, or the taking in of one, is given.
+/// Each waits for what the session itself says is next, on stepped clocks; a
+/// session that is not there by then never will be.
+const POST_JOIN_DRIVES: usize = 16;
+
+/// Where a driven change stands when its call returns: the product's own
+/// answer ([`EvolutionStatus`]), one for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishVerdict {
     /// A relay acknowledged the commit and the engine applied it.
     Confirmed,
     /// The circle already was as the change asks: nothing was staged.
     AlreadySo,
-    /// Recorded and sent, and no relay acknowledged it yet: it stays pending
-    /// and is sent again on its relays' schedule.
+    /// Recorded, and no relay acknowledged it yet: it stays pending and is
+    /// sent again on its relays' schedule.
     Unresolved,
     /// Every relay proved it refused the commit and none may hold it: the
     /// engine discarded it. The epoch MUST NOT have advanced.
     RolledBack,
     /// The engine queued the change behind what the circle is resolving.
     Queued,
-    /// The engine set the commit aside by a path of its own.
-    Stale,
-    /// Staged and neither recordable nor undoable; never sent.
-    Unrecorded,
 }
 
 impl PublishVerdict {
@@ -85,20 +75,16 @@ impl PublishVerdict {
             Self::Unresolved => "unresolved",
             Self::RolledBack => "rolled-back",
             Self::Queued => "queued",
-            Self::Stale => "stale",
-            Self::Unrecorded => "unrecorded",
         }
     }
 
     /// Every verdict, for the tests that hold the timeline's vocabulary.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 5] = [
         Self::Confirmed,
         Self::AlreadySo,
         Self::Unresolved,
         Self::RolledBack,
         Self::Queued,
-        Self::Stale,
-        Self::Unrecorded,
     ];
 }
 
@@ -110,8 +96,6 @@ impl From<EvolutionStatus> for PublishVerdict {
             EvolutionStatus::Unresolved => Self::Unresolved,
             EvolutionStatus::RolledBack => Self::RolledBack,
             EvolutionStatus::Queued => Self::Queued,
-            EvolutionStatus::Stale => Self::Stale,
-            EvolutionStatus::Unrecorded => Self::Unrecorded,
         }
     }
 }
@@ -214,8 +198,9 @@ impl fmt::Debug for SimCircle {
 }
 
 /// Publishes each of `events` from `device`'s own endpoint on the planes
-/// `targets` names for it, and waits, bounded, for one of those planes to
-/// witness an `OK` for at least one of them.
+/// `targets` names for it, and waits, bounded, for an `OK` for one of them.
+///
+/// The events are what no circle sends: a relay list, a key package, a profile.
 ///
 /// A publish that errors is NOT an error here: an unreachable relay is the
 /// commonest thing a schedule asks for, and the caller's question is only ever
@@ -237,19 +222,7 @@ pub async fn publish_witnessed<'r, R: RelayPlane + 'r>(
             .iter()
             .map(|relay| relay.url_for(device.tag).to_owned())
             .collect();
-        // The publish plane is haven-core's own, and so is the CHOICE of
-        // ladder: a location takes `publish_location_event`'s single bounded
-        // attempt and a commit or a welcome takes `publish_event`'s retrying
-        // one (Security Rule 13). Sending every probe down the commit ladder
-        // would measure O1 against a publish path the product does not have.
-        // The class is read off the wire by the same discriminator the proxy
-        // drops by, so whatever the rig publishes goes out the way production
-        // would send it.
-        let _ = if DropClass::of(event) == Some(DropClass::Application) {
-            device.relays.publish_location_event(event, &urls).await
-        } else {
-            device.relays.publish_event(event, &urls).await
-        };
+        let _ = device.relays.publish_event(event, &urls).await;
         witnesses.extend(planes);
     }
     poll_until(WITNESS_BOUND, WITNESS_POLL, || async {
@@ -260,236 +233,34 @@ pub async fn publish_witnessed<'r, R: RelayPlane + 'r>(
     .await
 }
 
-/// The fanout driver's pacing clock: the wall, plus a scenario's steps.
+/// Creates one circle, which every member then joins.
 ///
-/// A POLICY clock: it decides only whether a relay's wait has passed, and is
-/// compared with nothing a relay or a peer produced.
-#[derive(Default)]
-pub struct PacingClock {
-    ahead_ms: std::sync::atomic::AtomicU64,
-}
-
-impl PacingClock {
-    /// Steps the clock `ms` further ahead of the wall.
-    pub fn step(&self, ms: u64) {
-        self.ahead_ms
-            .fetch_add(ms, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-impl FanoutClock for PacingClock {
-    fn now_ms(&self) -> u64 {
-        haven_core::relay::fanout::WallClock
-            .now_ms()
-            .saturating_add(self.ahead_ms.load(std::sync::atomic::Ordering::Acquire))
-    }
-}
-
-/// The product's durable-fanout transport, recording every event it is asked
-/// to send.
+/// The admin device invites every other device through the app's own create,
+/// which writes each founding Welcome's record before it
+/// returns, and each member joins from the Welcome its inbox relays hold.
 ///
-/// A pass-through: every call goes to the product's own transport unchanged,
-/// and the record is the frozen event the driver handed it — read back, never
-/// re-derived from what the rig asked for.
-pub struct Recording<T> {
-    inner: T,
-    sent: Mutex<Vec<Event>>,
-}
-
-impl<T> Recording<T> {
-    /// Records what `inner` is asked to send.
-    pub const fn new(inner: T) -> Self {
-        Self {
-            inner,
-            sent: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn note(&self, event: Event) {
-        let mut sent = self
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !sent.iter().any(|seen| seen.id == event.id) {
-            sent.push(event);
-        }
-    }
-
-    /// Every distinct event sent so far, first sent first.
-    #[must_use]
-    pub fn sent(&self) -> Vec<Event> {
-        self.sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-#[async_trait::async_trait]
-impl<T: FanoutSend> FanoutSend for Recording<T> {
-    async fn take(&self, target: &str) -> Option<Taken> {
-        self.inner.take(target).await
-    }
-
-    async fn publish(
-        &self,
-        target: &str,
-        message: &TransportMessage,
-        taken: Taken,
-    ) -> FanoutTargetOutcome {
-        if let Ok(event) = SessionManager::transport_message_to_event(message) {
-            self.note(event);
-        }
-        self.inner.publish(target, message, taken).await
-    }
-
-    async fn publish_location(
-        &self,
-        event: &Event,
-        targets: &[String],
-    ) -> RelayResult<PublishResult> {
-        self.note(event.clone());
-        self.inner.publish_location(event, targets).await
-    }
-}
-
-/// The publish ladder for what the driver sends without a record.
-///
-/// A Welcome, or a proposal it could not record, goes out on the device's own
-/// publish plane, each stored address dialled at the device's own endpoint,
-/// as the engine's own publisher is.
-pub struct MappedPublisher<'a> {
-    relays: &'a RelayManager,
-    map: Box<dyn Fn(&str) -> String + Send + Sync + 'a>,
-    sent: Mutex<Vec<Event>>,
-}
-
-impl UnrecordedPublisher for MappedPublisher<'_> {
-    fn publish_unrecorded<'b>(
-        &'b self,
-        event: &'b Event,
-        relays: &'b [String],
-    ) -> Pin<Box<dyn Future<Output = Vec<UnrecordedAnswer>> + Send + 'b>> {
-        Box::pin(async move {
-            self.sent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(event.clone());
-            let mapped: Vec<String> = relays.iter().map(|relay| (self.map)(relay)).collect();
-            self.relays.publish_unrecorded_answers(event, &mapped).await
-        })
-    }
-
-    fn publish_authenticated<'b>(
-        &'b self,
-        signer: Arc<Nip42Signer>,
-        event: &'b Event,
-        relay: &'b str,
-    ) -> Pin<Box<dyn Future<Output = AuthSendOutcome> + Send + 'b>> {
-        Box::pin(async move {
-            let mapped = (self.map)(relay);
-            self.relays
-                .publish_authenticated(signer, event, &mapped)
-                .await
-        })
-    }
-}
-
-/// One device's product driver, built as the bridge builds its own.
-///
-/// Its durable-fanout transport and its publisher are both on its own
-/// endpoints; like `haven/rust_builder/src/api.rs` `Driving` it drives in the
-/// mode its caller's word and the live plane's standing make, under a call's
-/// budget.
-pub struct DeviceDriver<'a> {
-    transport: Recording<RelayMappedFanout<FanoutTransport>>,
-    publisher: MappedPublisher<'a>,
-    clock: &'a dyn FanoutClock,
-    mode: Claimed<'a>,
-}
-
-impl<'a> DeviceDriver<'a> {
-    /// `device`'s driver, pacing its relays on `clock`, its caller saying the
-    /// app is in front of its user.
-    ///
-    /// # Errors
-    ///
-    /// [`RigError::SessionNotLive`] if the device has no manager.
-    pub fn new(device: &'a SimDevice, clock: &'a dyn FanoutClock) -> Result<Self, RigError> {
-        Ok(Self {
-            transport: Recording::new(device.fanout_transport()),
-            publisher: MappedPublisher {
-                relays: &device.relays,
-                map: Box::new(device.endpoint_route()),
-                sent: Mutex::new(Vec::new()),
-            },
-            clock,
-            mode: Claimed::new(device.manager()?, true),
-        })
-    }
-
-    /// The product's driver over this device's planes.
-    #[must_use]
-    pub fn publishing(
-        &self,
-    ) -> haven_core::relay::fanout::Publishing<'_, Recording<RelayMappedFanout<FanoutTransport>>>
-    {
-        Publishing {
-            fanout: &self.transport,
-            publisher: &self.publisher,
-            clock: self.clock,
-            deadline_ms: Some(self.clock.now_ms().saturating_add(RESUME_BUDGET_MS)),
-            mode: &self.mode,
-        }
-    }
-
-    /// Every distinct event the driver sent under a record, first sent first.
-    #[must_use]
-    pub fn recorded(&self) -> Vec<Event> {
-        self.transport.sent()
-    }
-
-    /// Every event the driver published without a record (Welcomes among
-    /// them), first published first.
-    #[must_use]
-    pub fn unrecorded(&self) -> Vec<Event> {
-        self.publisher
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-}
-
-/// Creates one circle: the admin device invites every other device through
-/// its driver's create, which sends each founding Welcome from its record,
-/// and each member joins from its own welcome.
-///
-/// A founding create is canonical the moment it returns (MDK v0.10.4
-/// `PublishWork::FoundingGroupCreated`): it stages no commit, so there is
-/// nothing to confirm or roll back and nothing for the world's staged-commit
-/// counter to hold.
+/// A founding create is canonical the moment it returns: it stages no commit,
+/// so there is nothing to confirm or roll back.
 ///
 /// `urls` are the location planes' CANONICAL endpoints, and everything here
 /// that reaches storage keeps canonical addresses: `CircleConfig::with_relays`
-/// and `create_circle`'s relay argument name `urls`, a member's stored
-/// `inbox_relays` its account inbox plane's ([`SimDevice::stored_inbox`]). haven-core's
-/// `resync_circle_relays_from_mdk` rewrites the stored relay row from the
-/// engine's routing component after any group update, and
+/// names `urls`, a member's stored `inbox_relays` its account inbox plane's
+/// ([`SimDevice::stored_inbox`]). haven-core rewrites the stored relay row from
+/// the engine's routing component after any group update, and
 /// `run_catchup_all_circles` reads its list out of storage — so a catch-up
 /// sweep dials the canonical endpoint for every circle, a catch-up-plane fault
 /// stays relay-global, and a scenario that partitions a device's ENGINE
 /// endpoint must not run a sweep during the partition or the withheld commit
-/// arrives by the other path. Only the engine — its group REQs
-/// ([`SimCircle::spec_for`]), its inbox REQ (`SimDevice::inbox_relays`) and its own
-/// fanout drives, mapped from the stored address (`rig/address_map.rs`) — and
-/// the publish plane ([`publish_witnessed`]) dial a device's own endpoint.
+/// arrives by the other path. Only the engine's REQs ([`SimCircle::spec_for`],
+/// `SimDevice::inbox_relays`), the session's sends, mapped from the stored
+/// address (`rig/address_map.rs`), and the publish plane
+/// ([`publish_witnessed`]) dial a device's own endpoint.
 ///
 /// # Errors
 ///
-/// [`RigError::WelcomeNeverAcked`] if no welcome was ever acked (the circle
-/// exists on the admin's device and nobody else's), or [`RigError::Core`]
-/// naming the step that failed.
+/// [`RigError::WelcomeNeverAcked`] if no Welcome was acknowledged, or an
+/// invitee's inbox relays hold none for it, or [`RigError::Core`] naming the
+/// step that failed.
 pub async fn build_circle(
     tag: CircleTag,
     devices: &[SimDevice],
@@ -498,6 +269,7 @@ pub async fn build_circle(
     let (admin, invited) = devices.split_first().ok_or(RigError::ShapeMismatch)?;
 
     let mut members = Vec::with_capacity(invited.len());
+    let mut held_before = Vec::with_capacity(invited.len());
     for device in invited {
         members.push(MemberKeyPackage {
             key_package_event: device.mint_key_package().await?,
@@ -507,6 +279,7 @@ pub async fn build_circle(
             nip65_relays: Vec::new(),
             nip65_write_relays: Vec::new(),
         });
+        held_before.push(inbox_wraps(device).await?);
     }
 
     // Deliberately not a rig handle: if a circle name ever reached a log, a
@@ -514,91 +287,29 @@ pub async fn build_circle(
     // sanctioned handle and the leak would be invisible.
     let name = format!("soak-circle-{}", tag.ordinal());
     let config = CircleConfig::new(&name).with_relays(urls.to_vec());
-    // The app's own create: each founding Welcome goes from the record the
-    // create writes, through the admin's driver, to its invitee's inbox at
-    // the admin's own endpoint — never published a second time, and never to
-    // an address the device does not dial.
-    // What each invitee's inbox already holds, while the admin's live plane
-    // runs: the Welcome that plane may deliver for this create is the one
-    // not among them (`take_welcome_from_inbox`).
-    let mut held_before = Vec::with_capacity(invited.len());
-    for device in invited {
-        held_before.push(if admin.engine().is_ok() {
-            Some(inbox_wraps(device).await)
-        } else {
-            None
-        });
-    }
-    let clock = PacingClock::default();
-    let driver = DeviceDriver::new(admin, &clock)?;
-    let created = driver
-        .publishing()
-        .create_circle(admin.manager()?, &admin.keys, members, &config)
+    let created = admin
+        .manager()?
+        .create_circle_driven(&members, &config)
         .await
         .map_err(|_| RigError::Core(Step::CreateCircle))?;
-    let mls_group_id = created.circle.mls_group_id.clone();
-    let nostr_group_id = created.circle.nostr_group_id;
-    let welcomes = driver.unrecorded();
-    // The admin's live plane, if it runs, may take a founding Welcome's
-    // record before this create's own drive reaches it and deliver it
-    // itself: this create then sent nothing for that invitee, who takes the
-    // Welcome from its inbox relays as the app's invitation poll would.
-    let mut joined = Vec::new();
-    for (device, before) in invited.iter().zip(&held_before) {
-        let sent = welcomes.iter().any(|welcome| {
-            welcome
-                .tags
-                .public_keys()
-                .any(|key| key.to_hex() == device.pubkey_hex())
-        });
-        let Some(before) = before.as_deref() else {
-            continue;
-        };
-        if !sent && take_welcome_from_inbox(device, &mls_group_id, before).await? {
-            joined.push(device.tag);
-        }
-    }
-    if created.welcomes_sent == 0 && joined.is_empty() {
+    if created.outcome.welcomes_sent == 0 && !invited.is_empty() {
         return Err(RigError::WelcomeNeverAcked);
     }
-    for welcome in welcomes {
-        let Some(recipient) = welcome
-            .tags
-            .public_keys()
-            .next()
-            .map(nostr::PublicKey::to_hex)
-        else {
-            return Err(RigError::UnknownTarget);
-        };
-        let member = devices
-            .iter()
-            .find(|device| device.pubkey_hex() == recipient)
-            .ok_or(RigError::UnknownTarget)?;
-        member
-            .manager()?
-            .process_gift_wrapped_invitation(&member.keys, &welcome)
-            .await
-            .map_err(|_| RigError::Core(Step::ProcessInvitation))?;
-        member
-            .manager()?
-            .accept_invitation(&welcome.id)
-            .await
-            .map_err(|_| RigError::Core(Step::AcceptInvitation))?;
+    let mls_group_id = created.circle.mls_group_id.clone();
+    let nostr_group_id = created.circle.nostr_group_id;
+    for (device, before) in invited.iter().zip(&held_before) {
+        join_from_inbox(device, &mls_group_id, before).await?;
     }
 
-    // Each joiner makes the one post-join self-update MDK recorded at its
-    // join, through the product's full resume, and every device takes it in
-    // before any scenario measures anything: a joiner's first caught-up
-    // foreground drive would otherwise make it in the middle of one.
+    // Each joiner makes the one post-join self-update MDK owes it, and every
+    // device takes it in, before any scenario measures anything: a joiner's
+    // first caught-up foreground drive would otherwise make it in the middle
+    // of one.
     for joiner in invited {
-        settle_post_join(joiner, devices, &mls_group_id).await?;
+        settle_post_join(joiner, devices, &mls_group_id, &nostr_group_id, urls).await?;
     }
 
-    let origin_epoch = admin
-        .manager()?
-        .group_epoch(&mls_group_id)
-        .await
-        .map_err(|_| RigError::Core(Step::ReadEpoch))?;
+    let origin_epoch = admin.epoch(&mls_group_id)?;
 
     Ok(SimCircle {
         tag,
@@ -612,77 +323,151 @@ pub async fn build_circle(
     })
 }
 
-/// The gift wraps `device`'s inbox holds for it, by id.
-async fn inbox_wraps(device: &SimDevice) -> Vec<nostr::EventId> {
-    let filter = nostr::Filter::new()
-        .kind(nostr::Kind::GiftWrap)
-        .pubkey(device.keys.public_key());
-    device
+/// Everything `relays` hold for `filter`, by the harness's own fetch.
+///
+/// # Errors
+///
+/// [`RigError::Core`] with `step` if a relay did not serve its answer to the
+/// end: an answer cut short reads exactly like a relay that holds less.
+async fn stored(
+    device: &SimDevice,
+    relays: &[String],
+    filter: Filter,
+    step: Step,
+) -> Result<Vec<Event>, RigError> {
+    let answers = device
         .relays
-        .fetch_events(filter, device.stored_inbox(), Some(INBOX_POLL))
+        .fetch_events_per_relay_within(filter, relays, WITNESS_BOUND)
         .await
-        .map(|wraps| wraps.into_iter().map(|wrap| wrap.id).collect())
-        .unwrap_or_default()
+        .map_err(|_| RigError::Core(step))?;
+    let mut events: Vec<Event> = Vec::new();
+    for answer in answers {
+        if !answer.drained {
+            return Err(RigError::Core(step));
+        }
+        for event in answer.events {
+            if !events.iter().any(|held| held.id == event.id) {
+                events.push(event);
+            }
+        }
+    }
+    Ok(events)
 }
 
-/// Fetches `device`'s gift wraps from its inbox until one that was not
-/// among `before` arrives, and accepts it: whether that joined it to `group`
-/// within [`WITNESS_BOUND`]. One that founds another circle means the rig
-/// lost track of its own creates.
-async fn take_welcome_from_inbox(
+/// The gift wraps `device`'s inbox relays hold for it.
+async fn stored_wraps(device: &SimDevice) -> Result<Vec<Event>, RigError> {
+    let filter = Filter::new()
+        .kind(Kind::GiftWrap)
+        .pubkey(device.keys.public_key());
+    stored(
+        device,
+        device.stored_inbox(),
+        filter,
+        Step::ProcessInvitation,
+    )
+    .await
+}
+
+/// The ids of the gift wraps `device`'s inbox relays hold for it: what a
+/// Welcome sent next is told apart from.
+///
+/// # Errors
+///
+/// [`RigError::Core`] with [`Step::ProcessInvitation`] if an inbox relay did
+/// not serve its answer to the end.
+pub(crate) async fn inbox_wraps(device: &SimDevice) -> Result<Vec<EventId>, RigError> {
+    Ok(stored_wraps(device)
+        .await?
+        .into_iter()
+        .map(|wrap| wrap.id)
+        .collect())
+}
+
+/// Joins `device` to `group` from the one gift wrap its inbox relays hold that
+/// is not among `before`, waiting for it at most [`WITNESS_BOUND`].
+///
+/// # Errors
+///
+/// [`RigError::WelcomeNeverAcked`] if none arrives, [`RigError::UnknownTarget`]
+/// if it founds another circle — the rig lost track of its own invitations —
+/// or [`RigError::Core`] naming the step that failed.
+pub(crate) async fn join_from_inbox(
     device: &SimDevice,
     group: &GroupId,
-    before: &[nostr::EventId],
-) -> Result<bool, RigError> {
-    let filter = nostr::Filter::new()
-        .kind(nostr::Kind::GiftWrap)
-        .pubkey(device.keys.public_key());
-    let manager = device.manager()?;
-    let found = poll_until(WITNESS_BOUND, INBOX_POLL, || async {
-        let wraps = device
-            .relays
-            .fetch_events(filter.clone(), device.stored_inbox(), Some(INBOX_POLL))
-            .await
-            .unwrap_or_default();
-        let Some(wrap) = wraps.into_iter().find(|wrap| !before.contains(&wrap.id)) else {
-            return Ok(false);
-        };
-        manager
-            .process_gift_wrapped_invitation(&device.keys, &wrap)
-            .await
-            .map_err(|_| RigError::Core(Step::ProcessInvitation))?;
-        let joined = manager
-            .accept_invitation(&wrap.id)
-            .await
-            .map_err(|_| RigError::Core(Step::AcceptInvitation))?;
-        if joined.circle.mls_group_id == *group {
-            Ok(true)
-        } else {
-            Err(RigError::UnknownTarget)
-        }
+    before: &[EventId],
+) -> Result<(), RigError> {
+    let found = std::sync::Mutex::new(None);
+    poll_until(WITNESS_BOUND, INBOX_POLL, || async {
+        let wrap = stored_wraps(device)
+            .await?
+            .into_iter()
+            .find(|wrap| !before.contains(&wrap.id));
+        let arrived = wrap.is_some();
+        *found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = wrap;
+        Ok(arrived)
     })
     .await?;
-    Ok(found.is_some())
+    let wrap = found
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ok_or(RigError::WelcomeNeverAcked)?;
+    let manager = device.manager()?;
+    manager
+        .process_gift_wrapped_invitation(&device.keys, &wrap)
+        .await
+        .map_err(|_| RigError::Core(Step::ProcessInvitation))?;
+    let joined = manager
+        .accept_invitation(&wrap.id)
+        .await
+        .map_err(|_| RigError::Core(Step::AcceptInvitation))?;
+    if joined.circle.mls_group_id == *group {
+        Ok(())
+    } else {
+        Err(RigError::UnknownTarget)
+    }
 }
 
-/// Drives `joiner`'s post-join self-update to an acknowledgement on a
-/// transport that stores nothing and has every other device take it in. MDK's windows — a 15 s grace after
-/// the end of stored events, 60 s of quiet, a jitter of up to 30 s — are
-/// served on the session's injectable clock, put a day ahead of the device's
-/// for the drive and given back after it. A live plane the joiner runs
+/// The group events `urls` hold for `circle`.
+async fn stored_group_events(
+    device: &SimDevice,
+    urls: &[String],
+    circle: &[u8; 32],
+) -> Result<Vec<Event>, RigError> {
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, hex::encode(circle));
+    stored(device, urls, filter, Step::PostJoin).await
+}
+
+/// Moves every device's session clocks `by` forward, together: no device of a
+/// world is ever dated apart from another by the rig.
+pub(crate) fn step_clocks(devices: &[SimDevice], by: Duration) {
+    for device in devices {
+        device.clocks().step(by);
+    }
+}
+
+/// Has `joiner` make the one post-join self-update MDK owes it for `group`,
+/// through the product's own maintenance pass, and every other device take it
+/// in. MDK's windows — a grace after the end of stored events, a quiet, a
+/// jitter — are served by stepping the clocks of every device together, by
+/// what the joiner's own schedule says is left. A live plane the joiner runs
 /// online is paused first and resumed after: it would otherwise find the
-/// self-update due on that clock, or take the record this drive stages, and
-/// send it to the world's relays.
+/// self-update due on those clocks and make it beside this.
 pub(crate) async fn settle_post_join(
     joiner: &SimDevice,
     devices: &[SimDevice],
     group: &GroupId,
+    circle: &[u8; 32],
+    urls: &[String],
 ) -> Result<(), RigError> {
     let live = joiner.engine().is_ok() && !joiner.offline;
     if live {
         joiner.pause_engine().await?;
     }
-    let settled = make_post_join(joiner, devices, group).await;
+    let settled = make_post_join(joiner, devices, group, circle, urls).await;
     if live {
         joiner.resume_engine().await?;
     }
@@ -693,39 +478,123 @@ async fn make_post_join(
     joiner: &SimDevice,
     devices: &[SimDevice],
     group: &GroupId,
+    circle: &[u8; 32],
+    urls: &[String],
 ) -> Result<(), RigError> {
-    let session = joiner.session()?;
-    let ahead =
-        u64::try_from(haven_core::util::unix_now_millis()).unwrap_or(0) + 24 * 60 * 60 * 1_000;
-    session.set_legacy_clock_for_test(ahead);
-    session.mark_caught_up_for_test(group);
-    // Past grace, quiet and jitter; and past the spacing an earlier circle's
-    // post-join on this device set, which the session itself names.
-    let mut now = ahead + 2 * 60 * 1_000;
-    if let (due, Some(wait)) = session.post_join_due_for_test(now).await {
-        if due.is_empty() {
-            now += wait;
+    let held_before: Vec<EventId> = stored_group_events(joiner, urls, circle)
+        .await?
+        .into_iter()
+        .map(|event| event.id)
+        .collect();
+    let manager = joiner.manager()?;
+    let joined_at = joiner.epoch(group)?;
+    // After the pause, which forgets it: what a fetch answered to the end says
+    // of the circle, and the joiner has just joined at its current epoch.
+    manager.host().mark_caught_up(group);
+    for _ in 0..POST_JOIN_DRIVES {
+        maintain(joiner).await?;
+        if joiner.epoch(group)? > joined_at {
+            break;
         }
+        let Some(wait) = manager
+            .host()
+            .maintenance_wait_ms(manager.receive_state())
+            .await
+        else {
+            break;
+        };
+        // One second more: MDK's stored times are whole seconds.
+        step_clocks(
+            devices,
+            Duration::from_millis(wait) + Duration::from_secs(1),
+        );
     }
-    session.set_legacy_clock_for_test(now);
-    // Acknowledged and stored on no plane: the world's relays hold nothing
-    // the build made, as before joiners self-updated.
-    let sent = joiner.manager()?.resume_accepted_for_test().await;
-    session.set_legacy_clock_for_test(0);
-    let Some(commit) = sent.into_iter().last() else {
+    let settled_at = joiner.epoch(group)?;
+    if settled_at == joined_at {
         return Err(RigError::Core(Step::PostJoin));
-    };
-    for device in devices {
-        if device.tag == joiner.tag {
+    }
+
+    let commits: Vec<Event> = stored_group_events(joiner, urls, circle)
+        .await?
+        .into_iter()
+        .filter(|event| !held_before.contains(&event.id))
+        .collect();
+    for device in devices.iter().filter(|device| device.tag != joiner.tag) {
+        // Not a member yet, or any more.
+        if device.epoch(group).is_err() {
             continue;
         }
-        device
-            .manager()?
-            .ingest_for_test(&commit)
+        take_in(device, devices, group, &commits, settled_at).await?;
+    }
+    Ok(())
+}
+
+/// Has `device` take `commits` in and come to `epoch`, on the stepped clocks
+/// alone, whatever its own live plane is doing meanwhile.
+pub(crate) async fn take_in(
+    device: &SimDevice,
+    devices: &[SimDevice],
+    group: &GroupId,
+    commits: &[Event],
+    epoch: u64,
+) -> Result<(), RigError> {
+    let manager = device.manager()?;
+    for commit in commits {
+        manager
+            .ingest_and_settle_for_test(commit, || step_clocks(devices, PAST_THE_WINDOW))
             .await
             .map_err(|_| RigError::Core(Step::PostJoin))?;
     }
-    Ok(())
+    // One advance may be cut by MDK's own real-time slices. And a live plane
+    // that took a commit in first waits its window out on the real clock,
+    // leaving the advance named to no other plane: the drive is told it is
+    // owed, and makes it on the stepped clock.
+    for _ in 0..POST_JOIN_DRIVES {
+        if device.epoch(group)? == epoch {
+            return Ok(());
+        }
+        step_clocks(devices, PAST_THE_WINDOW);
+        manager
+            .receive_state()
+            .owe_advance(std::slice::from_ref(group));
+        drive(device).await?;
+    }
+    if device.epoch(group)? == epoch {
+        Ok(())
+    } else {
+        Err(RigError::Core(Step::PostJoin))
+    }
+}
+
+/// One maintenance pass as the live plane and the catch-up sweep make it in
+/// front of the user: the pass that starts a caught-up joiner's grace, and
+/// makes the self-update once its waits are over.
+///
+/// Both first ask whether an invitation this account holds unread names the
+/// circle, and make no pass while one may. That screen is haven-core's own and
+/// is skipped here: the joiner has just accepted the only invitation it was
+/// sent.
+async fn maintain(device: &SimDevice) -> Result<(), RigError> {
+    let manager = device.manager()?;
+    let mut drive = manager
+        .host()
+        .drive()
+        .await
+        .map_err(|_| RigError::Core(Step::PostJoin))?;
+    let ran = drive.run_maintenance(manager.receive_state()).await;
+    drop(drive);
+    ran.map(|_| ()).map_err(|_| RigError::Core(Step::PostJoin))
+}
+
+/// One drive as the app in front makes it, for a step that only asks what the
+/// circle then reads.
+async fn drive(device: &SimDevice) -> Result<(), RigError> {
+    device
+        .manager()?
+        .drive_foreground(device.now_ms())
+        .await
+        .map(|_| ())
+        .map_err(|_| RigError::Core(Step::PostJoin))
 }
 
 #[cfg(test)]

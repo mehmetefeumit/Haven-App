@@ -3,10 +3,14 @@
 // tick never reads as current unless an own relay confirmed it, and a
 // KeyPackage tick carries whether this device's package is what is served;
 // and an inbox read is served only when the relay said so.
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/relay_service.dart';
+
+import '../mocks/mock_relay_service.dart' show relayListsCurrent;
 
 const _member = MemberKeyPackageFfi(
   keyPackageJson: '{"kind":30443}',
@@ -85,7 +89,7 @@ void main() {
   });
 
   group('mapRelayListCategory', () {
-    test('every FFI action maps to its own service action', () {
+    test('every FFI action maps to the service action true of it', () {
       final expected = {
         RelayListActionFfi.suppressed: RelayListMaintenanceAction.suppressed,
         RelayListActionFfi.alreadyCurrent:
@@ -97,6 +101,8 @@ void main() {
             RelayListMaintenanceAction.nothingConfigured,
         RelayListActionFfi.unacknowledged:
             RelayListMaintenanceAction.unacknowledged,
+        RelayListActionFfi.awaitingForeground:
+            RelayListMaintenanceAction.awaitingForeground,
       };
       expect(expected.keys, containsAll(RelayListActionFfi.values));
       for (final MapEntry(:key, :value) in expected.entries) {
@@ -111,6 +117,45 @@ void main() {
       );
       expect(c.action, RelayListMaintenanceAction.failed);
       expect(c.needsPromptRetry, isTrue);
+    });
+
+    test('a pass away from the user that could send nothing takes back no '
+        'ready, and never reads as one', () {
+      final waited = mapRelayListCategory(
+        _category(RelayListActionFfi.awaitingForeground, ownConfirmed: true),
+      );
+      expect(waited.ownConfirmed, isFalse);
+      expect(
+        waited.needsPromptRetry,
+        isFalse,
+        reason: 'it waits for the return, not for a timer',
+      );
+      final lists = RelayListMaintenanceResult(
+        inbox: waited,
+        keyPackage: waited,
+      );
+      const served = KeyPackageMaintenanceHealthy(
+        canonicalOnRelays: 1,
+        respondersProbed: 1,
+        publishedCurrent: true,
+      );
+      expect(reachabilityOf(served, lists), OwnReachability.checking);
+
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final own = container.read(ownReachabilityProvider.notifier)
+        ..recordKeyPackage(served)
+        ..recordRelayLists(relayListsCurrent);
+      expect(
+        container.read(ownReachabilityProvider).status,
+        OwnReachability.ready,
+        reason: 'premise',
+      );
+      own.recordRelayLists(lists);
+      expect(
+        container.read(ownReachabilityProvider).status,
+        OwnReachability.ready,
+      );
     });
 
     test('own confirmation and the tallies are carried', () {
@@ -142,16 +187,17 @@ void main() {
       KpMaintenanceActionFfi action, {
       required bool publishedCurrent,
       int relaysHealed = 0,
+      int canonicalOnRelays = 1,
     }) => KpMaintenanceOutcomeFfi(
       action: action,
-      canonicalOnRelays: 1,
+      canonicalOnRelays: canonicalOnRelays,
       respondersProbed: 1,
       relaysTargeted: 1,
       relaysHealed: relaysHealed,
       relayErrors: 0,
       expiredInitKeyPurged: false,
       publishedCurrent: publishedCurrent,
-      retiredMalformedSlot: false,
+      newlyAccepted: false,
     );
 
     test('an adopt-only tick is healthy bookkeeping, never current', () {
@@ -172,7 +218,7 @@ void main() {
     test('an acknowledged publish is current', () {
       final o = classifyKeyPackageMaintenance(
         ffi(
-          KpMaintenanceActionFfi.republishedFreshD,
+          KpMaintenanceActionFfi.republishedStableD,
           publishedCurrent: true,
           relaysHealed: 1,
         ),
@@ -183,7 +229,11 @@ void main() {
 
     test('a publish nobody acknowledged is never current', () {
       final o = classifyKeyPackageMaintenance(
-        ffi(KpMaintenanceActionFfi.republishedFreshD, publishedCurrent: true),
+        ffi(
+          KpMaintenanceActionFfi.seededD,
+          publishedCurrent: false,
+          canonicalOnRelays: 0,
+        ),
       );
       expect(o, isA<KeyPackageMaintenanceFailed>());
       expect(o.publishedCurrent, isFalse);

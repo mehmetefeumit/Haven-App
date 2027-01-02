@@ -1,5 +1,10 @@
 # Member picker: resolved names, local directory, and recent contacts
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 Status: **APPROVED for implementation.** All nine owner decisions taken
 (2026-08-24 through 2026-08-28, §10). Produced by seven domain expert agents, then attacked by four
 independent reviewers who reproduced the empirical claims and refuted several.

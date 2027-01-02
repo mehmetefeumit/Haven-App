@@ -234,7 +234,7 @@ pub fn own_list_confirmed(snapshot: &RelayListSnapshot, acknowledged_by: &[Strin
 /// The one spelling two URLs for the same relay share: the pool names an
 /// acknowledging relay by its parsed URL, not as the list spelled it.
 fn relay_key(url: &str) -> Option<String> {
-    nostr::RelayUrl::parse(url)
+    nostr::prelude::RelayUrl::parse(url)
         .ok()
         .map(|parsed| crate::relay::url_norm::canonicalize(parsed.as_str()))
 }
@@ -287,6 +287,9 @@ pub enum RelayListAction {
     /// it, or it could not be built. Either way a retry may succeed, which no
     /// other action says.
     Unacknowledged,
+    /// Nothing was published: the app was not in front of its user, and the
+    /// call may send nothing away from it.
+    AwaitingForeground,
 }
 
 /// Presence-only tally of a relay-list maintenance tick, per category (one for
@@ -310,6 +313,9 @@ pub struct RelayListCategoryOutcome {
     /// Whether one of the user's OWN relays serves a current list after this
     /// tick ([`own_list_confirmed`]).
     pub own_confirmed: bool,
+    /// When no relay took the list this tick: what the refusals said about
+    /// this device's clock.
+    pub clock_rejected: Option<crate::relay::clock_skew::DeviceClockComplaint>,
 }
 
 impl RelayListCategoryOutcome {
@@ -323,6 +329,7 @@ impl RelayListCategoryOutcome {
             relays_healed: 0,
             relay_errors: 0,
             own_confirmed: false,
+            clock_rejected: None,
         }
     }
 }

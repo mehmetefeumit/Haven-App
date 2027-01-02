@@ -69,7 +69,7 @@ final keyPackagePublisherProvider =
       // goes, and the 10050 is up before anyone can send a Welcome.
       // The gift-wrap read is asked only in front of the user (P4).
       final relayListResult = await maintenanceService.maintainRelayList(
-        foreground: appIsResumed(),
+        inFront: appIsResumed,
       );
       debugPrint(
         '[KeyPackage] relay-list tick: '
@@ -78,9 +78,15 @@ final keyPackagePublisherProvider =
       );
       if (!superseded) reachability.recordRelayLists(relayListResult);
 
-      final kpOutcome = await maintenanceService.maintainKeyPackage();
+      final kpOutcome = await maintenanceService.maintainKeyPackage(
+        foreground: appIsResumed(),
+      );
       debugPrint('[KeyPackage] maintain tick: $kpOutcome');
-      if (!superseded) reachability.recordKeyPackage(kpOutcome);
+      // One the user left behind found nothing; the scheduler's tick is due.
+      if (!superseded &&
+          kpOutcome is! KeyPackageMaintenanceAwaitingForeground) {
+        reachability.recordKeyPackage(kpOutcome);
+      }
 
       return kpOutcome;
     });

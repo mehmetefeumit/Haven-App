@@ -85,22 +85,30 @@ void main() {
   // phrase tables and parse an error-string token.
 
   group('publish signal', () {
-    test("a drive's clock evidence raises the relay signal in its direction",
-        () {
-      for (final (evidence, complaint) in [
-        (DeviceClockComplaintFfi.ahead, DeviceClockComplaint.ahead),
-        (DeviceClockComplaintFfi.behind, DeviceClockComplaint.behind),
-        (DeviceClockComplaintFfi.unspecified, DeviceClockComplaint.unspecified),
-      ]) {
-        final detector = ClockSkewDetector();
-        addTearDown(detector.dispose);
+    test(
+      "a refusal's clock evidence raises the relay signal in its direction",
+      () {
+        for (final (evidence, complaint) in [
+          (DeviceClockComplaintFfi.ahead, DeviceClockComplaint.ahead),
+          (DeviceClockComplaintFfi.behind, DeviceClockComplaint.behind),
+          (
+            DeviceClockComplaintFfi.unspecified,
+            DeviceClockComplaint.unspecified,
+          ),
+        ]) {
+          final detector = ClockSkewDetector();
+          addTearDown(detector.dispose);
 
-        detector.recordDriveClockRejection(evidence);
+          detector.recordRelayRejection(ClockedSend.change, evidence);
 
-        expect(detector.status.signal, ClockSkewSignal.relayRejectedTimestamp);
-        expect(detector.status.complaint, complaint);
-      }
-    });
+          expect(
+            detector.status.signal,
+            ClockSkewSignal.relayRejectedTimestamp,
+          );
+          expect(detector.status.complaint, complaint);
+        }
+      },
+    );
 
     // Which relays blamed what, and how their answers merge, is classified in
     // Rust now (`relay/clock_skew.rs`
@@ -132,45 +140,78 @@ void main() {
       addTearDown(detector.dispose);
 
       detector
-        ..recordDriveClockRejection(DeviceClockComplaintFfi.ahead)
-        ..recordDriveAccepted();
+        ..recordRelayRejection(
+          ClockedSend.change,
+          DeviceClockComplaintFfi.ahead,
+        )
+        ..recordRelayAccepted(ClockedSend.change);
       expect(detector.status.signal, ClockSkewSignal.none);
 
-      detector.recordDriveClockRejection(DeviceClockComplaintFfi.behind);
+      detector.recordRelayRejection(
+        ClockedSend.change,
+        DeviceClockComplaintFfi.behind,
+      );
       expect(detector.status.complaint, DeviceClockComplaint.behind);
     });
 
-    test('a send a relay took, or one every relay refused for something '
-        'else, clears a raised signal', () {
-      for (final publish in [
-        LocationPublishFfi.accepted,
-        LocationPublishFfi.refused,
-      ]) {
-        final detector = ClockSkewDetector();
-        addTearDown(detector.dispose);
+    test('a location a relay took clears the signal a location raised', () {
+      final detector = ClockSkewDetector();
+      addTearDown(detector.dispose);
 
-        detector
-          ..recordLocationPublish(LocationPublishFfi.clockAhead)
-          ..recordLocationPublish(publish);
+      detector
+        ..recordLocationPublish(LocationPublishFfi.clockAhead)
+        ..recordLocationPublish(LocationPublishFfi.accepted);
 
-        expect(
-          detector.status.signal,
-          ClockSkewSignal.none,
-          reason: '$publish',
-        );
-      }
+      expect(detector.status.signal, ClockSkewSignal.none);
     });
 
-    test('a send no relay was reached for, or that was not sent, does not '
-        'clear a raised signal', () {
-      // A dropped connection says nothing either way about the clock; letting
-      // it clear the verdict would hide a clock that is still wrong.
+    test(
+      'an acceptance ends the complaint of its own kind and of no other',
+      () {
+        for (final refused in ClockedSend.values) {
+          for (final taken in ClockedSend.values) {
+            final detector = ClockSkewDetector();
+            addTearDown(detector.dispose);
+
+            detector
+              ..recordRelayRejection(refused, DeviceClockComplaintFfi.ahead)
+              ..recordRelayAccepted(taken);
+
+            expect(
+              detector.status.signal,
+              refused == taken
+                  ? ClockSkewSignal.none
+                  : ClockSkewSignal.relayRejectedTimestamp,
+              reason: 'refused ${refused.name}, taken ${taken.name}',
+            );
+          }
+        }
+      },
+    );
+
+    test('the signal stands until the last kind refused is taken', () {
+      final detector = ClockSkewDetector();
+      addTearDown(detector.dispose);
+      for (final kind in ClockedSend.values) {
+        detector.recordRelayRejection(kind, DeviceClockComplaintFfi.ahead);
+      }
+      for (final kind in ClockedSend.values) {
+        expect(detector.status.signal, ClockSkewSignal.relayRejectedTimestamp);
+        detector.recordRelayAccepted(kind);
+      }
+      expect(detector.status.signal, ClockSkewSignal.none);
+    });
+
+    test('a send refused for something else, that reached no relay, or that '
+        'was not sent, does not clear a raised signal', () {
+      // Neither a dropped connection nor a refusal for another reason (a
+      // sign-in, say) took a timestamp; letting it clear the verdict would
+      // hide a clock that is still wrong.
       for (final publish in [
+        LocationPublishFfi.refused,
         LocationPublishFfi.unreachable,
         LocationPublishFfi.expired,
-        LocationPublishFfi.superseded,
         LocationPublishFfi.ended,
-        LocationPublishFfi.inFlight,
       ]) {
         final detector = ClockSkewDetector();
         addTearDown(detector.dispose);
@@ -272,8 +313,7 @@ void main() {
       expect(detector.status.signal, ClockSkewSignal.none);
     });
 
-    test('never counts repeated samples from the SAME peer as two sources',
-        () {
+    test('never counts repeated samples from the SAME peer as two sources', () {
       // Samples are keyed by member id, so one member can never supply two of
       // them. Without this, a single skewed (or malicious) member could
       // corroborate itself just by publishing twice, and would then survive a
@@ -363,8 +403,7 @@ void main() {
     test('does not fire just below the threshold, and does at it', () {
       final clock = _FakeClock();
       final detector = build(clock);
-      final justUnder =
-          kClockSkewAlertThreshold - const Duration(seconds: 1);
+      final justUnder = kClockSkewAlertThreshold - const Duration(seconds: 1);
 
       detector
         ..recordPeerTimestamp(
@@ -416,10 +455,7 @@ void main() {
       final detector = build(clock);
 
       detector
-        ..recordPeerTimestamp(
-          senderPubkey: 'aa' * 32,
-          peerTimestamp: clock.now,
-        )
+        ..recordPeerTimestamp(senderPubkey: 'aa' * 32, peerTimestamp: clock.now)
         ..recordPeerTimestamp(
           senderPubkey: 'bb' * 32,
           peerTimestamp: clock.now.add(const Duration(minutes: 10)),
@@ -471,8 +507,10 @@ void main() {
           peerTimestamp: clock.now,
         );
       }
-      expect(detector.trackedSourceCountForTest,
-          lessThanOrEqualTo(ClockSkewDetector.maxTrackedSources));
+      expect(
+        detector.trackedSourceCountForTest,
+        lessThanOrEqualTo(ClockSkewDetector.maxTrackedSources),
+      );
     });
 
     test('reset forgets every accumulated signal', () {
@@ -532,6 +570,29 @@ void main() {
         ClockSkewSignal.relayRejectedTimestamp,
         ClockSkewSignal.none,
       ]);
+    });
+
+    test('withdrawing a complaint leaves another kind standing, and says '
+        'nothing showed the clock right only when none is left', () {
+      final detector = ClockSkewDetector()
+        ..recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.ahead,
+        )
+        ..recordRelayRejection(
+          ClockedSend.inboxRelayList,
+          DeviceClockComplaintFfi.behind,
+        );
+      addTearDown(detector.dispose);
+
+      detector.withdrawComplaint(ClockedSend.location);
+      expect(detector.status.complaint, DeviceClockComplaint.behind);
+      expect(detector.status.withdrawn, isFalse);
+      detector.withdrawComplaint(ClockedSend.inboxRelayList);
+      expect(detector.status.isSkewed, isFalse);
+      expect(detector.status.withdrawn, isTrue);
+      detector.recordRelayAccepted(ClockedSend.location);
+      expect(detector.status, ClockSkewStatus.healthy);
     });
 
     test('the rendered verdict buckets its corroborating peers', () {

@@ -6,8 +6,8 @@
 //! whole purpose is to be searched for in a captured log after a support report.
 //! Phase L0 removed every path it used to travel: no log site interpolates an
 //! error's `Display` any more (they quote `code()`), and the production caller —
-//! `CircleManager::new` — converts the error to `CircleError::Mls`, whose payload
-//! no rendering shows. So the marker now reaches a log from exactly one place,
+//! `CircleManager::new` — answers a fieldless `CircleError::SessionHeld`, whose
+//! fixed sentence does not carry it. So the marker now reaches a log from exactly one place,
 //! the `warn!` inside `LiveSessionGuard::acquire`, and that line is the promise
 //! this file pins.
 //!

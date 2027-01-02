@@ -97,7 +97,8 @@ import 'package:flutter_test/flutter_test.dart';
 ///   ways a staged MLS commit is RESOLVED. A resolution that is abandoned
 ///   half-way leaves the group in `PendingPublish`, where every later send
 ///   fails.
-/// * the thirteen `*Driven` entries — each sends what its circle owes, waits
+/// * `runBurstMaintenance`, which sends as they do, and the twelve `*Driven`
+///   entries — each sends what its circle owes, waits
 ///   for a relay's acknowledgement and resolves it inside the one call. A
 ///   bound cuts no Rust future; it lets the caller go on to a teardown that
 ///   shuts the pool under the drive, which leaves its sends to the next wake
@@ -114,11 +115,11 @@ const _criticalMethods = {
   'ingestDriven',
   'leaveDriven',
   'publishLocationDriven',
-  'reinviteDriven',
   'removeMembersDriven',
   'repairRotationDriven',
   'resumeDriven',
   'resumeLeaveDriven',
+  'runBurstMaintenance',
   'sealLocationDriven',
   'selfDemoteDriven',
   'updateCircleRelaysDriven',
@@ -166,10 +167,12 @@ const _criticalFutures = {
 /// in the same change — which is the point: someone has to say so.
 const _teardownOwners = <String, Set<String>>{
   'lib/src/services/background_burst_coordinator.dart': {
+    'runBurstMaintenance',
     'settleBeforePause',
     'pauseSubscriptions',
   },
   'lib/src/services/nostr_subscription_service.dart': {
+    'runBurstMaintenance',
     'settleBeforePause',
     'pauseSubscriptions',
   },
@@ -185,7 +188,6 @@ const _teardownOwners = <String, Set<String>>{
     'ingestDriven',
     'leaveDriven',
     'publishLocationDriven',
-    'reinviteDriven',
     'removeMembersDriven',
     'repairRotationDriven',
     'resumeDriven',
@@ -561,30 +563,28 @@ void main() {
     test('flags a bounded settle link', () {
       // The likelier of the two to be bounded: it is the one that can WAIT,
       // so it is the one that looks like it is holding the burst up.
-      final v = run(
-        'await subscriptions.settleBeforePause().timeout(budget);',
-      );
+      final v = run('await subscriptions.settleBeforePause().timeout(budget);');
       expect(v, hasLength(1));
       expect(v.single.what, 'settleBeforePause()');
     });
 
     test('flags a bounded commit resolution', () {
       expect(
-        run('await manager.confirmPublished(pending: p).timeout(budget);')
-            .single
-            .what,
+        run(
+          'await manager.confirmPublished(pending: p).timeout(budget);',
+        ).single.what,
         'confirmPublished()',
       );
       expect(
-        run('await manager.publishFailed(pending: p).timeout(budget);')
-            .single
-            .what,
+        run(
+          'await manager.publishFailed(pending: p).timeout(budget);',
+        ).single.what,
         'publishFailed()',
       );
       expect(
-        run('await manager.finalizeRelayUpdate(pending: p).timeout(budget);')
-            .single
-            .what,
+        run(
+          'await manager.finalizeRelayUpdate(pending: p).timeout(budget);',
+        ).single.what,
         'finalizeRelayUpdate()',
       );
     });
@@ -885,7 +885,8 @@ class _C {
       expect(
         criticalWrappersIn(
           parseString(
-            content: 'class _C { Future<void> _a() => _b(); '
+            content:
+                'class _C { Future<void> _a() => _b(); '
                 'Future<void> _b() async {} }',
             throwIfDiagnostics: false,
           ).unit,
@@ -1068,7 +1069,7 @@ class _S {
   });
 
   group('the derivation fires on the real coordinator (anti-vacuity)', () {
-    test('_closeBurst is derived critical, and _runBurst through it', () {
+    test('_closeBurst is derived critical, and _runBurst through a helper', () {
       final wrappers = criticalWrappersIn(
         parseString(
           content: _read(_coordinator),
@@ -1085,7 +1086,8 @@ class _S {
       );
       expect(
         wrappers['_runBurst'],
-        contains('_closeBurst()'),
+        // The first of its two critical helpers, in source order.
+        contains('_foldMaintenance() → runBurstMaintenance()'),
         reason: 'the transitive hop must still close over the real file',
       );
     });
@@ -1124,10 +1126,7 @@ class _S {
     // show that the checker CAN fire, never that it fires here.
     test('releaseBurstPlaneOnOptOut is derived critical', () {
       final wrappers = criticalWrappersIn(
-        parseString(
-          content: _read(_mapShell),
-          throwIfDiagnostics: false,
-        ).unit,
+        parseString(content: _read(_mapShell), throwIfDiagnostics: false).unit,
       );
       expect(
         wrappers['releaseBurstPlaneOnOptOut'],
@@ -1176,7 +1175,6 @@ class _S {
         ('addMembers', 'addMembersDriven'),
         ('ingest', 'ingestDriven'),
         ('resume', 'resumeDriven'),
-        ('reinvite', 'reinviteDriven'),
         ('sealLocation', 'sealLocationDriven'),
         ('publishLocation', 'publishLocationDriven'),
         ('leave', 'leaveDriven'),
@@ -1186,25 +1184,27 @@ class _S {
       }
     });
 
-    test('no send or poll of the location service reaches a Dart-held commit',
-        () {
-      // Before: `publishLocation` reached a staged commit through the
-      // service's registration, and so did the two polls before them. All
-      // three go through the fanout driver now, which owns the commit in
-      // Rust, so they derive nothing here.
-      final derived = wrappers(_locationSharing);
-      for (final name in [
-        'publishLocation',
-        'fetchMemberLocations',
-        'pollEvolutionEvents',
-      ]) {
-        expect(
-          derived[name],
-          isNull,
-          reason: '`$name` reaches a Dart-held commit again',
-        );
-      }
-    });
+    test(
+      'no send or poll of the location service reaches a Dart-held commit',
+      () {
+        // Before: `publishLocation` reached a staged commit through the
+        // service's registration, and so did the two polls before them. All
+        // three go through the fanout driver now, which owns the commit in
+        // Rust, so they derive nothing here.
+        final derived = wrappers(_locationSharing);
+        for (final name in [
+          'publishLocation',
+          'fetchMemberLocations',
+          'pollEvolutionEvents',
+        ]) {
+          expect(
+            derived[name],
+            isNull,
+            reason: '`$name` reaches a Dart-held commit again',
+          );
+        }
+      },
+    );
 
     test('a bound on a call to a real driver method is flagged', () {
       final mutated = _injectIntoMethod(

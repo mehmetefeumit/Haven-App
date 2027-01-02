@@ -23,8 +23,8 @@
 //! `sweep_unresolvable_inputs`, which WRITES on the caller's policy clock.
 //! Sweeping once per tick would retire the very rows a stuck-row scenario
 //! planted and then report the world settled, which is manufacturing the answer.
-//! The non-mutating `gating_input_count` is a term instead, and it is what
-//! `is_settled()` reads anyway. A sweep's verdict may only be read from the last
+//! The non-mutating "does stored input gate this circle's sends" is a term
+//! instead ([`SimDevice::gated`](crate::rig::SimDevice::gated)). A sweep's verdict may only be read from the last
 //! DELIBERATE sweep a scenario asked for.
 //!
 //! `wait_backlog_settled()` is not a term either: with no open burst window it
@@ -42,8 +42,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::oracle::bounds::{self, Recovery};
 use crate::rig::{
-    CircleTag, DeviceTag, LogDrain, RelayPlane, RigError, SimWorld, Step, TimelineSink,
-    WorldFingerprint,
+    CircleTag, DeviceTag, LogDrain, RelayPlane, RigError, SimWorld, TimelineSink, WorldFingerprint,
 };
 
 /// How many consecutive observations of one unchanged fingerprint make a world
@@ -76,8 +75,8 @@ pub enum Quiescence {
 /// Value-free: a handle names WHICH device or circle, never what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingReason {
-    /// The rig staged a commit it has neither confirmed nor rolled back. Rule
-    /// 13's own state, and the one a fingerprint cannot see.
+    /// The rig is inside a call that may stage a commit: the state a
+    /// fingerprint cannot see.
     StagedCommit,
     /// Every device is offline, so the predicate would hold over an empty set.
     /// Answered as pending rather than quiescent: a world nobody is running is
@@ -129,8 +128,8 @@ pub enum Settled {
 pub async fn quiescent<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
 ) -> Result<Quiescence, RigError> {
-    // First, because it is the cheapest AND the one Rule-13 term no engine
-    // counter and no fingerprint can answer.
+    // First, because it is the cheapest AND the one term no engine counter and
+    // no fingerprint can answer.
     if world.outstanding_pending_refs() != 0 {
         return Ok(Quiescence::Pending(PendingReason::StagedCommit));
     }
@@ -178,39 +177,26 @@ pub async fn quiescent<R: RelayPlane, T: TimelineSink, L: LogDrain>(
 
 /// The per-circle half of the predicate for one device.
 ///
-/// All three reads are non-mutating by construction — `gating_input_count`
-/// counts without ageing anything out, and neither of the other two writes —
-/// which is what lets the predicate run every tick without changing the world it
-/// is grading.
+/// Every read is non-mutating, which is what lets the predicate run every tick
+/// without changing the world it is grading. A circle the engine does not
+/// answer for (quarantined, disbanded) has no term: nothing of it can move.
 async fn circle_terms<R: RelayPlane, T: TimelineSink, L: LogDrain>(
     world: &SimWorld<R, T, L>,
     device: &crate::rig::SimDevice,
 ) -> Result<Option<PendingReason>, RigError> {
-    let session = device.session()?;
     for circle in world.circles() {
         let group = circle.mls_group_id();
-        // One `Step` for all three: they are one question — is this circle's
-        // convergence state clear — asked three ways, and a wrong-but-close
-        // classification is worse than the shared one.
-        let gating = session
-            .gating_input_count(group)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadConvergenceState))?;
-        if gating != 0 {
+        if !device.answers_for(group)? {
+            continue;
+        }
+        if device.gated(group)? {
             return Ok(Some(PendingReason::GatingInputs(device.tag, circle.tag)));
         }
-        let queued = session
-            .queued_intent_count_for_test(group)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadConvergenceState))?;
-        if queued != 0 {
+        let held = device.stored_reads(group, &[]).await?;
+        if held.queued_intents != 0 {
             return Ok(Some(PendingReason::QueuedIntents(device.tag, circle.tag)));
         }
-        if session
-            .has_pending_proposal(group)
-            .await
-            .map_err(|_| RigError::Core(Step::ReadConvergenceState))?
-        {
+        if held.proposal_pending {
             return Ok(Some(PendingReason::PendingProposal(device.tag, circle.tag)));
         }
     }

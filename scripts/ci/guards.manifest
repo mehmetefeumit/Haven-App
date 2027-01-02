@@ -40,7 +40,9 @@ enforce-elsewhere scripts/ci/check_ios_native_pinned.py ios-build.yml
 enforce-elsewhere scripts/ci/check_l10n_parity.sh flutter-check.yml
 enforce-elsewhere scripts/ci/check_lcov_aggregate.sh coverage.yml
 enforce-elsewhere scripts/ci/check_manifest_author_diff.sh privacy-manifest-author.yml
+enforce-elsewhere scripts/ci/check_mdk_cited_tests.sh rust-check.yml
 enforce-elsewhere scripts/ci/check_no_undeclared_skips.sh coverage.yml
+enforce-elsewhere scripts/ci/check_pinned_dial.sh rust-check.yml
 enforce-elsewhere scripts/ci/check_upgrade_fixture_present.sh release-build.yml
 enforce-elsewhere scripts/ci/mixed_version_exchange.sh rust-check.yml
 enforce-elsewhere scripts/ci/report_manifest_author_failure.sh privacy-manifest-author.yml
@@ -60,7 +62,6 @@ no-self-test scripts/ci/check_liveness_port_single_owner.sh none written; record
 no-self-test scripts/ci/check_locale_privacy.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_no_committed_secrets.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_no_event_timestamp_cursor_advance.sh none written; recorded as found, 2026-12-18
-no-self-test scripts/ci/check_no_exporter_label_override.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_no_tile_cache_secrets.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_profile_override_single_site.sh none written; recorded as found, 2026-12-18
 no-self-test scripts/ci/check_release_version_stamp.sh none written; recorded as found, 2026-12-18

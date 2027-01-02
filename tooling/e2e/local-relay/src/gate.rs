@@ -33,7 +33,7 @@
 
 use std::collections::BTreeSet;
 
-use nostr_relay_builder::prelude::{Event, JsonUtil as _, Kind};
+use nostr_sdk::prelude::{Event, Kind};
 use serde_json::Value;
 
 /// strfry's refusal of a read only an authenticated client may make.
@@ -222,7 +222,7 @@ fn names_route(relay: &str, listen_port: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nostr_relay_builder::prelude::{EventBuilder, Keys, Tag};
+    use nostr_sdk::prelude::{EventBuilder, FinalizeEvent as _, Keys, Tag};
 
     use super::*;
 
@@ -352,7 +352,7 @@ mod tests {
                 Tag::parse(["challenge", challenge]).expect("challenge tag"),
                 Tag::parse(["relay", relay]).expect("relay tag"),
             ])
-            .sign_with_keys(keys)
+            .finalize(keys)
             .expect("signed");
         format!(r#"["AUTH",{}]"#, event.as_json())
     }

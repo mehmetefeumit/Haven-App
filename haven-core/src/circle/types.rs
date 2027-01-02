@@ -542,8 +542,8 @@ pub struct CircleWithMembers {
     pub circle: Circle,
     /// User's membership in this circle.
     pub membership: CircleMembership,
-    /// Members with resolved contact info. Empty for a quarantined circle,
-    /// whose roster the engine does not hold live.
+    /// Members with resolved contact info. Empty for a circle that is not
+    /// followed ([`CircleEngineState::follows`]).
     pub members: Vec<CircleMember>,
     /// Whether the engine holds this circle's MLS state live.
     pub engine_state: CircleEngineState,
@@ -552,7 +552,7 @@ pub struct CircleWithMembers {
 /// Whether the engine holds a circle's MLS state live.
 ///
 /// `Quarantined`: the stored group failed validation when the session opened
-/// (MDK `AccountDeviceSession::quarantined_groups`), so the circle can neither
+/// (MDK `AccountDeviceRuntime::quarantined_groups`), so the circle can neither
 /// send nor receive until a retry re-hydrates it. Nothing about the circle is
 /// lost — which is why it is never offered a destructive remedy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -565,6 +565,10 @@ pub enum CircleEngineState {
     /// it any more, and it can only be left (MDK's tombstone, read every
     /// time).
     Disbanded,
+    /// Replaced by a successor circle this device does not follow (MDK's
+    /// tombstone, read every time): as a disbanded one, nothing is sent to it
+    /// or received for it, and it can only be left (tracker `T-REINIT-STATE`).
+    Reinitialized,
     /// MDK's record marks this device's copy removed: nothing is sealed for
     /// it, but it is still received for: MDK keeps what arrives for it and
     /// replays it when an accepted invitation re-joins this device.
@@ -620,7 +624,7 @@ impl std::fmt::Debug for Invitation {
 #[derive(Clone)]
 pub struct MemberKeyPackage {
     /// The key package event (kind 30443 or legacy kind 443).
-    pub key_package_event: nostr::Event,
+    pub key_package_event: nostr::prelude::Event,
     /// Relay URLs from the member's inbox relay list (kind 10050): where
     /// their Welcome goes.
     pub inbox_relays: Vec<String>,
@@ -659,7 +663,7 @@ pub struct GiftWrappedWelcome {
     /// Relay URLs to publish this Welcome to (recipient's inbox relays).
     pub recipient_relays: Vec<String>,
     /// The gift-wrapped event (kind 1059), ready to publish.
-    pub event: nostr::Event,
+    pub event: nostr::prelude::Event,
 }
 
 impl std::fmt::Debug for GiftWrappedWelcome {
@@ -1071,10 +1075,12 @@ mod tests {
 
     #[test]
     fn member_key_package_debug_redacts_the_event_and_relays() {
-        let keys = nostr::Keys::generate();
-        let signed_event = nostr::EventBuilder::new(nostr::Kind::Custom(443), "test-content")
-            .sign_with_keys(&keys)
-            .unwrap();
+        use nostr::prelude::FinalizeEvent;
+        let keys = nostr::prelude::Keys::generate();
+        let signed_event =
+            nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(443), "test-content")
+                .finalize(&keys)
+                .unwrap();
 
         let mkp = MemberKeyPackage {
             key_package_event: signed_event,
@@ -1123,10 +1129,14 @@ mod tests {
 
     #[test]
     fn gift_wrapped_welcome_debug_redacts_recipient_and_event() {
-        let keys = nostr::Keys::generate();
-        let signed_event = nostr::EventBuilder::new(nostr::Kind::Custom(1059), "wrapped-content")
-            .sign_with_keys(&keys)
-            .unwrap();
+        use nostr::prelude::FinalizeEvent;
+        let keys = nostr::prelude::Keys::generate();
+        let signed_event = nostr::prelude::EventBuilder::new(
+            nostr::prelude::Kind::Custom(1059),
+            "wrapped-content",
+        )
+        .finalize(&keys)
+        .unwrap();
 
         let gww = GiftWrappedWelcome {
             recipient_pubkey: RECIPIENT_PUBKEY.to_string(),

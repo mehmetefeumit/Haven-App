@@ -62,9 +62,12 @@ import 'package:haven/src/services/background_fix_request.dart';
 import 'package:haven/src/services/background_identity_service.dart';
 import 'package:haven/src/services/background_location_manager.dart';
 import 'package:haven/src/services/background_resume_gate.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
+import 'package:haven/src/services/background_sends_permission.dart';
+import 'package:haven/src/services/change_taken_mark.dart';
 import 'package:haven/src/services/circle_health_service.dart';
 import 'package:haven/src/services/circle_service.dart'
-    show Circle, LocationEventKind, LocationEventResult;
+    show Circle, LocationEventKind, LocationEventResult, openFailureKind;
 import 'package:haven/src/services/foreground_liveness_probe.dart';
 import 'package:haven/src/services/fresh_secret.dart';
 import 'package:haven/src/services/geolocator_location_service.dart';
@@ -438,6 +441,14 @@ class BackgroundLocationTaskHandler extends TaskHandler {
   @visibleForTesting
   NostrRelayService? overrideRelayService;
 
+  /// Test-only answer to whether the background may send.
+  @visibleForTesting
+  BackgroundSendsPermission? overrideSendsPermission;
+
+  /// How long a refused start waits for the bridge to open before it stops.
+  @visibleForTesting
+  Duration refusedStartEndWait = const Duration(seconds: 3);
+
   /// Test-only override for the geolocation service.
   @visibleForTesting
   GeolocatorLocationService? overrideLocationService;
@@ -545,8 +556,9 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // the service, and the shutdown signal keeps every cycle a no-op until
     // the stop lands.
     final gate =
-        overrideSystemStartGate ??
-        const SystemStartGate(identityStored: identityStored);
+        (overrideSystemStartGate ??
+                const SystemStartGate(identityStored: identityStored))
+            .endingSends(_endSendsOfRefusedStart);
     if (await gate.check(starter) != null) {
       if (!_shutdownSignal.isCompleted) _shutdownSignal.complete();
       return;
@@ -619,6 +631,28 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       );
     } on Object catch (e) {
       debugPrint('[BackgroundTask] onStart FAILED: ${e.runtimeType}');
+    }
+  }
+
+  /// Ends what another isolate of this process may still send in the
+  /// background: the resume rule just answered that Haven may not. The latch
+  /// is the process's, but this isolate has built nothing to reach it with
+  /// yet; opening the relay service connects to no relay, and is awaited so
+  /// the end is made by the time this returns. Neither a failure nor an open
+  /// that never answers may keep the service from stopping, so the wait is
+  /// bounded; an open that answers later still ends them.
+  Future<void> _endSendsOfRefusedStart() async {
+    Future<void> end() async {
+      if (!RustLib.instance.initialized) await RustLib.init();
+      final relay = overrideRelayService ?? NostrRelayService();
+      await relay.initialize();
+      relay.endBackgroundSends();
+    }
+
+    try {
+      await end().timeout(refusedStartEndWait);
+    } on Object catch (e) {
+      debugPrint('[BackgroundTask] sends not ended: ${e.runtimeType}');
     }
   }
 
@@ -1081,8 +1115,11 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // that into "finish the publish already in flight, then stop".
     if (!_shutdownSignal.isCompleted) _shutdownSignal.complete();
     // At the stop, not after the drains: whatever the abandoned cycle starts
-    // from here reaches no relay; what already holds the pool runs on.
-    _relayService?.latch();
+    // from here reaches no relay; what already holds the pool runs on, but
+    // sends nothing more under what was read before the stop.
+    _relayService
+      ?..endBackgroundSends()
+      ..latch();
 
     // Release the platform registration BEFORE the drain, not after it: a
     // request still delivering into an isolate that is tearing down is a fix
@@ -1228,6 +1265,9 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       return;
     }
     if (data == kForegroundResumedSignal) {
+      // First: a call still waiting for the session is the foreground's to
+      // make now, and must not send under what was read before this.
+      _relayService?.endBackgroundSends();
       // Ahead of the UI isolate re-taking its own 1 Hz stream, and without
       // waiting for a delivery that may be a whole interval away.
       unawaited(_cancelRegistration());
@@ -1365,11 +1405,10 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       }
       _circleManager = manager;
     } on Object catch (e) {
-      // Generic in the UI sense (Rule 8): the type alone, never the message,
-      // which can carry MLS group ids or relay URLs.
-      debugPrint(
-        '[BackgroundTask] circle manager open failed: ${e.runtimeType}',
-      );
+      // Generic in the UI sense (Rule 8): the kind or the type alone, never a
+      // message, which can carry MLS group ids or relay URLs.
+      final kind = openFailureKind(e);
+      debugPrint('[BackgroundTask] circle manager open failed: $kind');
     }
   }
 
@@ -1389,7 +1428,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     // unused: the teardown latched and shuts only the service it found.
     if (_shuttingDown) return;
     if (_relayService == null) {
-      final relay = overrideRelayService ?? NostrRelayService();
+      final relay = overrideRelayService ?? markingRelayService();
       // Assign only after a successful initialize, so a failed attempt leaves
       // the field null and the next cycle retries rather than reusing a
       // half-initialised service.
@@ -1433,6 +1472,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     _circleService = NostrCircleService.withInjectedManager(
       relayService: _relayService!,
       injectedManager: _circleManager!,
+      backgroundSends: _sendsGate(_relayService!).read,
     );
     final overrideSharing = overrideLocationSharingService;
     if (overrideSharing != null) {
@@ -1731,9 +1771,14 @@ class BackgroundLocationTaskHandler extends TaskHandler {
     final notBefore = _driveNotBefore;
     if (notBefore != null && now.isBefore(notBefore)) return;
     try {
-      final drive = await relay.resume(circle: manager, foreground: false);
+      final drive = await relay.resume(
+        circle: manager,
+        inFront: neverInFront,
+        background: _sendsGate(relay).read,
+      );
       final wait = drive.retryAfterMs;
-      _driveNotBefore = wait == null
+      // One cut short left work behind, whatever wait it names.
+      _driveNotBefore = wait == null || drive.cutShort
           ? null
           : now.add(Duration(milliseconds: wait.toInt()));
       if (drive.errored) debugPrint('[BackgroundTask] drive ended on an error');
@@ -1742,6 +1787,13 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       debugPrint('[BackgroundTask] drive failed: ${e.runtimeType}');
     }
   }
+
+  BackgroundSendsGate _sendsGate(BackgroundSendsLatch latch) =>
+      BackgroundSendsGate(
+        latch: latch,
+        permission:
+            overrideSendsPermission ?? createBackgroundSendsPermission(),
+      );
 
   /// Not before this instant is the stored-record drive asked again.
   DateTime? _driveNotBefore;
@@ -1945,8 +1997,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
         return;
       }
       // 7a. No live plane drives this isolate's stored records: this cycle
-      //     is the drive, claiming no foreground (the engine then makes no
-      //     new commit, only finishes what is recorded).
+      //     is the drive, claiming no foreground and naming what it may send.
       await _driveStoredRecords(timestamp);
       // From here the pool the drive may have opened is this cycle's to
       // close, on every exit — the early returns below included, not only
@@ -1964,6 +2015,7 @@ class BackgroundLocationTaskHandler extends TaskHandler {
         final carried = await _leaverBackstop.carryOn(
           manager: manager,
           driver: relay,
+          background: _sendsGate(relay).read,
           stopped: () => _shuttingDown,
         );
         for (final circle in carried.left) {
@@ -2229,6 +2281,20 @@ class BackgroundLocationTaskHandler extends TaskHandler {
         // start of a burst that may span the whole stagger spread.
         await _wakeLock.acquire();
 
+        // The latch's token BEFORE the checks below, so an end that lands
+        // while they run stops this send.
+        final sendsEpoch = await _sendsGate(_relayService!).readEpoch();
+
+        // The stored choice again, AFTER the token: an "off" since step 3a,
+        // through the drives, the fix wait and the gaps, ended the sends
+        // before that read, so the token already allows for it.
+        await prefs.reload();
+        if (!(prefs.getBool(kBackgroundSharingKey) ?? false)) {
+          await _yieldToForeground();
+          yieldedToForeground = true;
+          break;
+        }
+
         // Fix 4: Re-check before each MLS epoch advance. BREAK, never
         // return: everything below the loop is the cycle's own teardown, and
         // the publish pool closed there is the Android presence claim that no
@@ -2253,14 +2319,16 @@ class BackgroundLocationTaskHandler extends TaskHandler {
         firstPublishStartedAt ??= publishStartedAt;
 
         try {
-          // Claiming no foreground: a removal owed is left to a foreground,
-          // and the seal holds the circle's sends until then (F7).
+          // One send to the relays the record names, no retry: this tick's
+          // fix is replaced by the next within [kLocationPublishMaxInterval].
+          // A circle something holds is not sealed for (F7).
           final seal = await _relayService!.sealLocation(
             circle: _circleManager!,
             mlsGroupId: circle.mlsGroupId,
             latitude: position.latitude,
             longitude: position.longitude,
-            foreground: false,
+            inFront: neverInFront,
+            sendsEpoch: sendsEpoch,
           );
           if (seal.errored) {
             debugPrint('[BackgroundTask] seal drive ended on an error');
@@ -2269,12 +2337,13 @@ class BackgroundLocationTaskHandler extends TaskHandler {
           final sealed = seal.sealed;
           if (sealed == null) {
             // Held — a change awaiting its relays, a departure owed, a leave —
-            // or refused. No relay verdict: nothing is stamped, no failure is
-            // raised and the retry is not pulled forward, so a hold that
-            // lasts until a foreground costs no extra wake; the circle stays
-            // due. This isolate has no Riverpod container: a hold the next
-            // foreground does not end surfaces there through the health
-            // model, which reads the missing publish-ack stamp and its age.
+            // refused, or stopped by an end of the background's sends. No
+            // relay verdict: nothing is stamped, no failure is raised and the
+            // retry is not pulled forward, so a hold that lasts until a
+            // foreground costs no extra wake; the circle stays due. This
+            // isolate has no Riverpod container: a hold the next foreground
+            // does not end surfaces there through the health model, which
+            // reads the missing publish-ack stamp and its age.
             debugPrint(
               '[BackgroundTask] send held by the core — skipping '
               'this circle',
@@ -2282,13 +2351,8 @@ class BackgroundLocationTaskHandler extends TaskHandler {
             continue;
           }
 
-          // One send to the relays the record names, no retry: this tick's
-          // fix is superseded by the next within [kLocationPublishMaxInterval].
-          if (_shuttingDown) break;
-          final publish = await _relayService!.publishLocation(
-            circle: _circleManager!,
-            sealed: sealed,
-          );
+          // What the relays answered: the seal sent it.
+          final publish = await _relayService!.publishLocation(sealed: sealed);
           switch (publish) {
             case LocationPublishFfi.accepted:
               // Delivery liveness for the foreground service's own
@@ -2311,12 +2375,8 @@ class BackgroundLocationTaskHandler extends TaskHandler {
               );
               publishFailed = true;
               continue;
-            // Not sent: expired, held since the seal, or its record ended;
-            // or a send of it is already under way.
-            case LocationPublishFfi.expired ||
-                LocationPublishFfi.superseded ||
-                LocationPublishFfi.ended ||
-                LocationPublishFfi.inFlight:
+            // Not sent: expired, or its record ended.
+            case LocationPublishFfi.expired || LocationPublishFfi.ended:
               debugPrint('[BackgroundTask] sealed location not sent');
               continue;
           }
@@ -2385,9 +2445,9 @@ class BackgroundLocationTaskHandler extends TaskHandler {
       //    back to the foreground fetches nothing: the foreground receives
       //    for itself.
       //
-      //    Ingested claiming no foreground, so each drive runs in
-      //    `DriveMode::FinishOnly`: it finishes what is recorded and makes
-      //    nothing new, so a peer's departure stays due until a foreground
+      //    Ingested claiming no foreground and naming nothing it may send. A
+      //    hold that may not send (`DriveMode::FinishOnly`) makes no such
+      //    commit: a peer's departure stays due until one that may
       //    makes its removal under its fanout record (Security Rule 13). A
       //    failed fetch costs one circle (catch + debugPrint).
       var fetchCount = 0;

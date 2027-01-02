@@ -1,18 +1,10 @@
 //! Core data types carried by the live-sync engine.
 //!
-//! Two enums sit at the heart of the engine:
-//!
-//! - [`EngineDecryptOutcome`] is the **neutral** result of attempting to
-//!   process one incoming relay event. It is produced from the real
-//!   `CircleManager` decrypt path (M3b) and from hand-built fixtures in unit
-//!   tests, so the pure processor planning ([`super::plan`]) can be exercised
-//!   without a relay or MLS state.
-//! - [`LiveSyncEvent`] is what the engine **emits** on its broadcast bus (and,
-//!   at the FFI boundary in M3c, what is mapped to `FfiRelayEvent`).
-//!
-//! Both carry decrypted content or relay-public identifiers, so their `Debug`
-//! impls are hand-written to be **presence-only** (no coordinates, group-id
-//! bytes, message content, or JSON) per Security Rule 8.
+//! [`LiveSyncEvent`] is what the engine emits on its broadcast bus (and, at
+//! the FFI boundary, what is mapped to `FfiRelayEvent`). It carries decrypted
+//! content and relay-public identifiers, so its `Debug` impl is hand-written
+//! to be **presence-only** (no coordinates, group-id bytes, message content,
+//! or JSON) per Security Rule 8.
 
 /// A non-content lifecycle / status signal emitted by the engine.
 ///
@@ -87,7 +79,7 @@ pub enum LiveSyncEvent {
     },
     /// A group membership / epoch update — the roster changed and the change is
     /// already applied locally. A UI-only signal: the consumer just refreshes;
-    /// it owes no publish (every commit is the fanout driver's to send).
+    /// it owes no publish (every commit is the runtime's to send).
     GroupUpdate {
         /// The circle's pseudonymous `nostr_group_id`.
         nostr_group_id: Vec<u8>,
@@ -154,6 +146,11 @@ pub enum LiveSyncEvent {
         /// Which way the relays said the clock is off.
         complaint: crate::relay::clock_skew::DeviceClockComplaint,
     },
+    /// A relay has acknowledged a change of this device's since an outcome or
+    /// this event last said so, and no hold of the live plane's own has a
+    /// refusal over the clock to say instead: what ends an earlier
+    /// [`Self::ClockRejected`].
+    ChangeNewlyAccepted,
 }
 
 impl std::fmt::Debug for LiveSyncEvent {
@@ -186,6 +183,7 @@ impl std::fmt::Debug for LiveSyncEvent {
                 .debug_struct("ClockRejected")
                 .field("complaint", complaint)
                 .finish(),
+            Self::ChangeNewlyAccepted => f.write_str("ChangeNewlyAccepted"),
         }
     }
 }
@@ -240,6 +238,10 @@ mod tests {
         );
         assert!(format!("{group_update:?}").starts_with("GroupUpdate"));
         assert!(format!("{status:?}").contains("Connected"));
+        assert_eq!(
+            format!("{:?}", LiveSyncEvent::ChangeNewlyAccepted),
+            "ChangeNewlyAccepted"
+        );
         crate::assert_debug_redacted!(
             location,
             "LiveSyncEvent",

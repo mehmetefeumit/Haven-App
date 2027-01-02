@@ -42,7 +42,9 @@
 //! gap over two real in-process relays, by counting the requests each one is
 //! asked to serve.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -57,13 +59,8 @@ use haven_core::profile::{
 use haven_core::relay::{
     allow_ws_loopback_for_test, normalize_relay_url, RelayManager, PRODUCTION_DISCOVERY_RELAYS,
 };
-use nostr::util::BoxedFuture;
-use nostr::{
-    Alphabet, EventBuilder, Filter, JsonUtil, Keys, Kind, Metadata, SingleLetterTag, Tag, TagKind,
-};
-use nostr_relay_builder::builder::RelayBuilder;
-use nostr_relay_builder::prelude::{PolicyResult, QueryPolicy};
-use nostr_relay_builder::LocalRelay;
+use nostr::prelude::{EventBuilder, Filter, FinalizeEvent, Keys, Kind, Metadata, Tag};
+use nostr_sdk::local_relay::{LocalRelay, QueryPolicy, QueryPolicyResult};
 
 /// The last two DNS labels of `url`'s host.
 fn registrable_domain(url: &str) -> String {
@@ -230,11 +227,11 @@ struct CountingQueryPolicy {
 impl QueryPolicy for CountingQueryPolicy {
     fn admit_query<'a>(
         &'a self,
-        _query: &'a Filter,
+        _query: &'a mut Filter,
         _addr: &'a SocketAddr,
-    ) -> BoxedFuture<'a, PolicyResult> {
+    ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
         self.seen.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { PolicyResult::Accept })
+        Box::pin(async { QueryPolicyResult::Accept })
     }
 }
 
@@ -244,9 +241,11 @@ impl QueryPolicy for CountingQueryPolicy {
 /// test — its normalized URL, and the counter.
 async fn counting_relay() -> (LocalRelay, String, Arc<AtomicUsize>) {
     let seen = Arc::new(AtomicUsize::new(0));
-    let relay = LocalRelay::new(RelayBuilder::default().query_policy(CountingQueryPolicy {
-        seen: Arc::clone(&seen),
-    }));
+    let relay = LocalRelay::builder()
+        .query_policy(CountingQueryPolicy {
+            seen: Arc::clone(&seen),
+        })
+        .build();
     relay.run().await.expect("local relay runs");
     // Normalize here so the URL the pool holds is byte-identical to the one the
     // exclusion filter and the assignment hash see. `ws://` loopback is
@@ -261,13 +260,10 @@ async fn counting_relay() -> (LocalRelay, String, Arc<AtomicUsize>) {
 /// Only its ROUTING matters here — publishing it is what registers the circle
 /// relay in the shared client's pool — so the "ciphertext" is a literal and the
 /// group id is a throwaway constant.
-fn stand_in_circle_event() -> nostr::Event {
+fn stand_in_circle_event() -> nostr::prelude::Event {
     EventBuilder::new(Kind::Custom(445), "opaque-ciphertext")
-        .tags([Tag::custom(
-            TagKind::SingleLetter(SingleLetterTag::lowercase(Alphabet::H)),
-            [hex::encode([0x42u8; 32])],
-        )])
-        .sign_with_keys(&Keys::generate())
+        .tags([Tag::custom("h", [hex::encode([0x42u8; 32])])])
+        .finalize(&Keys::generate())
         .expect("sign the stand-in circle-plane event")
 }
 

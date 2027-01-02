@@ -2,7 +2,7 @@
 //!
 //! A *sync cursor* is the newest successfully-processed event timestamp for a
 //! logical relay stream, persisted in `circles.db` (see
-//! [`crate::circle::storage`]). On a cold start or a resubscribe the cursor —
+//! [`CircleStorage`](crate::circle::CircleStorage)). On a cold start or a resubscribe the cursor —
 //! minus a per-stream lookback buffer — becomes the `since` lower bound of the
 //! next REQ, so the client never re-opens a `since = NULL` "send all history"
 //! window and never skips an event that arrived while it was offline.
@@ -104,17 +104,15 @@ pub const INBOX_GIFTWRAP_LOOKBACK_SECS: i64 = 604_800;
 /// # Why 4 days, exactly (decision 231)
 ///
 /// A NIP-59 sender subtracts a uniform random offset in `0..172_800` seconds
-/// from the wrapper's build time (`nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK`
+/// from the wrapper's build time (`transport_nostr_adapter::NIP59_TIMESTAMP_TWEAK_SECS`
 /// — always subtracted, never added), so two days is the largest gap a
 /// conformant sender can put between a wrap's BUILD and its `created_at`. A
-/// Welcome is then sent again from its record, byte for byte, for up to a day
-/// after it was built (`WELCOME_RECORD_BOUND_SECS`) — its arrival can lag its
-/// `created_at` by three days — and the last day is slack for clock skew. The
-/// sender's record ends an hour before a wrap could fall below this window
-/// (`welcome_record`), so no retry reaches a relay after a Haven invitee could
-/// still see it. The REQ is `#p`-filtered to this user's own gift wraps on
-/// their own inbox relays: the wider window reveals nothing new, and costs
-/// only more of the user's own stored wraps fetched again.
+/// Welcome is then sent again, byte for byte, until 95 hours after its
+/// `created_at` (`relay::runtime_transport`): an hour inside this window, so
+/// no retry reaches a relay after a Haven invitee could still see it. The REQ
+/// is `#p`-filtered to this user's own gift wraps on their own inbox relays:
+/// the wider window reveals nothing new, and costs only more of the user's own
+/// stored wraps fetched again.
 ///
 /// # What the floor actually tracks
 ///
@@ -317,7 +315,7 @@ pub const fn cursor_ms_for_window(
 /// cursor.
 ///
 /// `cursor_ms` is the raw last-synced timestamp in **milliseconds**, exactly
-/// as stored by [`crate::circle::storage::CircleStorage::read_sync_cursor`].
+/// as stored by [`crate::circle::CircleStorage::read_sync_cursor`].
 /// The per-stream lookback buffer (see the module docs) is subtracted, the
 /// result is floored at `0`, then capped to `now_secs`.
 ///
@@ -544,12 +542,12 @@ mod tests {
 
     #[test]
     fn inbox_resubscribe_lookback_covers_nip59_backdating_plus_skew() {
-        // Against the PINNED CRATE CONSTANT, not a literal: `RANGE_RANDOM_TIMESTAMP_TWEAK`
-        // is what every rust-nostr sender actually subtracts from a wrap's
-        // `created_at`, so a crate bump that widens it must fail here rather
-        // than silently start dropping invitations.
+        // Against the PINNED CRATE CONSTANT, not a literal:
+        // `NIP59_TIMESTAMP_TWEAK_SECS` is the backdating range MDK states for
+        // a wrap's `created_at`, so a bump that widens it must fail here
+        // rather than silently start dropping invitations.
         let max_backdate =
-            i64::try_from(nostr::nips::nip59::RANGE_RANDOM_TIMESTAMP_TWEAK.end).unwrap();
+            i64::try_from(transport_nostr_adapter::NIP59_TIMESTAMP_TWEAK_SECS).unwrap();
         assert_eq!(max_backdate, 2 * 86_400);
         assert!(
             INBOX_RESUBSCRIBE_LOOKBACK_SECS > max_backdate,
@@ -559,9 +557,9 @@ mod tests {
         );
         assert_eq!(
             INBOX_RESUBSCRIBE_LOOKBACK_SECS - max_backdate,
-            i64::try_from(crate::nostr::mls::types::WELCOME_RECORD_BOUND_SECS).unwrap() + 86_400,
-            "and past the backdate it covers the Welcome outbox's day of \
-             retries plus a day of slack (decision 231)"
+            2 * 86_400,
+            "and past the backdate it leaves two days for a Welcome sent \
+             again and for clock skew (decision 231)"
         );
     }
 

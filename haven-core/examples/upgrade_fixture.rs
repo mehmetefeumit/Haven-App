@@ -6,10 +6,11 @@
 #[path = "../tests/upgrade_world/mod.rs"]
 mod upgrade_world;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn main() {
     let out = std::env::args_os()
         .nth(1)
         .expect("usage: upgrade_fixture <new directory>");
+    let _time = upgrade_world::hold_time();
     upgrade_world::build(std::path::Path::new(&out)).await;
 }

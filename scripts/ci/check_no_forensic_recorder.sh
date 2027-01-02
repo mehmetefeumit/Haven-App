@@ -2,12 +2,12 @@
 # CI guard: Haven never installs an MDK forensic recorder (Security Rule 15).
 #
 # MDK's engine can write an audit trail through a `ForensicRecorder`, and the
-# rows it writes carry raw group-ref hex and relay URLs (v0.10.4
+# rows it writes carry raw group-ref hex and relay URLs (v0.24.0
 # `marmot-forensics/src/audit.rs`); `JsonlRecorder` puts them in a file on disk.
 # The engine defaults to a no-op recorder, so the trail exists only if Haven
 # installs one. The install paths are the session and engine builders'
-# `.recorder(..)`, `AccountDeviceSession::set_audit_recorder` and the engine's
-# `set_recorder`, and every one of them takes a `ForensicRecorder`.
+# `.recorder(..)`, and both take a `ForensicRecorder`; the scan bans the names
+# a setter would have (`set_recorder`, `set_audit_recorder`) as well.
 #
 # Same flat shape as check_no_kp_lifetime_override.sh: none of the tokens below
 # appears in any file under the scanned roots, comments included. Prose can say

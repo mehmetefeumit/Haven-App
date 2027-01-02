@@ -53,6 +53,7 @@ import '../services/geolocator_location_service_test.mocks.dart';
 class _FakeBackgroundSharingNotifier extends BackgroundSharingNotifier {
   _FakeBackgroundSharingNotifier({required bool initial})
     : super(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
         isIOS: false,

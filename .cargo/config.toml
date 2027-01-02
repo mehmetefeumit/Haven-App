@@ -31,6 +31,6 @@ multiplexing = false
 # working directory, which cargokit does not guarantee is inside this
 # repository, so haven/rust_builder/cargokit.yaml passes the same value on the
 # command line (scripts/ci/check_sqlcipher_logger_omitted.sh keeps the two
-# equal).
+# equal; tracker T-SQLCIPHER-LOG).
 [env]
 LIBSQLITE3_FLAGS = { value = "-DSQLCIPHER_OMIT_LOG -DSQLCIPHER_OMIT_DEFAULT_LOGGING -DSQLITE_OMIT_TRACE", force = true }

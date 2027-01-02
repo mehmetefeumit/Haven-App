@@ -1,7 +1,7 @@
 //! Storage configuration for the Marmot "Dark Matter" MLS stack.
 //!
 //! This module resolves the on-disk location and the `SQLCipher` key for the MLS
-//! `AccountDeviceSession`'s database (`session.sqlite`) and constructs the
+//! `AccountDeviceRuntime`'s database (`session.sqlite`) and constructs the
 //! `storage-sqlite` backend the session runs on. The database persists MLS
 //! group state, `OpenMLS` value rows, and message projections.
 //!
@@ -47,9 +47,9 @@ use zeroize::Zeroizing;
 use crate::nostr::error::{NostrError, Result};
 
 /// Process-global registry of the canonical `session.sqlite` paths that a live
-/// [`AccountDeviceSession`] currently holds open (Rule 14 runtime enforcement).
+/// [`AccountDeviceRuntime`] currently holds open (Rule 14 runtime enforcement).
 ///
-/// [`AccountDeviceSession`]: cgka_session::AccountDeviceSession
+/// [`AccountDeviceRuntime`]: marmot_session::AccountDeviceRuntime
 static LIVE_SESSIONS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 fn live_sessions() -> &'static Mutex<HashSet<PathBuf>> {
@@ -147,7 +147,7 @@ pub fn is_session_live(db_path: &Path) -> Result<bool> {
 /// other direction it is a fail-**open** on a confidentiality control: if one
 /// caller canonicalizes successfully and another hits a transient failure, the
 /// two compute DIFFERENT keys for the SAME file, both acquire, and two live
-/// [`AccountDeviceSession`]s hydrate from one database — which is exactly the
+/// `AccountDeviceRuntime`s hydrate from one database — which is exactly the
 /// epoch/generation reuse Rule 14 exists to prevent (see the type doc below).
 ///
 /// On Android this is not hypothetical: `/data/user/0/<pkg>` is a symlink to
@@ -155,7 +155,7 @@ pub fn is_session_live(db_path: &Path) -> Result<bool> {
 /// the fallback would produce two keys rather than a stricter one.
 ///
 /// Callers create the parent directory before opening (`CoreCircleManager::new`
-/// runs `create_dir_all` before `SessionManager::new`), so a failure here means
+/// runs `create_dir_all` before `SessionHost::open`), so a failure here means
 /// something is genuinely wrong with the data directory — refusing to open is
 /// both correct and safe.
 ///
@@ -184,7 +184,7 @@ fn canonical_session_key(db_path: &Path) -> Result<PathBuf> {
 
 /// RAII registration of a live MLS session's database path (Security Rule 14).
 ///
-/// Rule 14 mandates **exactly one** live `AccountDeviceSession` per
+/// Rule 14 mandates **exactly one** live `AccountDeviceRuntime` per
 /// `session.sqlite` across *every* Dart isolate and background worker in the
 /// process. A second, divergent hydrated session would run its own in-memory
 /// epoch state and risk exporter-key / epoch reuse — a confidentiality loss, not
@@ -195,7 +195,7 @@ fn canonical_session_key(db_path: &Path) -> Result<PathBuf> {
 ///
 /// [`Self::acquire`] fails closed if the path is already registered; the guard
 /// releases the path on `Drop`, so a legitimately-closed session can be reopened
-/// with no false lockout.
+/// with no false lockout (tracker T-SESSION-GUARD).
 ///
 /// # Cross-process scope (documented decision)
 ///
@@ -238,8 +238,8 @@ impl LiveSessionGuard {
         } else {
             // Logged HERE because this is the only place the refusal is still
             // greppable: every log site quotes an error's `code()`, and the one
-            // production caller (`CircleManager::new`) converts to
-            // `CircleError::Mls`, whose payload no rendering shows — so without
+            // production caller (`CircleManager::new`) converts to the fieldless
+            // `CircleError::SessionHeld`, whose text names no cause — so without
             // this line a Rule-14 violation leaves no trace a human can search
             // for. A literal and nothing else: no database path, no key, no count
             // (Security Rule 15). At `warn` so it survives the release log
@@ -328,13 +328,14 @@ const MLS_DB_FILENAME: &str = "session-v2.sqlite";
 /// Configuration for the MLS session storage.
 ///
 /// Holds the data directory and derives the `session.sqlite` path plus the
-/// `SQLCipher` key from it. The actual database is opened either directly via
-/// [`StorageConfig::open_encrypted_storage`] or — in production, from DM-2
-/// onward — inside `AccountDeviceSession::open`, which opens the SAME file from
-/// the [`database_path`](StorageConfig::database_path),
-/// [`sqlcipher_key`](StorageConfig::sqlcipher_key), and
-/// [`storage_options`](StorageConfig::storage_options) this config supplies
-/// (a test fixture's, [`test_storage_options`](StorageConfig::test_storage_options)).
+/// `SQLCipher` key from it. The database is opened either directly via
+/// `StorageConfig::open_encrypted_storage` or, in production, by the
+/// session host's open, from the [`database_path`](StorageConfig::database_path)
+/// and [`sqlcipher_key`](StorageConfig::sqlcipher_key) this config supplies,
+/// under MDK's default options, which
+/// [`storage_options`](StorageConfig::storage_options) names (a test
+/// fixture's, `StorageConfig::test_storage_options`);
+/// MDK's runtime is then opened over that one handle.
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     /// Directory where the MLS database (and its sidecars) live. Created on
@@ -449,7 +450,7 @@ impl StorageConfig {
             &key,
             Self::test_storage_options(),
         )
-        .map_err(super::manager::map_storage_err)
+        .map_err(super::types::map_storage_err)
     }
 
     /// Creates an ephemeral, unencrypted in-memory MLS storage backend for
@@ -468,23 +469,23 @@ impl StorageConfig {
     pub fn in_memory_storage() -> Result<SqliteAccountStorage> {
         crate::sqlcipher_init::ensure().map_err(|_| storage_err("initialise SQLite"))?;
         SqliteAccountStorage::in_memory_with_options(Self::test_storage_options())
-            .map_err(super::manager::map_storage_err)
+            .map_err(super::types::map_storage_err)
     }
 
     /// The fixed `SQLCipher` key every keyring-free test session opens with.
     ///
     /// The ONE place [`TEST_SQLCIPHER_KEY`] is spelled into a key, so a
-    /// fixture that has to reach the same database — `new_unencrypted`'s
+    /// fixture that has to reach the same database — `open_unencrypted`'s
     /// session, a fault injector, [`openmls_group_keys_for_test`] — cannot open
     /// it with a key that has silently drifted from the session's.
     ///
     /// # Errors
     ///
-    /// Returns [`NostrError::StorageError`] if the key cannot be constructed.
+    /// None: a raw key cannot be refused. The `Result` is what its callers
+    /// are written against.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn test_sqlcipher_key() -> Result<SqlCipherKey> {
-        SqlCipherKey::new(TEST_SQLCIPHER_KEY)
-            .map_err(|e| NostrError::StorageError(format!("failed to build test key: {e}")))
+        Ok(SqlCipherKey::raw(TEST_SQLCIPHER_KEY))
     }
 }
 
@@ -493,11 +494,13 @@ impl StorageConfig {
 /// Not a secret in any threat model Haven has: it protects nothing, guards no
 /// user data, and exists only because the Dark Matter `storage-sqlite` backend
 /// has no unencrypted mode. It is gated all the same, so no shipped build can
-/// name it. `SQLCipher`'s raw-key form (`x'` + 64 hex digits + `'`), so no
-/// test open pays for a passphrase's PBKDF2 derivation.
+/// name it. A raw key (`SqlCipherKey::raw`), so no test open pays for a
+/// passphrase's PBKDF2 derivation.
 #[cfg(any(test, feature = "test-utils"))]
-const TEST_SQLCIPHER_KEY: &str =
-    "x'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'";
+const TEST_SQLCIPHER_KEY: [u8; 32] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+];
 
 /// One `openmls_values.group_key` — an opaque handle to one group's `OpenMLS`
 /// state rows.
@@ -701,7 +704,7 @@ pub fn set_group_unrecoverable_for_test(
         .map_err(|_| storage_err("read the group"))?;
     group.unrecoverable = halted;
     store
-        .put_group(&group)
+        .put_group_keeping_roster(&group)
         .map_err(|_| storage_err("write the group"))
 }
 
@@ -784,8 +787,8 @@ pub fn set_stored_message_write_fault_sparing_for_test(
 ///
 /// How the engine is made to fail at the first thing it stores of a message
 /// it opens — the row keyed by what the message carries, which it writes in
-/// the transaction that processes the message (v0.10.4
-/// `cgka-engine/src/message_processor/ingest.rs` 1207-1213) — while what it
+/// the transaction that processes the message
+/// (`cgka-engine/src/message_processor/ingest.rs:1688`) — while what it
 /// had already stored is re-stated freely. Armed across a rollback it fails
 /// the replay that follows the rollback's own transaction at the first
 /// parked event, with nothing of that event stored; armed across the sweep
@@ -861,9 +864,8 @@ pub fn set_new_stored_message_fault_naming_for_test(
 /// How the engine's replay of what it parked behind a commit is made to fail
 /// at one row AFTER it has opened that row's message and stored what it
 /// held: the last thing the replay does with a parked row is re-state it
-/// (v0.10.4 `cgka-engine/src/message_processor/mod.rs` 3661-3663), and when
-/// that write fails the loop ends there with every row behind it still
-/// parked (3698-3706).
+/// (`cgka-engine/src/message_processor/mod.rs:4984-4986`), and when that
+/// write fails the loop ends there with every row behind it still parked.
 ///
 /// # Errors
 ///
@@ -894,8 +896,8 @@ pub fn set_stored_message_write_fault_naming_for_test(
 /// Arms or disarms an abort on the deletion of every stored message row.
 ///
 /// How MDK's `release_message_for_replay` is made to fail as it does when
-/// its receipt journal is full or the store errs (v0.10.4
-/// `storage-sqlite/src/storage/messages.rs` 267-312): the release is one
+/// its receipt journal is full or the store errs
+/// (`storage-sqlite/src/protocol/storage/messages.rs:282`): the release is one
 /// transaction that ends in the row's deletion, so the row stands.
 ///
 /// # Errors
@@ -1028,7 +1030,7 @@ pub fn forge_stored_event_signature_for_test(
 /// the engine may still give that row any other state.
 ///
 /// `3` is `MessageState::Failed` as `storage-sqlite` stores it
-/// (v0.10.4 `storage-sqlite/src/codec.rs` 264). Were MDK to renumber it, the
+/// (`storage-sqlite/src/base/codec.rs:279`). Were MDK to renumber it, the
 /// retirement would simply succeed and the test that armed this would say so.
 ///
 /// # Errors
@@ -1076,6 +1078,9 @@ pub enum EngineWrite {
     /// deletes that intent first, so the whole rollback fails with nothing
     /// rewound.
     OwnCommitIntentDelete,
+    /// The staging of such a commit, its insert of that intent: nothing is
+    /// made, and a leave's step-down is left for MDK's next advance.
+    OwnCommitIntentPut,
     /// The retirement of a queued change
     /// (`confirm_regenerated_queued_intent`): its delete from
     /// `cgka_queued_outbound`.
@@ -1091,6 +1096,7 @@ impl EngineWrite {
             Self::FanoutPut => ("INSERT", "cgka_outbound_fanout"),
             Self::FanoutDelete => ("DELETE", "cgka_outbound_fanout"),
             Self::OwnCommitIntentDelete => ("DELETE", "cgka_own_commit_intents"),
+            Self::OwnCommitIntentPut => ("INSERT", "cgka_own_commit_intents"),
             Self::QueuedIntentDelete => ("DELETE", "cgka_queued_outbound"),
         }
     }
@@ -1168,11 +1174,11 @@ pub fn set_welcome_record_write_fault_for_test(
 /// Arms or disarms an abort on the write of one epoch's retained anchor: the
 /// snapshot the engine takes of a group as it stands at `epoch`.
 ///
-/// How a confirm is made to fail AFTER its durable transaction: the engine
-/// retains the anchor of the epoch a commit leaves before it merges, and the
-/// anchor of the epoch it reaches once the merge has committed and before it
-/// leaves `PendingPublish` (v0.10.4 `cgka-engine/src/publish.rs` 105-107,
-/// 260-272). Arm it for the epoch the commit reaches.
+/// How a confirm is made to fail at the end of its durable transaction: the
+/// engine retains the anchor of the epoch a commit leaves before it merges,
+/// and the anchor of the epoch it reaches after the merge, both in that one
+/// transaction (`cgka-engine/src/publish.rs:273`, `:441`). Arm it for the
+/// epoch the commit reaches.
 ///
 /// The name is MDK's (`cgka-engine/src/openmls_projection.rs`
 /// `retained_anchor_snapshot_name`); were it to change, the confirm would
@@ -1241,8 +1247,8 @@ pub fn set_fanout_write_fault_naming_for_test(
 /// How many outer transport ids the engine holds as processed for `group`.
 ///
 /// Test-only read. The engine keeps one `cgka_processed_transport_ids` row per
-/// peeled wrapper for the life of its group (MDK v0.10.4
-/// `storage-sqlite/src/migrations/0058_processed_transport_ids.rs`), prunes
+/// peeled wrapper for the life of its group
+/// (`storage-sqlite/src/base/migrations/0058_processed_transport_ids.rs`), prunes
 /// none and exposes no count, so this is the only instrument that can watch
 /// the table grow (`docs/MDK_UPSTREAM_TRACKER.md` T-DEDUPE-GROWTH). It only
 /// reads, so a live database is fine. The count is compared in process, never
@@ -1275,7 +1281,7 @@ pub fn processed_transport_id_count_for_test(
 /// Test-only read. `MessageStorage::release_message_for_replay` journals a
 /// receipt for each row it releases only where the account projection has a
 /// row — a host of MDK's own — and fails once that journal holds 8 192 of
-/// them (v0.10.4 `storage-sqlite/src/storage/messages.rs` 267-303). Haven
+/// them (`storage-sqlite/src/protocol/storage/messages.rs:282-321`). Haven
 /// has no such host and consumes no receipt, so both must read zero.
 ///
 /// # Errors
@@ -1415,14 +1421,82 @@ pub fn set_fanout_read_fault_for_test(db_path: &Path, key: &SqlCipherKey, on: bo
         .map_err(|_| storage_err("set the fanout table aside"))
 }
 
-/// Marks this device's copy of `group_id` removed in MDK's own group record,
-/// leaving the epoch where it stands.
+/// Makes every read of MDK's table `table` fail (`on`), or succeed again, as
+/// [`set_group_read_fault_for_test`] does for group records.
 ///
-/// The field MDK's own tests write (`cgka-engine/src/group_authority.rs`
-/// 213, 263). No engine path reaches a removed
-/// copy that is still stable at an epoch a live seal used; this is how the
-/// clause that reads it is held. The record is MDK's JSON, rewritten with
-/// that one field changed.
+/// # Errors
+///
+/// Returns [`NostrError::StorageError`] if the database cannot be opened or
+/// the table cannot be renamed.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn set_table_read_fault_for_test(
+    db_path: &Path,
+    key: &SqlCipherKey,
+    table: &str,
+    on: bool,
+) -> Result<()> {
+    let conn = open_tamper_connection(db_path, key)?;
+    let aside = format!("{table}_set_aside");
+    let (from, to) = if on {
+        (table, aside.as_str())
+    } else {
+        (aside.as_str(), table)
+    };
+    conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+        .map_err(|_| storage_err("set a table aside"))
+}
+
+/// Overwrites `group_id`'s stored record with bytes that do not decode, in a
+/// **closed** database: that one circle's record cannot be read.
+///
+/// # Errors
+///
+/// Returns [`NostrError::StorageError`] if the database cannot be opened or
+/// the record cannot be written.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn corrupt_group_record_for_test(
+    db_path: &Path,
+    key: &SqlCipherKey,
+    group_id: &cgka_traits::types::GroupId,
+) -> Result<()> {
+    let conn = open_tamper_connection(db_path, key)?;
+    let changed = conn
+        .execute(
+            "UPDATE cgka_groups SET record = x'00' WHERE id = ?1",
+            [group_id.as_slice()],
+        )
+        .map_err(|_| storage_err("overwrite the group record"))?;
+    if changed == 1 {
+        Ok(())
+    } else {
+        Err(storage_err("find the group record"))
+    }
+}
+
+/// How many own-commit intents MDK has committed to the store, read on a
+/// connection of its own.
+///
+/// # Errors
+///
+/// Returns [`NostrError::StorageError`] if the database cannot be opened or
+/// the table cannot be read.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn own_commit_intents_for_test(db_path: &Path, key: &SqlCipherKey) -> Result<usize> {
+    let conn = open_tamper_connection(db_path, key)?;
+    let counted: i64 = conn
+        .query_row("SELECT COUNT(*) FROM cgka_own_commit_intents", [], |row| {
+            row.get(0)
+        })
+        .map_err(|_| storage_err("count the own-commit intents"))?;
+    Ok(usize::try_from(counted).unwrap_or(usize::MAX))
+}
+
+/// Marks this device's copy of `group_id` removed in MDK's own group record,
+/// in a **closed** database, leaving the epoch where it stands.
+///
+/// The field MDK's own tests write. No engine path reaches a removed copy
+/// that is still stable at an epoch a live seal used; this is how the clause
+/// that reads it is held.
 ///
 /// # Errors
 ///
@@ -1433,27 +1507,21 @@ pub fn mark_group_removed_for_test(
     key: &SqlCipherKey,
     group_id: &cgka_traits::types::GroupId,
 ) -> Result<()> {
-    use rusqlite::OptionalExtension as _;
-    let conn = open_tamper_connection(db_path, key)?;
-    let record: Vec<u8> = conn
-        .query_row(
-            "SELECT record FROM cgka_groups WHERE id = ?1",
-            [group_id.as_slice()],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| storage_err("read the group record"))?
-        .ok_or_else(|| storage_err("find the group record"))?;
-    let mut group: serde_json::Value =
-        serde_json::from_slice(&record).map_err(|_| storage_err("decode the group record"))?;
-    group["removed"] = serde_json::Value::Bool(true);
-    let record = serde_json::to_vec(&group).map_err(|_| storage_err("encode the group record"))?;
-    conn.execute(
-        "UPDATE cgka_groups SET record = ?2 WHERE id = ?1",
-        rusqlite::params![group_id.as_slice(), record],
+    use cgka_traits::storage::GroupStorage;
+    crate::sqlcipher_init::ensure().map_err(|_| storage_err("initialise SQLite"))?;
+    let store = SqliteAccountStorage::open_encrypted_with_options(
+        db_path,
+        key,
+        StorageConfig::test_storage_options(),
     )
-    .map(|_| ())
-    .map_err(|_| storage_err("write the group record"))
+    .map_err(|_| storage_err("open the MLS database"))?;
+    let mut group = store
+        .get_group(group_id)
+        .map_err(|_| storage_err("read the group record"))?;
+    group.removed = true;
+    store
+        .put_group_keeping_roster(&group)
+        .map_err(|_| storage_err("write the group record"))
 }
 
 /// A storage error naming what failed and nothing else.
@@ -1474,7 +1542,7 @@ fn storage_err(doing: &str) -> NostrError {
 /// `as_str()` copies into a fresh String that `SqlCipherKey::new` moves into its
 /// own `Zeroizing<String>`; the caller's passphrase is zeroized on drop.
 fn cipher_key(passphrase: &str) -> Result<SqlCipherKey> {
-    SqlCipherKey::new(passphrase).map_err(super::manager::map_storage_err)
+    SqlCipherKey::new(passphrase).map_err(super::types::map_storage_err)
 }
 
 fn get_or_create_passphrase(service: &str, key_id: &str) -> Result<Zeroizing<String>> {
@@ -1552,11 +1620,9 @@ mod tests {
     // -----------------------------------------------------------------------
     // LiveSessionGuard / canonical_session_key (Security Rule 14).
     //
-    // This module previously had NO direct coverage of the guard — the only
-    // Rule-14 test lived one level up in `mls::manager` and exercised it through
-    // a full `SessionManager::new_unencrypted`. These pin the registry itself,
-    // and in particular the fail-CLOSED behaviour of the key derivation, whose
-    // fail-open predecessor could hand two keys to one database.
+    // The session host's own Rule-14 test opens whole sessions (`mls::open`).
+    // These pin the registry itself, and in particular that the key
+    // derivation fails closed.
     // -----------------------------------------------------------------------
 
     #[test]
@@ -1696,7 +1762,7 @@ mod tests {
     #[test]
     fn two_spellings_of_one_database_collide_on_a_single_key() {
         // THE property the registry exists for. If these ever resolve to
-        // different keys, both acquires succeed and two `AccountDeviceSession`s
+        // different keys, both acquires succeed and two `AccountDeviceRuntime`s
         // hydrate from one file — the epoch/generation reuse Rule 14 prevents.
         let dir = tempfile::tempdir().expect("tempdir");
         let nested = dir.path().join("nested");

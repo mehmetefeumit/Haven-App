@@ -60,7 +60,8 @@ KpMaintenanceOutcomeFfi _ffi({
   KpMaintenanceActionFfi action = KpMaintenanceActionFfi.alreadyHealthy,
   int relayErrors = 0,
   bool expiredInitKeyPurged = false,
-  bool retiredMalformedSlot = false,
+  bool newlyAccepted = false,
+  DeviceClockComplaintFfi? clockRejected,
   bool publishedCurrent = false,
 }) {
   return KpMaintenanceOutcomeFfi(
@@ -72,21 +73,19 @@ KpMaintenanceOutcomeFfi _ffi({
     relayErrors: relayErrors,
     expiredInitKeyPurged: expiredInitKeyPurged,
     publishedCurrent: publishedCurrent,
-    retiredMalformedSlot: retiredMalformedSlot,
+    newlyAccepted: newlyAccepted,
+    clockRejected: clockRejected,
   );
 }
 
 /// Every action a tick can report, so a new one cannot be added without a
 /// classification decision being made for it somewhere in this file.
-const List<KpMaintenanceActionFfi> _allActions =
-    KpMaintenanceActionFfi.values;
+const List<KpMaintenanceActionFfi> _allActions = KpMaintenanceActionFfi.values;
 
-/// The subset of actions that mean "material was written to a relay".
+/// The actions that mean a relay took a publication.
 const List<KpMaintenanceActionFfi> _publishingActions = [
   KpMaintenanceActionFfi.republishedStableD,
-  KpMaintenanceActionFfi.republishedFreshD,
   KpMaintenanceActionFfi.rotatedExpiringMaterial,
-  KpMaintenanceActionFfi.rotatedUnreadableLifetime,
 ];
 
 void main() {
@@ -122,29 +121,6 @@ void main() {
       expect(outcome, isA<KeyPackageMaintenancePublished>());
       final published = outcome as KeyPackageMaintenancePublished;
       expect(published.relaysAcked, 2);
-      expect(
-        published.isFreshSlotMinted,
-        isFalse,
-        reason: 'a stable-slot republish reuses the tracked d',
-      );
-    });
-
-    test('a fresh-slot publish is published and flagged as a fresh mint', () {
-      final outcome = classifyKeyPackageMaintenance(
-        _ffi(
-          action: KpMaintenanceActionFfi.republishedFreshD,
-          canonicalOnRelays: 0,
-          relaysTargeted: 1,
-          respondersProbed: 1,
-          relaysHealed: 1,
-        ),
-      );
-
-      expect(outcome, isA<KeyPackageMaintenancePublished>());
-      expect(
-        (outcome as KeyPackageMaintenancePublished).isFreshSlotMinted,
-        isTrue,
-      );
     });
 
     test('seeding a stable slot from an on-relay canonical is healthy', () {
@@ -178,7 +154,7 @@ void main() {
       );
       final published = classifyKeyPackageMaintenance(
         _ffi(
-          action: KpMaintenanceActionFfi.republishedFreshD,
+          action: KpMaintenanceActionFfi.republishedStableD,
           canonicalOnRelays: 0,
           relaysTargeted: 1,
           respondersProbed: 1,
@@ -187,7 +163,7 @@ void main() {
       );
       final failed = classifyKeyPackageMaintenance(
         _ffi(
-          action: KpMaintenanceActionFfi.republishedFreshD,
+          action: KpMaintenanceActionFfi.seededD,
           canonicalOnRelays: 0,
           relaysTargeted: 1,
           respondersProbed: 1,
@@ -210,46 +186,43 @@ void main() {
   });
 
   group('classifyKeyPackageMaintenance — a publish nobody acked', () {
-    test(
-      'a republish with zero acks is NOT healthy and NOT published',
-      () {
-        // THE regression. `republish_key_package` picks its action before it
-        // knows whether the write landed and reports the ack in `relaysHealed`;
-        // `publish_event` returns `AllRelaysFailed` when no relay acked, which
-        // is exactly this shape. Reporting it as either of the two non-failure
-        // outcomes means the account is silently uninvitable. Covers the
-        // lifetime rotations too — they publish through the same helper, and a
-        // rotation that does not land is the worst case of all.
-        for (final action in _publishingActions) {
-          final outcome = classifyKeyPackageMaintenance(
-            _ffi(
-              action: action,
-              canonicalOnRelays: 0,
-              relaysTargeted: 2,
-              respondersProbed: 2,
-              relaysHealed: 0,
-              relayErrors: 1,
-            ),
-          );
+    test('a republish with zero acks is NOT healthy and NOT published', () {
+      // THE regression. `republish_key_package` picks its action before it
+      // knows whether the write landed and reports the ack in `relaysHealed`;
+      // `publish_event` returns `AllRelaysFailed` when no relay acked, which
+      // is exactly this shape. Reporting it as either of the two non-failure
+      // outcomes means the account is silently uninvitable. Covers the
+      // lifetime rotations too — they publish through the same helper, and a
+      // rotation that does not land is the worst case of all.
+      for (final action in _publishingActions) {
+        final outcome = classifyKeyPackageMaintenance(
+          _ffi(
+            action: action,
+            canonicalOnRelays: 0,
+            relaysTargeted: 2,
+            respondersProbed: 2,
+            relaysHealed: 0,
+            relayErrors: 1,
+          ),
+        );
 
-          expect(
-            outcome,
-            isNot(isA<KeyPackageMaintenanceHealthy>()),
-            reason: '$action with zero acks must never read as healthy',
-          );
-          expect(
-            outcome,
-            isNot(isA<KeyPackageMaintenancePublished>()),
-            reason: '$action with zero acks did not publish anything',
-          );
-          expect(
-            (outcome as KeyPackageMaintenanceFailed).kind,
-            KeyPackageFailureKind.publishNotAcked,
-          );
-          expect(outcome.relayErrors, 1);
-        }
-      },
-    );
+        expect(
+          outcome,
+          isNot(isA<KeyPackageMaintenanceHealthy>()),
+          reason: '$action with zero acks must never read as healthy',
+        );
+        expect(
+          outcome,
+          isNot(isA<KeyPackageMaintenancePublished>()),
+          reason: '$action with zero acks did not publish anything',
+        );
+        expect(
+          (outcome as KeyPackageMaintenanceFailed).kind,
+          KeyPackageFailureKind.publishNotAcked,
+        );
+        expect(outcome.relayErrors, 1);
+      }
+    });
 
     test('a publish acked by exactly one relay IS published', () {
       // The boundary on the other side: one ack is enough. Rule 13's standard
@@ -277,9 +250,9 @@ void main() {
 
   group('classifyKeyPackageMaintenance — nothing was probed', () {
     test('alreadyHealthy with no responder is a failure, not health', () {
-      // `decide_kp_maintenance` fails closed on an empty responder set and
-      // returns NoOp, which the FFI reports as `alreadyHealthy`. Correct as a
-      // decision ("do not republish on no evidence"); wrong as a verdict.
+      // `KpMaintenanceOutcome::of_tick` reports `alreadyHealthy` whenever the
+      // tick replaced nothing, no relay took anything and no slot was seeded.
+      // Correct as a report of what was done; wrong as a verdict.
       // Relays WERE configured here (`relaysTargeted: 2`) and simply did not
       // answer — the transient half of the two zero-responder cases, and the
       // one this test is named for.
@@ -303,11 +276,8 @@ void main() {
       );
     });
 
-    test('alreadyHealthy with responders but no canonical is a failure', () {
-      // Defensive: the Rust branch that produces this pairing does not exist
-      // today (a NoOp with responders implies every responder serves the
-      // slot), so if it ever appears it is a contract change, and the safe
-      // reading of "we saw no canonical" is not "the account is fine".
+    test('responders that all finished their read and serve nothing prove '
+        'the package missing', () {
       final outcome = classifyKeyPackageMaintenance(
         _ffi(
           canonicalOnRelays: 0,
@@ -320,8 +290,41 @@ void main() {
       expect(outcome, isA<KeyPackageMaintenanceFailed>());
       expect(
         (outcome as KeyPackageMaintenanceFailed).kind,
-        KeyPackageFailureKind.noRelayResponded,
+        KeyPackageFailureKind.missingOnRelays,
       );
+    });
+
+    test('missing is said only where a finished read proves it, else that '
+        'nobody answered', () {
+      // `respondersProbed` counts handshakes; `relayErrors` counts the reads
+      // among them that never finished. A device that cannot say whether its
+      // package is there must not say it is not.
+      KeyPackageFailureKind kindOf(int responders, int errors) =>
+          (classifyKeyPackageMaintenance(
+                    _ffi(
+                      canonicalOnRelays: 0,
+                      relaysTargeted: 3,
+                      respondersProbed: responders,
+                      relayErrors: errors,
+                      relaysHealed: 0,
+                    ),
+                  )
+                  as KeyPackageMaintenanceFailed)
+              .kind;
+      for (final (responders, errors, kind) in [
+        (0, 0, KeyPackageFailureKind.noRelayResponded),
+        (0, 2, KeyPackageFailureKind.noRelayResponded),
+        (1, 1, KeyPackageFailureKind.noRelayResponded),
+        (1, 2, KeyPackageFailureKind.noRelayResponded),
+        (1, 0, KeyPackageFailureKind.missingOnRelays),
+        (3, 2, KeyPackageFailureKind.missingOnRelays),
+      ]) {
+        expect(
+          kindOf(responders, errors),
+          kind,
+          reason: '$responders answered, $errors unfinished',
+        );
+      }
     });
 
     test('no KeyPackage relays configured is a DIFFERENT failure', () {
@@ -360,13 +363,14 @@ void main() {
       // blames the user for an outage.
       KeyPackageFailureKind kindFor(int relaysTargeted) =>
           (classifyKeyPackageMaintenance(
-                _ffi(
-                  canonicalOnRelays: 0,
-                  relaysTargeted: relaysTargeted,
-                  respondersProbed: 0,
-                  relaysHealed: 0,
-                ),
-              ) as KeyPackageMaintenanceFailed)
+                    _ffi(
+                      canonicalOnRelays: 0,
+                      relaysTargeted: relaysTargeted,
+                      respondersProbed: 0,
+                      relaysHealed: 0,
+                    ),
+                  )
+                  as KeyPackageMaintenanceFailed)
               .kind;
 
       expect(kindFor(0), KeyPackageFailureKind.noRelaysConfigured);
@@ -374,13 +378,14 @@ void main() {
       expect(
         kindFor(0),
         isNot(kindFor(3)),
-        reason: 'one field decides this; drop it and the two collapse back '
+        reason:
+            'one field decides this; drop it and the two collapse back '
             'into a single kind, one of which then gets the wrong remedy',
       );
     });
 
     test(
-      'a responder with zero targets reads as unreachable, not unconfigured',
+      'a responder with zero targets reads as missing, not unconfigured',
       () {
         // Defensive, and deliberately fail-safe in one direction: responders
         // are a subset of the targets, so this shape cannot come out of the
@@ -400,7 +405,7 @@ void main() {
 
         expect(
           (outcome as KeyPackageMaintenanceFailed).kind,
-          KeyPackageFailureKind.noRelayResponded,
+          KeyPackageFailureKind.missingOnRelays,
         );
       },
     );
@@ -488,11 +493,6 @@ void main() {
 
       expect(outcome, isA<KeyPackageMaintenancePublished>());
       expect(outcome.expiredInitKeyPurged, isTrue);
-      expect(
-        (outcome as KeyPackageMaintenancePublished).isFreshSlotMinted,
-        isFalse,
-        reason: 'a rotation re-mints material into the SAME stable slot',
-      );
     });
   });
 
@@ -502,7 +502,11 @@ void main() {
       // branch. With zero acks and zero responders, NO action describes a
       // reachable account, so every one of them must classify as a failure —
       // with relays configured or without, since neither state is reachability.
-      for (final action in _allActions) {
+      // A tick the app was not in front for has no verdict at all: its own
+      // type, below.
+      for (final action in _allActions.where(
+        (a) => a != KpMaintenanceActionFfi.awaitingForeground,
+      )) {
         for (final relaysTargeted in [0, 2]) {
           final outcome = classifyKeyPackageMaintenance(
             _ffi(
@@ -516,10 +520,56 @@ void main() {
           expect(
             outcome,
             isA<KeyPackageMaintenanceFailed>(),
-            reason: '$action with nothing probed and nothing acked is a '
+            reason:
+                '$action with nothing probed and nothing acked is a '
                 'failure (relaysTargeted: $relaysTargeted)',
           );
         }
+      }
+    });
+
+    test('a tick the app was not in front for is neither health nor a '
+        'failure', () {
+      expect(
+        classifyKeyPackageMaintenance(
+          _ffi(
+            action: KpMaintenanceActionFfi.awaitingForeground,
+            canonicalOnRelays: 0,
+            relaysTargeted: 0,
+            respondersProbed: 0,
+            relaysHealed: 0,
+          ),
+        ),
+        isA<KeyPackageMaintenanceAwaitingForeground>(),
+      );
+    });
+
+    test('what the relays blamed on the clock survives every verdict', () {
+      for (final (action, healed, canonical, purged) in [
+        (KpMaintenanceActionFfi.alreadyHealthy, 0, 1, false),
+        (KpMaintenanceActionFfi.alreadyHealthy, 0, 0, false),
+        (KpMaintenanceActionFfi.alreadyHealthy, 0, 1, true),
+        (KpMaintenanceActionFfi.seededD, 0, 0, false),
+        (KpMaintenanceActionFfi.republishedStableD, 1, 0, false),
+        (KpMaintenanceActionFfi.republishedStableD, 0, 0, false),
+        (KpMaintenanceActionFfi.rotatedExpiringMaterial, 0, 0, true),
+      ]) {
+        final outcome = classifyKeyPackageMaintenance(
+          _ffi(
+            action: action,
+            canonicalOnRelays: canonical,
+            relaysTargeted: 1,
+            respondersProbed: 1,
+            relaysHealed: healed,
+            expiredInitKeyPurged: purged,
+            clockRejected: DeviceClockComplaintFfi.behind,
+          ),
+        );
+        expect(
+          outcome.clockRejected,
+          DeviceClockComplaintFfi.behind,
+          reason: '$action, healed: $healed, purged: $purged',
+        );
       }
     });
 
@@ -552,106 +602,6 @@ void main() {
           reason: '$action with an ack is a publish',
         );
       }
-    });
-  });
-
-  group('classifyKeyPackageMaintenance — a retired malformed slot', () {
-    // Installs created before the `d`-width fix publish a slot id the Marmot
-    // transport binding treats as a MALFORMED event, which a conformant inviter
-    // must reject — so nobody strict can invite them until the Rust tick retires
-    // the slot. Dart's only view of that migration is this flag, and dropping it
-    // on the way out of the FFI is precisely the class of defect this file
-    // exists for (`relaysHealed` was dropped exactly that way).
-    test('a completed re-point survives classification as a publish', () {
-      final outcome = classifyKeyPackageMaintenance(
-        _ffi(
-          action: KpMaintenanceActionFfi.republishedFreshD,
-          canonicalOnRelays: 1,
-          relaysTargeted: 1,
-          respondersProbed: 1,
-          relaysHealed: 1,
-          retiredMalformedSlot: true,
-        ),
-      );
-
-      expect(outcome, isA<KeyPackageMaintenancePublished>());
-      expect(outcome.isMalformedSlotRetired, isTrue);
-    });
-
-    test('a completed retraction-only tick survives as health', () {
-      // The account was already on a conformant slot and only the orphaned
-      // coordinate was left to scrub: no KeyPackage is published, so the tick
-      // is health — and it still completed the migration.
-      final outcome = classifyKeyPackageMaintenance(
-        _ffi(
-          canonicalOnRelays: 2,
-          relaysTargeted: 1,
-          respondersProbed: 1,
-          relaysHealed: 0,
-          retiredMalformedSlot: true,
-        ),
-      );
-
-      expect(outcome, isA<KeyPackageMaintenanceHealthy>());
-      expect(outcome.isMalformedSlotRetired, isTrue);
-    });
-
-    test('an unacked re-point is a failure that claims no retirement', () {
-      // The destructive half never runs before the replacement is acked, so a
-      // tick that could not publish must not read as a completed migration.
-      final outcome = classifyKeyPackageMaintenance(
-        _ffi(
-          action: KpMaintenanceActionFfi.republishedFreshD,
-          canonicalOnRelays: 1,
-          relaysTargeted: 1,
-          respondersProbed: 1,
-          relaysHealed: 0,
-          relayErrors: 1,
-        ),
-      );
-
-      expect(outcome, isA<KeyPackageMaintenanceFailed>());
-      expect(outcome.isMalformedSlotRetired, isFalse);
-    });
-
-    test('an ordinary tick never invents a retirement', () {
-      for (final action in _allActions) {
-        final outcome = classifyKeyPackageMaintenance(
-          _ffi(
-            action: action,
-            canonicalOnRelays: 1,
-            relaysTargeted: 1,
-            respondersProbed: 1,
-            relaysHealed: 1,
-          ),
-        );
-        expect(
-          outcome.isMalformedSlotRetired,
-          isFalse,
-          reason: '$action reported no retirement, so none may be claimed',
-        );
-      }
-    });
-
-    test('a completed retirement is visible in what gets logged', () {
-      // The scheduler's only report of a tick is `debugPrint('$outcome')`, so a
-      // field the rendering drops is a field nobody can observe.
-      expect(
-        const KeyPackageMaintenancePublished(
-          relaysAcked: 1,
-          isFreshSlotMinted: true,
-          isMalformedSlotRetired: true,
-        ).toString(),
-        contains('slotRetired: true'),
-      );
-      expect(
-        const KeyPackageMaintenanceHealthy(
-          canonicalOnRelays: 1,
-          respondersProbed: 1,
-          isMalformedSlotRetired: true,
-        ).toString(),
-        contains('slotRetired: true'),
-      );
     });
   });
 
@@ -733,12 +683,10 @@ void main() {
   group('outcome constructors reject impossible states', () {
     test('a published outcome cannot claim zero acks', () {
       expect(
-        () => KeyPackageMaintenancePublished(
-          relaysAcked: 0,
-          isFreshSlotMinted: true,
-        ),
+        () => KeyPackageMaintenancePublished(relaysAcked: 0),
         throwsA(isA<AssertionError>()),
-        reason: 'the "acked means acked" invariant lives in the type, so a '
+        reason:
+            'the "acked means acked" invariant lives in the type, so a '
             'future edit to the classifier cannot lose it',
       );
     });
@@ -780,7 +728,6 @@ void main() {
 
       final published = const KeyPackageMaintenancePublished(
         relaysAcked: 7,
-        isFreshSlotMinted: false,
         respondersProbed: 2,
         relayErrors: 1,
       ).toString();
@@ -806,10 +753,7 @@ void main() {
           canonicalOnRelays: 1,
           respondersProbed: 1,
         ).toString(),
-        const KeyPackageMaintenancePublished(
-          relaysAcked: 1,
-          isFreshSlotMinted: false,
-        ).toString(),
+        const KeyPackageMaintenancePublished(relaysAcked: 1).toString(),
         const KeyPackageMaintenanceFailed(
           KeyPackageFailureKind.publishNotAcked,
         ).toString(),

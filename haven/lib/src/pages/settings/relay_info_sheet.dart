@@ -138,7 +138,9 @@ class RelayInfoSheet extends StatelessWidget {
           ),
           if (section != RelaySettingsSection.profile) ...[
             const SizedBox(height: HavenSpacing.lg),
-            const _StatusLegend(),
+            _StatusLegend(
+              keyPackage: section == RelaySettingsSection.keyPackage,
+            ),
           ],
         ],
       ),
@@ -146,9 +148,12 @@ class RelayInfoSheet extends StatelessWidget {
   }
 }
 
-/// One line per symbol the rows draw, beside the very glyph they draw.
+/// One line per symbol the rows draw, beside the very glyph they draw, and
+/// for the KeyPackage what no symbol can show.
 class _StatusLegend extends StatelessWidget {
-  const _StatusLegend();
+  const _StatusLegend({required this.keyPackage});
+
+  final bool keyPackage;
 
   @override
   Widget build(BuildContext context) {
@@ -182,6 +187,13 @@ class _StatusLegend extends StatelessWidget {
               const SizedBox(width: HavenSpacing.md),
               Expanded(child: Text(text, style: theme.textTheme.bodyMedium)),
             ],
+          ),
+        ],
+        if (keyPackage) ...[
+          const SizedBox(height: HavenSpacing.sm),
+          Text(
+            l10n.relaySettingsLegendKeyPackageClock,
+            style: theme.textTheme.bodyMedium,
           ),
         ],
       ],

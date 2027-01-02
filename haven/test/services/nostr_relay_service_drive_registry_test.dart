@@ -15,7 +15,10 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
+
+import '../helpers/fake_background_sends.dart';
 
 /// A pool whose every driver entry parks on a gate of its own.
 class _Pool implements RelayManagerFfi {
@@ -33,9 +36,14 @@ class _Pool implements RelayManagerFfi {
     welcomesDelivered: 0,
     welcomesTotal: 0,
     reinviteOwed: false,
+    welcomeTooLarge: false,
     replayed: [],
+    changeNewlyAccepted: false,
   );
-  static const _leave = LeaveOutcomeFfi(status: LeaveStatusFfi.proposed);
+  static const _leave = LeaveOutcomeFfi(
+    status: LeaveStatusFfi.proposed,
+    changeNewlyAccepted: false,
+  );
 
   @override
   Future<EvolutionOutcomeFfi> addMembersDriven({
@@ -81,7 +89,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
-  }) => _park(const RepairOutcomeFfi(kind: RepairKindFfi.rotated));
+  }) => _park(const RepairOutcomeFfi(kind: RepairKindFfi.scheduled));
 
   @override
   Future<RecoveryCauseFfi?> circleRecovery({
@@ -95,11 +103,13 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required String eventJson,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => _park(
     const IngestOutcomeFfi(
       verdict: ReceiveVerdictFfi.applied,
       replayed: [],
       errored: false,
+      changeNewlyAccepted: false,
     ),
   );
 
@@ -107,30 +117,11 @@ class _Pool implements RelayManagerFfi {
   Future<ResumeOutcomeFfi> resumeDriven({
     required CircleManagerFfi circle,
     required bool foreground,
-  }) => _park(
-    const ResumeOutcomeFfi(
-      withdrawn: [],
-      requeued: [],
-      replayed: [],
-      errored: false,
-    ),
-  );
+    BackgroundSendsFfi? background,
+  }) => _park(driveOutcome());
 
   @override
-  Future<ReinviteDrivenFfi> reinviteDriven({
-    required CircleManagerFfi circle,
-    required bool foreground,
-  }) => _park(
-    const ReinviteDrivenFfi(
-      reinvites: [],
-      drive: ResumeOutcomeFfi(
-        withdrawn: [],
-        requeued: [],
-        replayed: [],
-        errored: false,
-      ),
-    ),
-  );
+  BigInt backgroundSendsEpoch() => BigInt.zero;
 
   @override
   Future<SealOutcomeFfi> sealLocationDriven({
@@ -138,11 +129,17 @@ class _Pool implements RelayManagerFfi {
     required List<int> mlsGroupId,
     required LocationMessage location,
     required bool foreground,
-  }) => _park(const SealOutcomeFfi(replayed: [], errored: false));
+    required BigInt sendsEpoch,
+  }) => _park(
+    const SealOutcomeFfi(
+      replayed: [],
+      errored: false,
+      changeNewlyAccepted: false,
+    ),
+  );
 
   @override
   Future<LocationPublishFfi> publishLocationDriven({
-    required CircleManagerFfi circle,
     required SealedLocationFfi sealed,
   }) => _park(LocationPublishFfi.accepted);
 
@@ -150,7 +147,6 @@ class _Pool implements RelayManagerFfi {
   Future<LeaveOutcomeFfi> leaveDriven({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
   }) => _park(_leave);
 
   @override
@@ -158,6 +154,7 @@ class _Pool implements RelayManagerFfi {
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
     required bool foreground,
+    BackgroundSendsFfi? background,
   }) => _park(_leave);
 
   @override
@@ -182,6 +179,8 @@ class _Opaque implements CircleManagerFfi, SealedLocationFfi, LocationMessage {
   dynamic noSuchMethod(Invocation invocation) =>
       throw UnimplementedError('unexpected call: ${invocation.memberName}');
 }
+
+bool _front() => true;
 
 void main() {
   late _Pool pool;
@@ -238,20 +237,30 @@ void main() {
     // out like every entry.
     'circleRecovery': (s) =>
         s.circleRecovery(circle: o, mlsGroupId: g, foreground: true),
-    'ingest': (s) => s.ingest(circle: o, eventJson: '{}', foreground: true),
-    'resume': (s) => s.resume(circle: o, foreground: true),
-    'reinvite': (s) => s.reinvite(circle: o, foreground: true),
+    'ingest': (s) => s.ingest(
+      circle: o,
+      eventJson: '{}',
+      inFront: _front,
+      background: unreadBackgroundSends,
+    ),
+    'resume': (s) =>
+        s.resume(circle: o, inFront: _front, background: unreadBackgroundSends),
     'sealLocation': (s) => s.sealLocation(
       circle: o,
       mlsGroupId: g,
       latitude: 1,
       longitude: 2,
-      foreground: true,
+      inFront: _front,
+      sendsEpoch: BigInt.zero,
     ),
-    'publishLocation': (s) => s.publishLocation(circle: o, sealed: o),
-    'leave': (s) => s.leave(circle: o, mlsGroupId: g, foreground: true),
-    'resumeLeave': (s) =>
-        s.resumeLeave(circle: o, mlsGroupId: g, foreground: true),
+    'publishLocation': (s) => s.publishLocation(sealed: o),
+    'leave': (s) => s.leave(circle: o, mlsGroupId: g),
+    'resumeLeave': (s) => s.resumeLeave(
+      circle: o,
+      mlsGroupId: g,
+      inFront: _front,
+      background: unreadBackgroundSends,
+    ),
   };
 
   const locationDrives = {'sealLocation', 'publishLocation'};
@@ -286,7 +295,8 @@ void main() {
     expect(
       identical(service.inFlightDrives, tracked),
       isTrue,
-      reason: 'a reader drains until the read comes back null, so a future '
+      reason:
+          'a reader drains until the read comes back null, so a future '
           'manufactured per read would never let it finish',
     );
 
@@ -311,47 +321,51 @@ void main() {
     await second;
   });
 
-  test('covers two drives at once, and completes only when the last does',
-      () async {
-    final a = entries['resume']!(service);
-    final b = entries['sealLocation']!(service);
-    await pumpEventQueue();
-    final tracked = service.inFlightDrives!;
-    final done = watch(tracked);
+  test(
+    'covers two drives at once, and completes only when the last does',
+    () async {
+      final a = entries['resume']!(service);
+      final b = entries['sealLocation']!(service);
+      await pumpEventQueue();
+      final tracked = service.inFlightDrives!;
+      final done = watch(tracked);
 
-    pool.gates.first.complete();
-    await a;
-    await pumpEventQueue();
-    expect(done(), isFalse);
-    expect(identical(service.inFlightDrives, tracked), isTrue);
+      pool.gates.first.complete();
+      await a;
+      await pumpEventQueue();
+      expect(done(), isFalse);
+      expect(identical(service.inFlightDrives, tracked), isTrue);
 
-    pool.gates.last.complete();
-    await b;
-    await pumpEventQueue();
-    expect(done(), isTrue);
-    expect(service.inFlightDrives, isNull);
-  });
+      pool.gates.last.complete();
+      await b;
+      await pumpEventQueue();
+      expect(done(), isTrue);
+      expect(service.inFlightDrives, isNull);
+    },
+  );
 
-  test('a read waits out the drives it saw, never one that joined after it',
-      () async {
-    // Overlapping drives once shared one completer, so a stream of them kept
-    // a reader waiting with no bound: each drive's own budget capped nothing.
-    final first = entries['resume']!(service);
-    await pumpEventQueue();
-    final done = watch(service.inFlightDrives!);
-    final joined = entries['ingest']!(service);
-    await pumpEventQueue();
+  test(
+    'a read waits out the drives it saw, never one that joined after it',
+    () async {
+      // Overlapping drives once shared one completer, so a stream of them kept
+      // a reader waiting with no bound: each drive's own budget capped nothing.
+      final first = entries['resume']!(service);
+      await pumpEventQueue();
+      final done = watch(service.inFlightDrives!);
+      final joined = entries['ingest']!(service);
+      await pumpEventQueue();
 
-    pool.gates.first.complete();
-    await first;
-    await pumpEventQueue();
-    expect(done(), isTrue, reason: 'the read waited on a drive it never saw');
-    expect(service.inFlightDrives, isNotNull, reason: 'one is still running');
+      pool.gates.first.complete();
+      await first;
+      await pumpEventQueue();
+      expect(done(), isTrue, reason: 'the read waited on a drive it never saw');
+      expect(service.inFlightDrives, isNotNull, reason: 'one is still running');
 
-    pool.gates.last.complete();
-    await joined;
-    expect(service.inFlightDrives, isNull);
-  });
+      pool.gates.last.complete();
+      await joined;
+      expect(service.inFlightDrives, isNull);
+    },
+  );
 
   test('a drive that throws still leaves it, and does not release a reader '
       'waiting on another', () async {

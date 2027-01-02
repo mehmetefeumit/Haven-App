@@ -433,7 +433,8 @@ async fn o2_fails_a_send_held_by_unread_input_that_never_ends() {
     // in. Every read O2 makes is still cheerful, so this reaches the send
     // attempt, which waits out unread input before it seals — and must then
     // grade a hold that never ends rather than wait past it.
-    let never_taken_in = nostr::EventId::from_slice(&[7; 32]).expect("32 bytes is an event id");
+    let never_taken_in =
+        nostr::prelude::EventId::from_slice(&[7; 32]).expect("32 bytes is an event id");
     world
         .device(alice)
         .expect("alice")
@@ -475,7 +476,8 @@ async fn a_read_whose_peer_stays_held_is_not_made_and_leaves_the_reader_as_it_wa
 
     // The plant: unread input on the peer that nothing takes in, as stored
     // replay a re-issued REQ has not ended yet looks to its seals.
-    let never_taken_in = nostr::EventId::from_slice(&[8; 32]).expect("32 bytes is an event id");
+    let never_taken_in =
+        nostr::prelude::EventId::from_slice(&[8; 32]).expect("32 bytes is an event id");
     let peer_device = world.device(peer).expect("the peer");
     peer_device
         .session()
@@ -575,7 +577,7 @@ fn relay_set(world: &World) -> Vec<String> {
 /// moment it crossed the relay, and the engine answers a second ingest of one
 /// MLS message with `Stale { AlreadySeen }` — so the retention edge would be
 /// graded on a duplicate rather than on the window.
-async fn sealed_now(world: &World, device: DeviceTag, group: &GroupId) -> nostr::Event {
+async fn sealed_now(world: &World, device: DeviceTag, group: &GroupId) -> nostr::prelude::Event {
     let sender = world.device(device).expect("a device");
     let (event, _, _) = sender
         .manager()
@@ -1047,8 +1049,8 @@ async fn o7_reds_on_an_inbox_request_sent_to_a_location_plane() {
     o7_clean(&mut world).await;
     let (alice, _) = pair(&world);
     let device = world.device(alice).expect("alice");
-    let own_inbox = nostr::Filter::new()
-        .kind(nostr::Kind::GiftWrap)
+    let own_inbox = nostr::prelude::Filter::new()
+        .kind(nostr::prelude::Kind::GiftWrap)
         .pubkey(device.keys.public_key());
     let location = world.relays()[0].url_for(alice).to_owned();
     let _ = device
@@ -1191,7 +1193,7 @@ async fn o7_reds_on_a_close_naming_a_subscription_its_relay_was_never_sent() {
     // subscription of its own, so it is sent raw on a connection to alice's
     // endpoint, where it is judged as alice's.
     let url = world.relays()[0].url_for(alice).to_owned();
-    let client = nostr_sdk::Client::builder().build();
+    let client = nostr_sdk::prelude::Client::builder().build();
     client.automatic_authentication(false);
     client
         .add_relay(&url)
@@ -1201,7 +1203,9 @@ async fn o7_reds_on_a_close_naming_a_subscription_its_relay_was_never_sent() {
     client
         .send_msg_to(
             [url.as_str()],
-            nostr::ClientMessage::close(nostr::SubscriptionId::new("never-opened")),
+            nostr::prelude::ClientMessage::close(nostr::prelude::SubscriptionId::new(
+                "never-opened",
+            )),
         )
         .await
         .expect("the CLOSE is sent");
@@ -1265,8 +1269,8 @@ async fn o7_answers_rig_broken_when_the_plane_record_is_full() {
     // One more distinct, plane-legal shape: the circle's own `#h`, asked again.
     let device = world.device(alice).expect("alice");
     let h = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
-    let again = nostr::Filter::new()
-        .kind(nostr::Kind::Custom(445))
+    let again = nostr::prelude::Filter::new()
+        .kind(nostr::prelude::Kind::Custom(445))
         .custom_tag(h, world.circles()[0].group_id_hex());
     let location = world.relays()[0].url_for(alice).to_owned();
     let _ = device

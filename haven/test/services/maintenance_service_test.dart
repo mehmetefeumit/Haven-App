@@ -5,10 +5,12 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/models/own_relay_board.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart' show ReinviteDelivery;
 import 'package:haven/src/services/maintenance_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/fake_change_driver.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/mock_relay_service.dart';
@@ -21,21 +23,24 @@ class _RecordingRelay extends MockRelayService {
   bool throwOnHealth = false;
   bool throwOnKp = false;
 
-  /// The exact `identitySecretBytes` reference passed to the last KP call, so
-  /// the test can assert the orchestrator scrubbed it afterwards.
-  List<int>? capturedKpSecret;
+  /// The exact `identitySecretBytes` reference passed to the last relay-list
+  /// call, so the test can assert the orchestrator scrubbed it afterwards.
   List<int>? capturedRelayListSecret;
+
+  /// The foreground claim each KeyPackage tick carried, in call order.
+  final List<bool> kpClaims = [];
 
   /// The foreground claim each relay-list tick carried, in call order.
   final List<bool> relayListClaims = [];
 
-  KeyPackageMaintenanceOutcome kpResult =
-      const KeyPackageMaintenancePublished(
-        relaysAcked: 2,
-        isFreshSlotMinted: true,
-        respondersProbed: 2,
-        relayErrors: 1,
-      );
+  /// What each relay-list tick was told the background may send.
+  final List<BackgroundSendsFfi?> relayListSends = [];
+
+  KeyPackageMaintenanceOutcome kpResult = const KeyPackageMaintenancePublished(
+    relaysAcked: 2,
+    respondersProbed: 2,
+    relayErrors: 1,
+  );
 
   /// Optional gate: when set, the KP call blocks on it (for overlap tests).
   Completer<void>? kpGate;
@@ -43,10 +48,10 @@ class _RecordingRelay extends MockRelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async {
     kpCalls++;
-    capturedKpSecret = identitySecretBytes;
+    kpClaims.add(foreground);
     if (kpGate != null) await kpGate!.future;
     if (throwOnKp) throw StateError('kp boom');
     return kpResult;
@@ -56,11 +61,13 @@ class _RecordingRelay extends MockRelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async {
     relayListCalls++;
     capturedRelayListSecret = identitySecretBytes;
-    relayListClaims.add(foreground);
+    relayListClaims.add(inFront());
+    relayListSends.add(await background());
     return const RelayListMaintenanceResult(
       inbox: RelayListCategoryResult(
         action: RelayListMaintenanceAction.republished,
@@ -194,25 +201,17 @@ void main() {
       expect(board.lookupRelays, ['wss://look.example']);
       expect(board.keyPackage.checkedSecsAgo, 42);
       expect(board.keyPackage.hold, isNull);
-      expect(
-        board.keyPackage.cells.map((c) => (c.relayUrl, c.status.name)),
-        [
-          for (final s in OwnRelayStatusFfi.values)
-            ('wss://${s.name}.example', s.name),
-        ],
-        reason: 'each state keeps its name and its relay',
-      );
+      expect(board.keyPackage.cells.map((c) => (c.relayUrl, c.status.name)), [
+        for (final s in OwnRelayStatusFfi.values)
+          ('wss://${s.name}.example', s.name),
+      ], reason: 'each state keeps its name and its relay');
       expect(board.relayList.hold, OwnPublishHold.awaitingResetAcknowledgement);
       expect(board.inboxRelayList.hold, OwnPublishHold.noRelaysConfigured);
       expect(board.inboxRelayList.checkedSecsAgo, isNull);
-      expect(
-        board.inboxReads.map((r) => (r.relayUrl, r.read.name)),
-        [
-          for (final r in InboxReadFfi.values)
-            ('wss://${r.name}.example', r.name),
-        ],
-        reason: 'each inbox read keeps its verdict and its relay',
-      );
+      expect(board.inboxReads.map((r) => (r.relayUrl, r.read.name)), [
+        for (final r in InboxReadFfi.values)
+          ('wss://${r.name}.example', r.name),
+      ], reason: 'each inbox read keeps its verdict and its relay');
       expect(
         ownRelayBoardOf(
           OwnRelayBoardFfi(
@@ -245,7 +244,49 @@ void main() {
   });
 
   group('MaintenanceService.maintainKeyPackage', () {
-    test('forwards to relay with the resolved handle + secret', () async {
+    test("away from the user it asks no relay and opens no session, so one "
+        'that cannot open is no failure', () async {
+      final relay = _RecordingRelay();
+      var opens = 0;
+      final service = MaintenanceService(
+        relayService: relay,
+        circleManagerFactory: () async {
+          opens++;
+          throw StateError('the session is held');
+        },
+        identitySecretBytes: () async => const [],
+      );
+
+      expect(
+        await service.maintainKeyPackage(foreground: false),
+        isA<KeyPackageMaintenanceAwaitingForeground>(),
+      );
+      expect(opens, 0);
+      expect(relay.kpClaims, isEmpty);
+      expect(
+        await service.maintainKeyPackage(foreground: true),
+        isA<KeyPackageMaintenanceFailed>(),
+      );
+    });
+
+    test("forwards the caller's claim of the foreground, and asks for no "
+        'secret', () async {
+      final relay = _RecordingRelay();
+      final service = MaintenanceService(
+        relayService: relay,
+        circleManagerFactory: () async => _FakeCircleManager(),
+        identitySecretBytes: () async =>
+            fail('a KeyPackage tick signs in Rust'),
+      );
+
+      expect(
+        await service.maintainKeyPackage(foreground: true),
+        same(relay.kpResult),
+      );
+      expect(relay.kpClaims, [true]);
+    });
+
+    test('forwards to relay with the resolved handle', () async {
       final relay = _RecordingRelay();
       final service = MaintenanceService(
         relayService: relay,
@@ -253,39 +294,16 @@ void main() {
         identitySecretBytes: () async => [1, 2, 3, 4],
       );
 
-      final result = await service.maintainKeyPackage();
+      final result = await service.maintainKeyPackage(foreground: true);
 
       expect(relay.kpCalls, 1);
       expect(result, isA<KeyPackageMaintenancePublished>());
       final published = result as KeyPackageMaintenancePublished;
       expect(published.relaysAcked, 2);
-      expect(published.isFreshSlotMinted, isTrue);
       expect(published.relayErrors, 1);
     });
 
-    test('scrubs the secret buffer after the call (Rule 9)', () async {
-      final relay = _RecordingRelay();
-      final service = MaintenanceService(
-        relayService: relay,
-        circleManagerFactory: () async => _FakeCircleManager(),
-        identitySecretBytes: () async => [9, 8, 7, 6, 5],
-      );
-
-      final outcome = await service.maintainKeyPackage();
-      expect(outcome, isA<KeyPackageMaintenancePublished>());
-
-      // The orchestrator copies the secret into a buffer it owns and
-      // `fillRange`s it in `finally` — the reference the relay captured must
-      // now be all zeros (the security property; the concrete buffer type is
-      // an implementation detail we intentionally do not assert on).
-      final captured = relay.capturedKpSecret;
-      expect(captured, isNotNull);
-      expect(captured!.every((b) => b == 0), isTrue,
-          reason: 'secret buffer must be zeroized after the FFI consumes it');
-    });
-
-    test(
-        'reports a failure (never throws, never health) when the handle '
+    test('reports a failure (never throws, never health) when the handle '
         'factory throws', () async {
       final relay = _RecordingRelay();
       final service = MaintenanceService(
@@ -294,7 +312,7 @@ void main() {
         identitySecretBytes: () async => [1, 2, 3],
       );
 
-      final result = await service.maintainKeyPackage();
+      final result = await service.maintainKeyPackage(foreground: true);
 
       expect(relay.kpCalls, 0);
       expect(result, isA<KeyPackageMaintenanceFailed>());
@@ -310,48 +328,24 @@ void main() {
     });
 
     test(
-        'reports identityUnavailable (never health) when the secret fetch '
-        'throws', () async {
-      final relay = _RecordingRelay();
-      final service = MaintenanceService(
-        relayService: relay,
-        circleManagerFactory: () async => _FakeCircleManager(),
-        identitySecretBytes: () async => throw StateError('no secret'),
-      );
+      'reports tickErrored (never health) when the relay call throws',
+      () async {
+        final relay = _RecordingRelay()..throwOnKp = true;
+        final service = MaintenanceService(
+          relayService: relay,
+          circleManagerFactory: () async => _FakeCircleManager(),
+          identitySecretBytes: () async => [1, 2, 3],
+        );
 
-      final result = await service.maintainKeyPackage();
+        final result = await service.maintainKeyPackage(foreground: true);
 
-      expect(relay.kpCalls, 0);
-      expect(result, isA<KeyPackageMaintenanceFailed>());
-      expect(
-        (result as KeyPackageMaintenanceFailed).kind,
-        KeyPackageFailureKind.identityUnavailable,
-        reason: 'no secret to sign with is not the same failure as a broken '
-            'FFI call, and does not warrant the same retry',
-      );
-      expect(
-        result.disposition,
-        KeyPackageRetryDisposition.awaitUserAction,
-      );
-    });
-
-    test('reports tickErrored (never health) when the relay call throws',
-        () async {
-      final relay = _RecordingRelay()..throwOnKp = true;
-      final service = MaintenanceService(
-        relayService: relay,
-        circleManagerFactory: () async => _FakeCircleManager(),
-        identitySecretBytes: () async => [1, 2, 3],
-      );
-
-      final result = await service.maintainKeyPackage();
-
-      expect(result, isA<KeyPackageMaintenanceFailed>());
-      expect(
-        (result as KeyPackageMaintenanceFailed).kind,
-        KeyPackageFailureKind.tickErrored,
-      );
-    });
+        expect(result, isA<KeyPackageMaintenanceFailed>());
+        expect(
+          (result as KeyPackageMaintenanceFailed).kind,
+          KeyPackageFailureKind.tickErrored,
+        );
+      },
+    );
 
     test('passes a relay-reported failure straight through', () async {
       // The relay layer classifies the FFI counters; the orchestrator must not
@@ -367,32 +361,13 @@ void main() {
         identitySecretBytes: () async => [1, 2, 3],
       );
 
-      final result = await service.maintainKeyPackage();
+      final result = await service.maintainKeyPackage(foreground: true);
 
       expect(result, isA<KeyPackageMaintenanceFailed>());
       expect(
         (result as KeyPackageMaintenanceFailed).kind,
         KeyPackageFailureKind.publishNotAcked,
       );
-    });
-
-    test('scrubs the secret buffer even when the tick fails (Rule 9)',
-        () async {
-      // Fail-soft must not cost the scrub: the `finally` runs on the failure
-      // path too, or a failing relay would leave the secret in the Dart heap.
-      final relay = _RecordingRelay()..throwOnKp = true;
-      final service = MaintenanceService(
-        relayService: relay,
-        circleManagerFactory: () async => _FakeCircleManager(),
-        identitySecretBytes: () async => [3, 1, 4, 1, 5],
-      );
-
-      final outcome = await service.maintainKeyPackage();
-      expect(outcome, isA<KeyPackageMaintenanceFailed>());
-
-      final captured = relay.capturedKpSecret;
-      expect(captured, isNotNull);
-      expect(captured!.every((b) => b == 0), isTrue);
     });
   });
 
@@ -405,7 +380,7 @@ void main() {
         identitySecretBytes: () async => [1, 2, 3],
       );
 
-      final result = await service.maintainRelayList(foreground: true);
+      final result = await service.maintainRelayList(inFront: () => true);
 
       expect(relay.relayListCalls, 1);
       expect(result.inbox.action, RelayListMaintenanceAction.republished);
@@ -419,11 +394,50 @@ void main() {
         identitySecretBytes: () async => [1, 2, 3],
       );
 
-      await service.maintainRelayList(foreground: true);
-      await service.maintainRelayList(foreground: false);
+      await service.maintainRelayList(inFront: () => true);
+      await service.maintainRelayList(inFront: () => false);
 
       expect(relay.relayListClaims, [true, false]);
     });
+
+    test(
+      'a background read is asked at the call, after everything the call '
+      'waits for, and its answer handed on; without one nothing is',
+      () async {
+        final relay = _RecordingRelay();
+        final order = <String>[];
+        final service = MaintenanceService(
+          relayService: relay,
+          circleManagerFactory: () async {
+            order.add('session');
+            return _FakeCircleManager();
+          },
+          identitySecretBytes: () async {
+            order.add('secret');
+            return [1, 2, 3];
+          },
+        );
+        final sends = BackgroundSendsFfi(
+          permitted: true,
+          epoch: BigInt.from(7),
+          windowMs: BigInt.from(900),
+        );
+        for (final answer in [sends, null]) {
+          await service.maintainRelayList(
+            inFront: () => false,
+            background: () async {
+              order.add('read');
+              return answer;
+            },
+          );
+        }
+        await service.maintainRelayList(inFront: () => true);
+
+        expect(relay.relayListSends, [sends, null, null]);
+        expect(order.take(3), ['session', 'secret', 'read']);
+        expect(relay.relayListCalls, 3, reason: 'the core decides, not this');
+      },
+    );
 
     test('scrubs the secret buffer after the call', () async {
       final relay = _RecordingRelay();
@@ -433,34 +447,36 @@ void main() {
         identitySecretBytes: () async => [4, 5, 6],
       );
 
-      await service.maintainRelayList(foreground: false);
+      await service.maintainRelayList(inFront: () => false);
 
       final captured = relay.capturedRelayListSecret;
       expect(captured, isNotNull);
       expect(captured!.every((b) => b == 0), isTrue);
     });
 
-    test('a dependency that throws reads as failed, never as current',
-        () async {
-      // The `.empty()` this replaced answered `alreadyCurrent` here, so a
-      // tick that never ran was indistinguishable from a healthy one and the
-      // scheduler slept a full 30 minutes on it.
-      final relay = _RecordingRelay();
-      final service = MaintenanceService(
-        relayService: relay,
-        circleManagerFactory: () async => throw StateError('boom'),
-        identitySecretBytes: () async => [1],
-      );
+    test(
+      'a dependency that throws reads as failed, never as current',
+      () async {
+        // The `.empty()` this replaced answered `alreadyCurrent` here, so a
+        // tick that never ran was indistinguishable from a healthy one and the
+        // scheduler slept a full 30 minutes on it.
+        final relay = _RecordingRelay();
+        final service = MaintenanceService(
+          relayService: relay,
+          circleManagerFactory: () async => throw StateError('boom'),
+          identitySecretBytes: () async => [1],
+        );
 
-      final result = await service.maintainRelayList(foreground: false);
+        final result = await service.maintainRelayList(inFront: () => false);
 
-      expect(relay.relayListCalls, 0);
-      for (final category in [result.inbox, result.keyPackage]) {
-        expect(category.action, RelayListMaintenanceAction.failed);
-        expect(category.ownConfirmed, isFalse);
-      }
-      expect(result.needsPromptRetry, isTrue);
-    });
+        expect(relay.relayListCalls, 0);
+        for (final category in [result.inbox, result.keyPackage]) {
+          expect(category.action, RelayListMaintenanceAction.failed);
+          expect(category.ownConfirmed, isFalse);
+        }
+        expect(result.needsPromptRetry, isTrue);
+      },
+    );
   });
 
   group('MaintenanceService.maintainSubscriptionHealth', () {
@@ -514,62 +530,63 @@ void main() {
   });
 
   group('MaintenanceService.carryOnLeaves', () {
-    test("hands the driver the caller's lifecycle read, and none for a burst",
-        () async {
-      final driver = FakeChangeDriver();
-      final manager = _FakeCircleManager();
-      final service = MaintenanceService(
-        relayService: MockRelayService(),
-        circleManagerFactory: () async => manager,
-        identitySecretBytes: () async => const [],
-        changeDriver: driver,
-      );
+    test(
+      "hands the driver the caller's lifecycle read, and none for a burst",
+      () async {
+        final driver = FakeChangeDriver();
+        final manager = _FakeCircleManager();
+        final service = MaintenanceService(
+          relayService: MockRelayService(),
+          circleManagerFactory: () async => manager,
+          identitySecretBytes: () async => const [],
+          changeDriver: driver,
+        );
 
-      await service.carryOnLeaves(inFront: () => true);
-      await service.carryOnLeaves();
+        await service.carryOnLeaves(inFront: () => true);
+        await service.carryOnLeaves();
 
-      expect(manager.visibleReads, 2);
-      expect(driver.foregrounds, [true, false]);
-    });
+        expect(manager.visibleReads, 2);
+        expect(driver.foregrounds, [true, false]);
+      },
+    );
 
-    test('a manager that cannot be built asks nothing and logs a type alone',
-        () async {
-      final logs = LogCapture.install();
-      addTearDown(logs.restore);
-      final driver = FakeChangeDriver();
-      final service = MaintenanceService(
-        relayService: MockRelayService(),
-        circleManagerFactory: () async =>
-            throw StateError('store at wss://planted.example'),
-        identitySecretBytes: () async => const [],
-        changeDriver: driver,
-      );
+    test(
+      'a manager that cannot be built asks nothing and logs a type alone',
+      () async {
+        final logs = LogCapture.install();
+        addTearDown(logs.restore);
+        final driver = FakeChangeDriver();
+        final service = MaintenanceService(
+          relayService: MockRelayService(),
+          circleManagerFactory: () async =>
+              throw StateError('store at wss://planted.example'),
+          identitySecretBytes: () async => const [],
+          changeDriver: driver,
+        );
 
-      expect((await service.carryOnLeaves(inFront: () => true)).left, isEmpty);
-      expect(driver.calls, isEmpty);
-      logs
-        ..assertContains('[Maintenance] leave carry-on failed')
-        ..assertNoNeedles(['wss://planted.example']);
-    });
+        expect(
+          (await service.carryOnLeaves(inFront: () => true)).left,
+          isEmpty,
+        );
+        expect(driver.calls, isEmpty);
+        logs
+          ..assertContains('[Maintenance] leave carry-on failed')
+          ..assertNoNeedles(['wss://planted.example']);
+      },
+    );
   });
 
   group('MaintenanceService.forget', () {
-    test("drops every wait an identity's leaves and drives named", () async {
+    test("drops every wait an identity's leaves named", () async {
       final now = DateTime.utc(2026, 10, 17, 12);
       final driver = FakeChangeDriver()
         ..resumeLeaveOutcomes = {
           '1,1': LeaveOutcomeFfi(
             status: LeaveStatusFfi.proposed,
             retryAfterMs: BigInt.from(60000),
+            changeNewlyAccepted: false,
           ),
-        }
-        ..resumeOutcome = ResumeOutcomeFfi(
-          withdrawn: const [],
-          requeued: const [],
-          replayed: const [],
-          retryAfterMs: BigInt.from(60000),
-          errored: false,
-        );
+        };
       final service = MaintenanceService(
         relayService: MockRelayService(),
         circleManagerFactory: () async => _FakeCircleManager(),
@@ -579,77 +596,64 @@ void main() {
       );
       Future<void> wake() async {
         await service.carryOnLeaves(inFront: () => true);
-        await service.resumeDrive(foreground: true);
       }
 
       await wake();
       await wake();
-      expect(
-        driver.calls,
-        ['resumeLeave', 'resume'],
-        reason: 'premise: both waits hold',
-      );
+      expect(driver.calls, ['resumeLeave'], reason: 'premise: the wait holds');
 
       service.forget();
       await wake();
-      expect(driver.calls, ['resumeLeave', 'resume', 'resumeLeave', 'resume']);
+      expect(driver.calls, ['resumeLeave', 'resumeLeave']);
     });
   });
 
   group('MaintenanceService.forget, racing work in flight', () {
-    test('a leave carry-on or a drive that answers after the forget writes '
-        'no wait back', () async {
-      final now = DateTime.utc(2026, 10, 17, 12);
-      final release = Completer<void>();
-      final driver = FakeChangeDriver()
-        ..hold = release.future
-        ..resumeLeaveOutcomes = {
-          '1,1': LeaveOutcomeFfi(
-            status: LeaveStatusFfi.proposed,
-            retryAfterMs: BigInt.from(60000),
-          ),
-        }
-        ..resumeOutcome = ResumeOutcomeFfi(
-          withdrawn: const [],
-          requeued: const [],
-          replayed: const [],
-          retryAfterMs: BigInt.from(60000),
-          errored: false,
+    test(
+      'a leave carry-on that answers after the forget writes no wait back',
+      () async {
+        final now = DateTime.utc(2026, 10, 17, 12);
+        final release = Completer<void>();
+        final driver = FakeChangeDriver()
+          ..hold = release.future
+          ..resumeLeaveOutcomes = {
+            '1,1': LeaveOutcomeFfi(
+              status: LeaveStatusFfi.proposed,
+              retryAfterMs: BigInt.from(60000),
+              changeNewlyAccepted: false,
+            ),
+          };
+        final service = MaintenanceService(
+          relayService: MockRelayService(),
+          circleManagerFactory: () async => _FakeCircleManager(),
+          identitySecretBytes: () async => const [],
+          changeDriver: driver,
+          clock: () => now,
         );
-      final service = MaintenanceService(
-        relayService: MockRelayService(),
-        circleManagerFactory: () async => _FakeCircleManager(),
-        identitySecretBytes: () async => const [],
-        changeDriver: driver,
-        clock: () => now,
-      );
 
-      final carry = service.carryOnLeaves(inFront: () => true);
-      final drive = service.resumeDrive(foreground: true);
-      await pumpEventQueue();
-      expect(
-        driver.calls,
-        unorderedEquals(['resumeLeave', 'resume']),
-        reason: 'premise: both are in flight',
-      );
-      service.forget();
-      release.complete();
-      await carry;
-      await drive;
+        final carry = service.carryOnLeaves(inFront: () => true);
+        await pumpEventQueue();
+        expect(driver.calls, [
+          'resumeLeave',
+        ], reason: 'premise: it is in flight');
+        service.forget();
+        release.complete();
+        await carry;
 
-      driver.hold = null;
-      await service.carryOnLeaves(inFront: () => true);
-      await service.resumeDrive(foreground: true);
-      expect(
-        driver.calls.skip(2),
-        ['resumeLeave', 'resume'],
-        reason: "the previous identity's waits landed after its forget and "
-            "held back the next identity's first wake",
-      );
-    });
+        driver.hold = null;
+        await service.carryOnLeaves(inFront: () => true);
+        expect(
+          driver.calls.skip(1),
+          ['resumeLeave'],
+          reason:
+              "the previous identity's wait landed after its forget and "
+              "held back the next identity's first wake",
+        );
+      },
+    );
   });
 
-  group('MaintenanceService.reinviteOwed', () {
+  group('MaintenanceService.driveOwed', () {
     MaintenanceService service(
       FakeChangeDriver driver, {
       DateTime Function()? clock,
@@ -663,82 +667,54 @@ void main() {
       onReplayed: onReplayed,
     );
 
-    ResumeOutcomeFfi drive({
-      BigInt? retryAfterMs,
-      bool errored = false,
-      List<LocationMessageResultFfi> replayed = const [],
-    }) => ResumeOutcomeFfi(
-      withdrawn: const [],
-      requeued: const [],
-      replayed: replayed,
-      retryAfterMs: retryAfterMs,
-      errored: errored,
-    );
-
-    test('the stored-record drive honours its own wait and hands its replay '
-        'on', () async {
-      var now = DateTime.utc(2026, 10, 16, 12);
-      final seen = <List<LocationMessageResultFfi>>[];
-      final replay = [
-        LocationMessageResultFfi(
-          kind: LocationMessageResultKindFfi.unrecoverable,
-          mlsGroupId: Uint8List.fromList(const [1]),
-          epoch: BigInt.zero,
-        ),
-      ];
-      final driver = FakeChangeDriver()
-        ..resumeOutcome = drive(
-          retryAfterMs: BigInt.from(30000),
-          replayed: replay,
-        );
-      final maintenance = service(
-        driver,
-        clock: () => now,
-        onReplayed: seen.add,
-      );
-
-      await maintenance.resumeDrive(foreground: true);
-      now = now.add(const Duration(seconds: 29));
-      await maintenance.resumeDrive(foreground: true);
-      now = now.add(const Duration(seconds: 1));
-      await maintenance.resumeDrive(foreground: false);
-
-      expect(driver.calls, ['resume', 'resume']);
-      expect(driver.foregrounds, [true, false], reason: 'handed on untouched');
-      expect(seen, [replay, replay]);
-    });
-
-    test('a failing or errored drive logs no identifier', () async {
-      final logs = LogCapture.install();
-      addTearDown(logs.restore);
-      final driver = FakeChangeDriver()
-        ..resumeOutcome = drive(errored: true);
-      await service(driver).resumeDrive(foreground: true);
-      driver.throws = StateError('circle 0xdeadbeefcafe at wss://private.x');
-      await service(driver).resumeDrive(foreground: true);
-
-      logs
-        ..assertContains('drive ended on an error')
-        ..assertContains('drive failed')
-        ..assertNoNeedles(['deadbeefcafe', 'wss://private.x']);
-    });
-
-    test("the drive's wait does not hold MDK's re-invite lookups back",
-        () async {
+    test("the drive's wait does not hold MDK's own schedule back", () async {
       // Before: the next tick inside the drive's named wait asked nothing,
       // pushing MDK's own pacing (5 s, 30 s, 2 min…) out to that wait. The
       // lookups and the records keep their own schedules in Rust, so a tick
       // re-asks nothing that is not due.
       var now = DateTime.utc(2026, 10, 16, 12);
       final driver = FakeChangeDriver()
-        ..reinviteDrive = drive(retryAfterMs: BigInt.from(3600000));
+        ..resumeOutcome = driveOutcome(retryAfterMs: BigInt.from(3600000));
       final maintenance = service(driver, clock: () => now);
 
-      await maintenance.reinviteOwed(foreground: true);
+      await maintenance.driveOwed(inFront: () => true);
       now = now.add(const Duration(minutes: 15));
-      await maintenance.reinviteOwed(foreground: true);
+      await maintenance.driveOwed(inFront: () => true);
 
-      expect(driver.calls, ['reinvite', 'reinvite']);
+      expect(driver.calls, ['resume', 'resume']);
+      expect(driver.foregrounds, [true, true]);
+      expect(driver.backgrounds, [null, null]);
+    });
+
+    test('a user who leaves before the drive is made: it carries the word '
+        'read then, as a tick of the lists does', () async {
+      final driver = FakeChangeDriver();
+      final relay = _RecordingRelay();
+      final sends = BackgroundSendsFfi(
+        permitted: true,
+        epoch: BigInt.from(7),
+        windowMs: BigInt.from(900),
+      );
+      var inFront = true;
+      final maintenance = MaintenanceService(
+        relayService: relay,
+        circleManagerFactory: () async {
+          inFront = false;
+          return _FakeCircleManager();
+        },
+        identitySecretBytes: () async => [1, 2, 3],
+        changeDriver: driver,
+        background: () async => sends,
+      );
+
+      await maintenance.driveOwed(inFront: () => inFront);
+      inFront = true;
+      await maintenance.maintainRelayList(inFront: () => inFront);
+
+      expect(driver.foregrounds, [false]);
+      expect(driver.backgrounds, [sends]);
+      expect(relay.relayListClaims, [false]);
+      expect(relay.relayListSends, [sends]);
     });
 
     test("the drive's replay is handed on for conversion, and an errored "
@@ -754,53 +730,106 @@ void main() {
       ];
       final seen = <List<LocationMessageResultFfi>>[];
       final driver = FakeChangeDriver()
-        ..reinviteDrive = drive(errored: true, replayed: replay);
+        ..resumeOutcome = driveOutcome(errored: true, replayed: replay);
 
-      await service(driver, onReplayed: seen.add).reinviteOwed(
-        foreground: true,
-      );
+      await service(
+        driver,
+        onReplayed: seen.add,
+      ).driveOwed(inFront: () => true);
 
       expect(seen, [replay]);
       logs
-        ..assertContains('re-invite drive ended on an error')
+        ..assertContains('[Maintenance] drive ended on an error')
         ..assertNoNeedles(['deadbeef']);
     });
 
     test('away from the foreground, the driver is not asked at all', () async {
       final driver = FakeChangeDriver();
 
-      expect(await service(driver).reinviteOwed(foreground: false), isEmpty);
+      expect(await service(driver).driveOwed(inFront: () => false), isNull);
       expect(driver.calls, isEmpty, reason: 'a relay asked for nothing due');
     });
 
-    test('in the foreground, each result is classified by variant', () async {
+    test('hands on every leave it ended and when it is next worth driving, '
+        'zero kept apart from nothing scheduled', () async {
       final driver = FakeChangeDriver()
-        ..reinvites = [
-          for (final result in [
-            ReinviteResultFfi.reissuedAwaitingRelays,
-            ReinviteResultFfi.notDue,
-            ReinviteResultFfi.gaveUp,
-          ])
-            ReinviteFfi(mlsGroupId: Uint8List(1), result: result),
-        ];
+        ..resumeOutcome = driveOutcome(
+          left: [
+            LeftCircleFfi(
+              mlsGroupId: Uint8List.fromList(const [1]),
+              nostrGroupId: Uint8List.fromList(const [10]),
+            ),
+            LeftCircleFfi(
+              mlsGroupId: Uint8List.fromList(const [2]),
+              nostrGroupId: Uint8List.fromList(const [20]),
+            ),
+          ],
+          maintenanceAfterMs: BigInt.from(300000),
+        );
 
-      expect(await service(driver).reinviteOwed(foreground: true), [
-        ReinviteDelivery.awaitingRelays,
-        ReinviteDelivery.stillOwed,
-        ReinviteDelivery.needsReinvite,
+      final owed = (await service(driver).driveOwed(inFront: () => true))!;
+      expect(owed.left.map((l) => l.mlsGroupId), [
+        [1],
+        [2],
       ]);
-      expect(driver.foregrounds, [true]);
+      expect(owed.left.map((l) => l.nostrGroupId), [
+        [10],
+        [20],
+      ]);
+      expect(owed.maintenanceAfter, const Duration(minutes: 5));
+
+      driver.resumeOutcome = driveOutcome(maintenanceAfterMs: BigInt.zero);
+      final due = (await service(driver).driveOwed(inFront: () => true))!;
+      expect(due.maintenanceAfter, Duration.zero);
+
+      driver.resumeOutcome = driveOutcome();
+      final nothing = (await service(driver).driveOwed(inFront: () => true))!;
+      expect(nothing.maintenanceAfter, isNull);
     });
 
-    test('a failing driver answers none and logs no identifier', () async {
+    test('says which kinds of re-invite it made and never how many', () async {
+      final logs = LogCapture.install();
+      addTearDown(logs.restore);
+      final driver = FakeChangeDriver()
+        ..resumeOutcome = driveOutcome(
+          reinvites: [
+            for (final result in [
+              ReinviteResultFfi.gaveUp,
+              ReinviteResultFfi.notDue,
+              ReinviteResultFfi.noInbox,
+            ])
+              ReinviteFfi(
+                mlsGroupId: Uint8List.fromList(const [0xde, 0xad]),
+                result: result,
+              ),
+          ],
+        );
+
+      await service(driver).driveOwed(inFront: () => true);
+
+      expect(
+        logs.lines.where((l) => l!.contains('re-invite')),
+        unorderedEquals([
+          for (final d in [
+            ReinviteDelivery.needsReinvite,
+            ReinviteDelivery.stillOwed,
+          ])
+            contains('[Maintenance] re-invite: $d'),
+        ]),
+        reason: 'two still owed are one kind, so one line',
+      );
+      logs.assertNoNeedles(['dead']);
+    });
+
+    test('a failing driver answers nothing and logs no identifier', () async {
       final logs = LogCapture.install();
       addTearDown(logs.restore);
       final driver = FakeChangeDriver()
         ..throws = StateError('circle 0xdeadbeefcafe relay wss://private.x');
 
-      expect(await service(driver).reinviteOwed(foreground: true), isEmpty);
+      expect(await service(driver).driveOwed(inFront: () => true), isNull);
       logs
-        ..assertContains('re-invite failed')
+        ..assertContains('[Maintenance] drive failed')
         ..assertNoNeedles(['deadbeefcafe', 'wss://private.x']);
     });
   });

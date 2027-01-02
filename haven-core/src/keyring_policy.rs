@@ -25,7 +25,7 @@
 //!
 //! Delete-then-add has a window in which the key exists in neither its original
 //! nor its migrated form. For the MLS DB key that window is catastrophic — a
-//! process kill there would orphan the encrypted MLS state. [`migrate_once`]
+//! process kill there would orphan the encrypted MLS state. `migrate_once`
 //! therefore stages a **backup** copy of the key (under a sibling id, with the
 //! same access policy) *before* deleting the original, and recovers from a
 //! stranded backup on the next launch. At every instant at least one of the
@@ -36,7 +36,7 @@
 //! # Testability
 //!
 //! The iOS-only modifier (`access-policy`) is rejected by the in-memory mock
-//! store used by tests, so [`migrate_once`] is parameterized by a `rebuild`
+//! store used by tests, so `migrate_once` is parameterized by a `rebuild`
 //! closure: production iOS passes a closure that attaches the modifier; tests
 //! pass a plain [`keyring_core::Entry::new`] closure. The public entry point
 //! [`ensure_db_key_after_first_unlock`] is a no-op on every non-iOS target, so
@@ -47,23 +47,23 @@
 //! on staging failure, restore-after-failed-recreate, recovery from a stranded
 //! backup). The actual accessibility change is verified on-device.
 
-// The migration helpers below are referenced only by the iOS code path and the
-// unit tests; a plain non-iOS lib build (the default `cargo clippy` target)
-// compiles neither, so they are dead there.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
-mod migration {
-    /// Suffix for the per-key "migration completed" marker entry.
-    ///
-    /// The marker is created through the same `rebuild` closure as the migrated
-    /// key, so on iOS it is *also* stored `AfterFirstUnlock` and is therefore
-    /// readable while the device is locked. A simple boolean would be unreadable
-    /// while locked and would cause the migration to re-run on every locked
-    /// launch.
-    pub(super) const MARKER_SUFFIX: &str = ".afu.v1";
+/// Suffix for the per-key "migration completed" marker entry.
+///
+/// The marker is created through the same `rebuild` closure as the migrated
+/// key, so on iOS it is *also* stored `AfterFirstUnlock` and is therefore
+/// readable while the device is locked. A simple boolean would be unreadable
+/// while locked and would cause the migration to re-run on every locked
+/// launch.
+const MARKER_SUFFIX: &str = ".afu.v1";
 
-    /// Suffix for the transient backup entry used to make the delete-then-add
-    /// window crash-safe (see the module-level "Crash safety" note).
-    pub(super) const BACKUP_SUFFIX: &str = ".afu.bak";
+/// Suffix for the transient backup entry used to make the delete-then-add
+/// window crash-safe (see the module-level "Crash safety" note).
+const BACKUP_SUFFIX: &str = ".afu.bak";
+
+/// The migration, which only the iOS entry point and the unit tests run.
+#[cfg(any(target_os = "ios", test))]
+mod migration {
+    use super::{BACKUP_SUFFIX, MARKER_SUFFIX};
 
     type RebuildResult = keyring_core::Result<keyring_core::Entry>;
 
@@ -442,8 +442,8 @@ mod migration {
 #[must_use]
 pub fn access_policy_companions(key_id: &str) -> [String; 2] {
     [
-        format!("{key_id}{}", migration::MARKER_SUFFIX),
-        format!("{key_id}{}", migration::BACKUP_SUFFIX),
+        format!("{key_id}{MARKER_SUFFIX}"),
+        format!("{key_id}{BACKUP_SUFFIX}"),
     ]
 }
 
@@ -453,7 +453,7 @@ pub fn access_policy_companions(key_id: &str) -> [String; 2] {
 /// `WhenUnlocked`) to `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so the
 /// `SQLCipher` database can be opened during a locked-device background wake. The
 /// migration is idempotent and crash-safe — it never loses the key (see
-/// [`migration::migrate_once`]).
+/// `migration::migrate_once`).
 ///
 /// On every non-iOS target this is a no-op that returns `Ok(())`, leaving
 /// Android/macOS/Linux/Windows keyring behavior unchanged.

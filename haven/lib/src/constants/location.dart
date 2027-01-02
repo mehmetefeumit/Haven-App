@@ -150,7 +150,7 @@
 /// shortening the request interval on every device, GNSS duty cycle included.
 ///
 /// **The iOS background burst spends the same margin, and this file used to be
-/// silent about it.** A burst's HEAD — `openBackgroundBurst`
+/// silent about it.** A burst's HEAD — `openBackgroundBurstWithin`
 /// (`kBurstConnectBudget`, 5 s) + `waitBacklogSettled` (`kBurstBacklogBudget`,
 /// 5 s) + `openBurstPublishWindow` (up to `kOneShotLocationTimeout`, 30 s) —
 /// sits between the tick and the burst's first publish, and it VARIES between
@@ -175,10 +175,9 @@
 /// gap from the previous publish's START, so its span is `Σ max(gap_i, dur_i)`;
 /// the background pass awaits the gap AFTER the previous publish returns, so
 /// its span is `Σ (dur_i + gap_i+1)` — strictly additive. One publish is priced
-/// at its anonymous send's 10 s (`kBurstPublishBudget` adds the 22 s
-/// authenticated resend only a relay that answers `auth-required:` draws, which
-/// no vetted location relay does). At `kMaxCirclesPerAccount` — the largest
-/// burst a bounded roster can produce — the realized span therefore reaches
+/// at 10 s, its connect and its answer (`kBurstPublishBudget`). At
+/// `kMaxCirclesPerAccount` — the largest burst a bounded roster can produce —
+/// the realized span therefore reaches
 /// ≈90 s (foreground shape) or ≈120 s (background), and ≈100 s / ≈130 s at the
 /// burst cap one circle further, against the 30 s `kPublishStaggerMaxSpread`
 /// the SCHEDULE promises. Unlike the two head terms above it lands TWICE: once
@@ -422,6 +421,11 @@ const String kBackgroundSharingKey = 'haven.background_sharing';
 /// (milliseconds since epoch). Used for cross-isolate coordination so
 /// the foreground overlap guard seeds correctly on resume.
 const String kBackgroundLastPublishMsKey = 'haven.background_last_publish_ms';
+
+/// SharedPreferences key of the word a background isolate leaves the app that
+/// a relay took a change (`ChangeTakenMark`): present and `true`, or absent.
+/// It holds no circle, time or count.
+const String kChangeTakenKey = 'haven.change_taken';
 
 /// SharedPreferences key signalling that the background isolate is idle
 /// (no in-flight publish cycle). Written by the background task handler
@@ -735,7 +739,7 @@ const String kBatteryOptimizationDeniedKey =
 
 /// Clock disagreement past which every location sent across it is lost.
 ///
-/// The relay pool (`nostr-relay-pool`) drops an event whose NIP-40 expiration
+/// The relay pool (`nostr-sdk`) drops an event whose NIP-40 expiration
 /// is behind the receiving device's own clock, on receipt and with no grace,
 /// and the expiration is `created_at + LOCATION_MESSAGE_RETENTION_SECS`
 /// (228 s) by the sender's clock. At this disagreement a location's residency

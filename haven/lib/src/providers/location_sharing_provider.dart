@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:haven/src/constants/feature_flags.dart';
 import 'package:haven/src/constants/location.dart';
+import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/live_sync_provider.dart';
@@ -17,6 +18,7 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
+import 'package:haven/src/services/mls_session_handover.dart' show appIsVisible;
 import 'package:haven/src/services/profile_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/utils/log_alias.dart';
@@ -268,6 +270,7 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
   final service = ref.read(locationSharingServiceProvider);
   final circleService = ref.read(circleServiceProvider);
   final locationService = ref.read(locationServiceProvider);
+  final gate = ref.read(backgroundSendsGateProvider);
 
   try {
     final position = await locationService.getCurrentLocation();
@@ -307,12 +310,22 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
       if (gaps[i] > Duration.zero) {
         await Future<void>.delayed(gaps[i]);
       }
+      // The latch's token before the check, so an end of the background's
+      // sends landing after it stops this one.
+      final sendsEpoch = await gate.readEpoch();
       if (superseded) {
         debugPrint(
           '[LocationPublish] Burst superseded — stopping after '
           '${magnitudeBucket(published)}/${magnitudeBucket(order.length)} '
           'circle(s)',
         );
+        break;
+      }
+      // Off screen, only under the choice that lets this device
+      // share there, read after the token.
+      if (!appIsVisible() &&
+          (sendsEpoch == null || !ref.read(backgroundSharingProvider))) {
+        debugPrint('[LocationPublish] left behind — stopping');
         break;
       }
       final circle = order[i];
@@ -326,6 +339,7 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
           nostrGroupId: circle.nostrGroupId,
           latitude: position.latitude,
           longitude: position.longitude,
+          sendsEpoch: sendsEpoch,
         );
         // Switched, not cast: a variant added later must be a COMPILE error
         // here, not a runtime one on the publish path.
@@ -339,7 +353,8 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
             // NOT counted as published: `published` is what this burst
             // reports as delivered, and a held send delivered nothing.
             continue;
-          case LocationPublishInFlight():
+          case LocationPublishStopped():
+            // Ended with the background's sends: no fault, nothing to retry.
             continue;
           case LocationPublishSent(acked: final a):
             acked = a;
@@ -383,10 +398,7 @@ void _recordPublishOutcome(Ref ref, Circle circle, {required bool acked}) {
   try {
     ref
         .read(sharingHealthProvider.notifier)
-        .recordPublishOutcome(
-          sharingCircleKey(circle),
-          acked: acked,
-        );
+        .recordPublishOutcome(sharingCircleKey(circle), acked: acked);
   } on Object catch (e) {
     debugPrint('[LocationPublish] health record failed: ${e.runtimeType}');
   }

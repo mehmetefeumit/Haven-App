@@ -52,10 +52,12 @@ pub const ROTATION_MIN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 ///
 /// # What this window actually is: a cheap liveness filter
 ///
-/// It is anchored to "when did we last hear ANYTHING authenticated from this
-/// circle", not to any proposal, so it cannot be described as a delivery-skew
-/// bound on a specific message: a proposal that never reached this device is
-/// closed by nothing in this half, however long the window is. What it buys is
+/// It is anchored to "when did another member's message, or a commit that
+/// lost branch selection, last arrive for this circle"
+/// (`CircleManager::note_inbound_group_events`), not to any proposal, so it
+/// cannot be described as a delivery-skew bound on a specific message: a
+/// proposal that never reached this device is closed by nothing in this half,
+/// however long the window is. What it buys is
 /// cheaper and honest — it keeps the repair off a circle that is visibly busy
 /// right now, which is when a concurrent commit is most likely and when the
 /// user is least likely to need a repair at all.
@@ -90,7 +92,7 @@ pub const ROTATION_MIN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 /// Sizing it like a cadence (a peer's worst-case inter-publish gap) would make
 /// the repair unreachable on exactly the circles it exists to fix: a peer whose
 /// messages this device can no longer decrypt is still publishing every
-/// [`MIN_UPDATE_INTERVAL_SECS`]-or-so seconds, so a window at or above that
+/// `MIN_UPDATE_INTERVAL_SECS`-or-so seconds, so a window at or above that
 /// floor is re-armed before it can ever expire. The gate would then be
 /// permanently CLOSED — the mirror image of the defect where it is permanently
 /// open. `quiescence_window_cannot_be_held_shut_by_a_live_peer` pins the
@@ -98,7 +100,7 @@ pub const ROTATION_MIN_INTERVAL_SECS: u64 = 24 * 60 * 60;
 ///
 /// # The window is per-CIRCLE, but the traffic is per-PEER
 ///
-/// The stamp advances on any peer's authenticated event, and Haven publishes
+/// The stamp advances on any other member's message, and Haven publishes
 /// each circle on an INDEPENDENT jittered schedule per member (the
 /// decorrelation from `location/ttl.rs`). So the probability that a circle is
 /// quiet for `ROTATION_QUIESCENCE_SECS` falls off with the number of live peers:
@@ -159,9 +161,9 @@ pub struct RotationInputs {
     /// Whether the engine holds this group `unrecoverable`.
     ///
     /// The one non-`Stable` state the decision itself weighs; the transient
-    /// ones (`PendingPublish` / `Merging` / `Recovering`) are refused by the
-    /// send, read through MDK's `epoch_state` getter under the send's own lock
-    /// (`SessionManager::repair_self_update_staging`). See
+    /// ones (`PendingPublish` / `Merging` / `Recovering`) defer the repair, as
+    /// anything that holds the circle's sends does
+    /// (`CircleManager::repair_epoch_rotation`). See
     /// `docs/EPOCH_ROTATION_REPAIR_PLAN.md` §4 gate 2 and §6.
     pub group_is_unrecoverable: bool,
     /// Unix seconds of the last epoch change observed for this circle, or
@@ -169,8 +171,9 @@ pub struct RotationInputs {
     pub last_epoch_change_at: Option<u64>,
     /// Unix seconds of the last CONFIRMED repair rotation of this circle.
     pub last_rotation_at: Option<u64>,
-    /// Unix seconds of the last MLS-AUTHENTICATED inbound group event for this
-    /// circle (`CircleStorage::note_inbound_group_event`). Never a 445 the
+    /// Unix seconds of the last message of another member, or commit that lost
+    /// branch selection, the engine handed on for this circle
+    /// (`CircleStorage::note_inbound_group_event`). Never a 445 the
     /// pre-auth screen rejected or the engine failed on — both are mintable by
     /// any observer of the circle's public `#h`, and either would hand that
     /// observer a way to hold this gate shut.

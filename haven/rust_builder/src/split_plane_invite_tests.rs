@@ -3,8 +3,7 @@
 //! serves them only to a client that authenticates — as `relay.damus.io` does
 //! under strfry's default `restrictedReadKinds`. The invitee's own inbox reads
 //! answer that relay's NIP-42 challenge with the identity key (owner-directed
-//! 2026-11-16); no relay here refuses a write, so nothing else Haven sends
-//! does.
+//! 2026-11-16), and nothing else Haven sends ever does.
 //!
 //! The invitee's lists go in through the user path and out through the
 //! product's relay-list and `KeyPackage` maintenance; the inviter finds them
@@ -22,20 +21,20 @@
 //! or a key (Security Rule 15).
 
 use super::maintenance_real_ffi_tests::{
-    fetch_by_kind, install_test_seams, secret_bytes, DataDir, FrontedRelay, UNANSWERING_SEED,
+    copy_to_every, fetch_by_kind, install_test_seams, secret_bytes, tracked_row, DataDir,
+    FrontedRelay, UNANSWERING_SEED,
 };
 use super::{
-    AcceptFailureFfi, BacklogOutcomeFfi, CircleCreationOutcomeFfi, CircleManagerFfi, InboxReadFfi,
-    InvitationFfi, KpMaintenanceActionFfi, LiveSyncFfi, MemberKeyPackageFfi,
+    AcceptFailureFfi, BacklogOutcomeFfi, CircleCreationOutcomeFfi, CircleManagerFfi, GroupId,
+    InboxReadFfi, InvitationFfi, KpMaintenanceActionFfi, LiveSyncFfi, MemberKeyPackageFfi,
     MemberLookupVerdictFfi, PublishStatusFfi, RelayGiftWrapFetchFfi, RelayListActionFfi,
     RelayManagerFfi, RelayTypeFfi,
 };
-use haven_core::nostr::mls::KEY_PACKAGE_REPLACEMENT_GRACE_SECS;
+use haven_core::nostr::mls::types::GroupIdExt as _;
 use haven_core::relay::live_sync::{LiveEvents, LiveSyncEvent};
-use haven_core::relay::maintenance::{read_kp_lifetime, TrackedKpLifetime};
 use haven_core::relay::recording_front::{RecordedFrame, RecordingFront};
-use nostr::{Keys, Kind};
-use std::sync::atomic::Ordering;
+use haven_core::relay::runtime_transport::DriveMode;
+use nostr::prelude::{Keys, Kind};
 use std::time::Duration;
 
 /// The longest a product outcome or a frame may take, unscaled.
@@ -213,7 +212,7 @@ async fn invitee(world: &World, tag: &str, inbox: &[&str], key_packages: &[&str]
         "the relay-list tick",
         world
             .relays
-            .maintain_relay_list(&bob.circle, bob.secret(), true),
+            .maintain_relay_list(&bob.circle, bob.secret(), true, None),
     )
     .await
     .expect("the relay-list tick runs");
@@ -226,11 +225,11 @@ async fn invitee(world: &World, tag: &str, inbox: &[&str], key_packages: &[&str]
     );
     let kp = within(
         "the KeyPackage tick",
-        world.relays.maintain_key_package(&bob.circle, bob.secret()),
+        world.relays.maintain_key_package(&bob.circle, true),
     )
     .await
     .expect("the KeyPackage tick runs");
-    assert_eq!(kp.action, KpMaintenanceActionFfi::RepublishedFreshD);
+    assert_eq!(kp.action, KpMaintenanceActionFfi::RepublishedStableD);
     assert!(
         usize::try_from(kp.relays_healed).is_ok_and(|healed| healed == key_packages.len()),
         "every KeyPackage relay acknowledged the invitee's package",
@@ -258,7 +257,7 @@ async fn invitee(world: &World, tag: &str, inbox: &[&str], key_packages: &[&str]
 
 /// The relays a published list names, in order: its `relay` tags for a 10050,
 /// its `r` tags for a 10002.
-fn listed_relays(list: &nostr::Event) -> Vec<String> {
+fn listed_relays(list: &nostr::prelude::Event) -> Vec<String> {
     let name = if list.kind == Kind::RelayList {
         "r"
     } else {
@@ -326,7 +325,6 @@ async fn create(
         "the create",
         world.relays.create_circle_driven(
             &alice.circle,
-            alice.secret(),
             members,
             name.to_owned(),
             None,
@@ -342,6 +340,77 @@ async fn create(
         "the circle was created",
     );
     created
+}
+
+/// What the product did by itself with `bob`'s Welcome to `group`: its record
+/// counts every relay of `inbox` as one to send it to, and an inbox relay holds
+/// it by the product's own send. Read before the test sends it anywhere.
+async fn assert_the_product_sent_it(
+    alice: &Account,
+    group: &[u8],
+    bob: &Account,
+    inbox: &[&FrontedRelay],
+) {
+    let host = alice.circle.inner.host();
+    let mut rx = host.receive(DriveMode::FinishOnly).await.expect("a hold");
+    let id = GroupId::from_slice(group);
+    let invites = rx
+        .local(None, |rt| rt.welcome_delivery_outcomes(Some(&id), None))
+        .expect("the Welcome records are read");
+    drop(rx);
+    let bob = bob.keys.public_key();
+    let [record] = <[_; 1]>::try_from(
+        invites
+            .into_iter()
+            .flatten()
+            .map(|welcome| welcome.record)
+            .filter(|record| record.recipient.as_slice() == bob.as_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| panic!("one Welcome is recorded for the invitee"));
+    // Compared, never rendered: a failure must not print a count.
+    assert!(
+        usize::try_from(record.relays.total).is_ok_and(|held| held == inbox.len()),
+        "the Welcome's record does not hold every inbox relay of the invitee",
+    );
+    let welcome = hex::encode(record.welcome_id.as_slice());
+    assert!(
+        record.relays.accepted >= 1
+            && inbox
+                .iter()
+                .any(|relay| published_wraps(&relay.front, &bob.to_hex()).contains(&welcome)),
+        "no inbox relay was sent the Welcome and took it",
+    );
+}
+
+/// Puts the Welcomes sent to `bob` on every relay of `inbox`, once the product
+/// is shown to have sent the one to `group` itself. MDK stops waiting at the
+/// first acknowledgement and asks the others in a later pass, spaced on its own
+/// clock: which relay a send reached is chance, and this stands in for that
+/// later pass, byte for byte. That the pass itself delivers is not shown here.
+async fn on_every_inbox_relay(
+    alice: &Account,
+    group: &[u8],
+    bob: &Account,
+    inbox: &[&FrontedRelay],
+) {
+    assert_the_product_sent_it(alice, group, bob, inbox).await;
+    let urls: Vec<&str> = inbox.iter().map(|relay| relay.front.url()).collect();
+    let mut sent = 0;
+    for welcome in inbox
+        .iter()
+        .flat_map(|relay| wraps_for(&relay.front, &bob.hex()))
+    {
+        let welcome: nostr::prelude::Event =
+            serde_json::from_value(welcome).expect("a gift wrap is an event");
+        within(
+            "the copy to every inbox relay",
+            copy_to_every(&welcome, &urls),
+        )
+        .await;
+        sent += 1;
+    }
+    assert!(sent > 0, "premise: an inbox relay was sent the Welcome");
 }
 
 fn json(frame: &RecordedFrame) -> Option<serde_json::Value> {
@@ -366,8 +435,8 @@ fn inbox_req(frame: &RecordedFrame, pubkey: &str) -> Option<Option<u64>> {
     })
 }
 
-/// The ids of the gift wraps for `pubkey` a client published here.
-fn published_wraps(front: &RecordingFront, pubkey: &str) -> Vec<String> {
+/// The gift wraps for `pubkey` this front's relay was sent, oldest first.
+fn wraps_for(front: &RecordingFront, pubkey: &str) -> Vec<serde_json::Value> {
     front
         .frames()
         .iter()
@@ -379,8 +448,20 @@ fn published_wraps(front: &RecordingFront, pubkey: &str) -> Vec<String> {
                     .any(|tag| tag[0] == "p" && tag[1].as_str() == Some(pubkey))
             })
         })
-        .filter_map(|frame| frame[1]["id"].as_str().map(str::to_owned))
+        .map(|mut frame| frame[1].take())
         .collect()
+}
+
+/// Their ids, each once.
+fn published_wraps(front: &RecordingFront, pubkey: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for wrap in wraps_for(front, pubkey) {
+        let id = wrap["id"].as_str().expect("an id");
+        if !ids.iter().any(|seen| seen == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
 }
 
 /// How many of `pubkey`'s gift-wrap reads this gating front refused with an
@@ -404,14 +485,11 @@ async fn await_refused_reads(front: &RecordingFront, pubkey: &str, n: usize) {
     .await;
 }
 
-/// Haven answers a relay's challenge only on an identity connection
+/// Haven answers a relay's challenge only for an own inbox read
 /// (owner-directed 2026-11-16): every connection that sent an `AUTH` sent
-/// nothing but valid answers under one key and either `CLOSE`s and `REQ`s for
-/// that key's gift wraps — an own inbox read — or one write-only resend
-/// (D1b/D1c): one signed kind-1059 or kind-445 event, the bytes another
-/// connection of the same relay sent first, once to draw the challenge and
-/// once after the answer, and no `REQ`. So neither the publish client nor a
-/// group plane ever authenticated.
+/// nothing but valid answers under one key and `CLOSE`s and `REQ`s for that
+/// key's gift wraps. So no send, no publish client and no group plane ever
+/// authenticated.
 fn assert_only_identity_connections_authenticated(world: &World) {
     for front in world.fronts() {
         let frames = front.frames();
@@ -427,7 +505,7 @@ fn assert_only_identity_connections_authenticated(world: &World) {
                 .filter_map(|frame| json(frame))
                 .filter(|frame| frame[0] == "AUTH")
                 .map(|frame| {
-                    let answer: nostr::Event = nostr::JsonUtil::from_json(frame[1].to_string())
+                    let answer = nostr::prelude::Event::from_json(frame[1].to_string())
                         .expect("an answer to a challenge is an event");
                     assert!(answer.verify().is_ok(), "an answer to a challenge verifies");
                     answer.pubkey.to_hex()
@@ -435,9 +513,6 @@ fn assert_only_identity_connections_authenticated(world: &World) {
                 .collect();
             let [signer] = <[_; 1]>::try_from(signers.into_iter().collect::<Vec<_>>())
                 .unwrap_or_else(|_| panic!("one connection answers under one key"));
-            if is_a_write_only_resend(&frames, conn, &on) {
-                continue;
-            }
             for frame in on {
                 let verb = json(frame).and_then(|frame| frame[0].as_str().map(str::to_owned));
                 assert!(
@@ -451,45 +526,6 @@ fn assert_only_identity_connections_authenticated(world: &World) {
     }
 }
 
-/// Whether connection `conn`'s frames `on` are one write-only authenticated
-/// resend: `EVENT`, `AUTH`, `EVENT` — or `AUTH`, `EVENT` for a relay that
-/// challenges on connect — every `EVENT` the same verified kind-1059 or
-/// kind-445 event, which another connection of the same relay, one that
-/// answered no challenge, sent before it.
-fn is_a_write_only_resend(frames: &[RecordedFrame], conn: usize, on: &[&RecordedFrame]) -> bool {
-    let parsed: Vec<serde_json::Value> = on.iter().filter_map(|frame| json(frame)).collect();
-    let verbs: Vec<&str> = parsed
-        .iter()
-        .filter_map(|frame| frame[0].as_str())
-        .collect();
-    if verbs != ["EVENT", "AUTH", "EVENT"] && verbs != ["AUTH", "EVENT"] {
-        return false;
-    }
-    let sent: Vec<nostr::Event> = parsed
-        .iter()
-        .filter(|frame| frame[0] == "EVENT")
-        .filter_map(|frame| nostr::JsonUtil::from_json(frame[1].to_string()).ok())
-        .collect();
-    let Some(first) = sent.first() else {
-        return false;
-    };
-    let answering: std::collections::BTreeSet<usize> = frames
-        .iter()
-        .filter(|frame| json(frame).is_some_and(|frame| frame[0] == "AUTH"))
-        .map(|frame| frame.conn)
-        .collect();
-    let sent_anonymously_first = frames
-        .iter()
-        .take_while(|frame| frame.conn != conn)
-        .filter(|frame| !answering.contains(&frame.conn))
-        .filter_map(json)
-        .any(|frame| frame[0] == "EVENT" && frame[1]["id"].as_str() == Some(&first.id.to_hex()));
-    first.verify().is_ok()
-        && matches!(first.kind.as_u16(), 445 | 1059)
-        && sent.iter().all(|event| event == first)
-        && sent_anonymously_first
-}
-
 /// How many challenges `pubkey` answered on this front.
 fn answers_from(front: &RecordingFront, pubkey: &str) -> usize {
     front
@@ -501,7 +537,7 @@ fn answers_from(front: &RecordingFront, pubkey: &str) -> usize {
 }
 
 fn wrap_id(wrap_json: &str) -> String {
-    serde_json::from_str::<nostr::Event>(wrap_json)
+    serde_json::from_str::<nostr::prelude::Event>(wrap_json)
         .expect("a gift wrap is an event")
         .id
         .to_hex()
@@ -511,7 +547,9 @@ fn wrap_id(wrap_json: &str) -> String {
 /// window Dart asks for.
 async fn read_inbox(world: &World, bob: &Account) -> Vec<RelayGiftWrapFetchFfi> {
     let inbox = bob.stored(RelayTypeFfi::Inbox).await;
-    let since = super::now_secs() - super::inbox_gift_wrap_lookback_secs();
+    let since = i64::try_from(haven_core::relay::maintenance::now_secs())
+        .expect("a clock before the year 292 billion")
+        - super::inbox_gift_wrap_lookback_secs();
     within(
         "the inbox read",
         world
@@ -524,18 +562,26 @@ async fn read_inbox(world: &World, bob: &Account) -> Vec<RelayGiftWrapFetchFfi> 
 
 /// The page fetch of an inbox of two relays, the first or both gating reads:
 /// each read served once the invitee answered its challenge, and each the
-/// same one Welcome.
-async fn read_inbox_through_its_gate(world: &World, bob: &Account) -> String {
+/// same one Welcome beside those in `seen`.
+async fn read_inbox_through_its_gate(world: &World, bob: &Account, seen: &[&str]) -> String {
     let [first, second] = <[_; 2]>::try_from(read_inbox(world, bob).await)
         .unwrap_or_else(|_| panic!("one answer per inbox relay"));
     assert!(
         first.read == InboxReadFfi::Served && second.read == InboxReadFfi::Served,
         "a gated inbox relay's read is served once the invitee authenticated",
     );
-    let [wrap] = <[_; 1]>::try_from(first.events)
+    let seen: Vec<String> = seen.iter().map(|wrap| wrap_id(wrap)).collect();
+    let unseen = |events: Vec<String>| -> Vec<String> {
+        events
+            .into_iter()
+            .filter(|wrap| !seen.contains(&wrap_id(wrap)))
+            .collect()
+    };
+    let [wrap] = <[_; 1]>::try_from(unseen(first.events))
         .unwrap_or_else(|_| panic!("the gated inbox relay serves the one Welcome"));
+    let second = unseen(second.events);
     assert!(
-        second.events.len() == 1 && wrap_id(&second.events[0]) == wrap_id(&wrap),
+        second.len() == 1 && wrap_id(&second[0]) == wrap_id(&wrap),
         "both inbox relays serve the same one Welcome",
     );
     wrap
@@ -626,9 +672,12 @@ fn consumer() -> LiveEvents {
 /// has returned — the order Dart attaches in.
 async fn start_live(bob: &Account) -> (LiveSyncFfi, LiveEvents) {
     let (live, inbox) = live_over_no_circle(bob).await;
-    within("the live start", live.start_session(Vec::new(), inbox))
-        .await
-        .expect("a session with no circle starts");
+    within(
+        "the live start",
+        live.start_session(Vec::new(), inbox, true, None),
+    )
+    .await
+    .expect("a session with no circle starts");
     (live, consumer())
 }
 
@@ -638,9 +687,10 @@ async fn start_live(bob: &Account) -> (LiveSyncFfi, LiveEvents) {
 async fn start_burst_and_settle(bob: &Account) -> (LiveSyncFfi, LiveEvents) {
     let (live, inbox) = live_over_no_circle(bob).await;
     let budget_ms = u64::try_from(budget().as_millis()).expect("a budget in milliseconds");
+    let epoch = super::sends_latch().epoch();
     within(
         "the burst start",
-        live.start_session_into_burst(Vec::new(), inbox, budget_ms),
+        live.start_session_into_burst(Vec::new(), inbox, budget_ms, true, epoch),
     )
     .await
     .expect("a burst over no circle starts");
@@ -672,20 +722,12 @@ async fn stop_live(live: &LiveSyncFfi) {
         .expect("the session stops");
 }
 
-/// Leaves the process globals as the test found them however it ends: the
-/// maintenance clock on the wall clock, and no live session installed for the
-/// next test to stop.
-struct MaintenanceClock;
+/// Leaves no live session installed for the next test to stop, however this
+/// one ends.
+struct NoSessionLeft;
 
-impl MaintenanceClock {
-    fn set(&self, secs: u64) {
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(secs, Ordering::Relaxed);
-    }
-}
-
-impl Drop for MaintenanceClock {
+impl Drop for NoSessionLeft {
     fn drop(&mut self) {
-        super::MAINTENANCE_CLOCK_OVERRIDE_SECS.store(0, Ordering::Relaxed);
         if let Ok(mut slot) = super::SESSION.write() {
             slot.take();
         }
@@ -695,7 +737,7 @@ impl Drop for MaintenanceClock {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn split_plane_invites_reach_an_invitee_whose_first_inbox_relay_gates_reads() {
     let _keyring_guard = super::SHARED_KEYRING_TEST_LOCK.lock().await;
-    let clock = MaintenanceClock;
+    let _no_session_left = NoSessionLeft;
     let world = World::start().await;
     let alice = inviter(&world).await;
 
@@ -703,11 +745,11 @@ async fn split_plane_invites_reach_an_invitee_whose_first_inbox_relay_gates_read
     every_inbox_relay_gates_reads(&world, &alice).await;
     an_inbox_relay_refusing_after_authentication_serves_nothing(&world, &alice).await;
     a_fresh_invitee_hears_a_welcome_live(&world, &alice, group).await;
-    a_superseded_key_package_opens_only_within_its_grace(&world, &alice, &clock).await;
+    a_superseded_key_package_opens_while_its_key_is_held(&world, &alice).await;
     a_welcome_stored_before_the_session_reaches_it(&world, &alice).await;
 }
 
-/// (a) The Welcome reaches both inbox relays: the page fetch reads it from
+/// (a) With the Welcome on both inbox relays, the page fetch reads it from
 /// the first, which gates reads, once the invitee answered its challenge, and
 /// from the second; the live engine reads it too. Returns the circle.
 async fn first_inbox_relay_gates_reads(world: &World, alice: &Account) -> Vec<u8> {
@@ -725,8 +767,9 @@ async fn first_inbox_relay_gates_reads(world: &World, alice: &Account) -> Vec<u8
         "an inbox relay acknowledged the one Welcome",
     );
     let group = created.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(alice, &group, &bob, &[&world.gated, &world.plain]).await;
 
-    let wrap = read_inbox_through_its_gate(world, &bob).await;
+    let wrap = read_inbox_through_its_gate(world, &bob, &[]).await;
     assert!(
         answers_from(&world.gated.front, &bob.hex()) >= 1,
         "premise: the gated relay was read after the invitee's answer",
@@ -804,6 +847,8 @@ async fn every_inbox_relay_gates_reads(world: &World, alice: &Account) {
         created.welcomes_sent == 1 && created.welcomes_total == 1,
         "a gating relay acknowledges the Welcome it will not serve",
     );
+    let group = created.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(alice, &group, &bob, &[&world.gated, &world.gated_too]).await;
     for front in [&world.gated.front, &world.gated_too.front] {
         assert!(
             published_wraps(front, &bob.hex()).len() == 1,
@@ -811,7 +856,7 @@ async fn every_inbox_relay_gates_reads(world: &World, alice: &Account) {
         );
     }
 
-    let wrap = read_inbox_through_its_gate(world, &bob).await;
+    let wrap = read_inbox_through_its_gate(world, &bob, &[]).await;
     take_in(alice, &bob, &wrap).await;
     for front in [&world.gated.front, &world.gated_too.front] {
         await_refused_reads(front, &bob.hex(), 1).await;
@@ -915,6 +960,7 @@ async fn a_fresh_invitee_hears_a_welcome_live(world: &World, alice: &Account, gr
             && added.welcomes_total == 1,
         "the invite was applied and its Welcome acknowledged",
     );
+    on_every_inbox_relay(alice, &group, &bob, &[&world.gated, &world.plain]).await;
 
     let wrap = next_welcome(&mut events).await;
     stop_live(&live).await;
@@ -928,129 +974,117 @@ async fn a_fresh_invitee_hears_a_welcome_live(world: &World, alice: &Account, gr
 }
 
 /// (d) An inviter that fetched a `KeyPackage` just before the invitee's
-/// replacement landed: its Welcome opens while the superseded package's grace
-/// runs — on a tick at the grace's last second — and once a tick at its end
-/// has passed, the invitation is the typed `NeedsNewInvite`.
-async fn a_superseded_key_package_opens_only_within_its_grace(
-    world: &World,
-    alice: &Account,
-    clock: &MaintenanceClock,
-) {
+/// replacement landed: its Welcome opens on the install that still holds the
+/// superseded package's key, and on one that does not the invitation is the
+/// typed `NeedsNewInvite`. How long the key is held is the core's, proved
+/// against its clock
+/// (`a_replaced_package_is_deleted_at_the_first_pass_at_or_after_24_hours`).
+async fn a_superseded_key_package_opens_while_its_key_is_held(world: &World, alice: &Account) {
     let gated = world.gated.front.url();
     let plain = world.plain.front.url();
-    let within_grace = invitee(world, "split_plane_d1", &[gated, plain], &[plain, gated]).await;
-    let past_grace = invitee(world, "split_plane_d2", &[gated, plain], &[plain, gated]).await;
-    let stale_within = look_up(world, alice, &within_grace, None).await;
-    let stale_past = look_up(world, alice, &past_grace, None).await;
+    let bob = invitee(world, "split_plane_d", &[gated, plain], &[plain, gated]).await;
+    let old = tracked_row(&bob.circle).await.expect("a tracked package");
+    let stale = look_up(world, alice, &bob, None).await;
+    let staler = look_up(world, alice, &bob, None).await;
 
-    // Each package's replacement is acknowledged on a tick at the later of
-    // their rotation instants, so both graces start there.
-    let mut replaced_at = 0;
-    let mut superseded = Vec::new();
-    for bob in [&within_grace, &past_grace] {
-        let tracked = bob
-            .circle
-            .inner
-            .session()
-            .tracked_key_package()
-            .await
-            .expect("the lifecycle record")
-            .expect("a tracked package");
-        let TrackedKpLifetime::Known(lifetime) = read_kp_lifetime(&tracked.package) else {
-            panic!("the tracked package has a readable lifetime");
-        };
-        replaced_at = replaced_at.max(lifetime.rotate_at());
-        superseded.push(tracked.package);
-    }
-    clock.set(replaced_at);
-    for (bob, old) in [&within_grace, &past_grace].into_iter().zip(&superseded) {
-        let rotated = within(
-            "the rotation tick",
-            world.relays.maintain_key_package(&bob.circle, bob.secret()),
-        )
+    // Another install publishes into the same slot, so the next tick replaces
+    // what this one has there: the first after a restart, since MDK spaces a
+    // session's maintenance.
+    let dir = DataDir::new("split_plane_d_elsewhere");
+    let elsewhere = CircleManagerFfi::new(dir.as_str(), bob.secret()).expect("another install");
+    let key_package_relays = [plain.to_owned(), gated.to_owned()];
+    let theirs = haven_core::relay::maintenance::build_kp_maintenance_events(
+        elsewhere.inner.host(),
+        &bob.keys,
+        &key_package_relays,
+        Some(&old.d_tag),
+        None,
+    )
+    .await
+    .expect("the other install mints");
+    world
+        .relays
+        .inner
+        .publish_event(&theirs.event, &key_package_relays)
         .await
-        .expect("the tick runs");
-        assert!(
-            rotated.action == KpMaintenanceActionFfi::RotatedExpiringMaterial
-                && rotated.relays_healed >= 1,
-            "premise: a relay acknowledged the replacement",
-        );
-        let current = bob
-            .circle
-            .inner
-            .session()
-            .tracked_key_package()
-            .await
-            .expect("the lifecycle record")
-            .expect("a tracked package");
-        assert!(
-            current.package != *old,
-            "premise: the fetched package is superseded",
-        );
-    }
-    let opens = create(world, alice, vec![stale_within], "Within grace").await;
-    let lapsed = create(world, alice, vec![stale_past], "Past grace").await;
+        .expect("the KeyPackage relays take it");
+    let Account { keys, circle, _dir } = bob;
+    drop(circle);
+    let bob = Account {
+        circle: CircleManagerFfi::new(_dir.as_str(), secret_bytes(&keys)).expect("a restart"),
+        keys,
+        _dir,
+    };
+    let replaced = within(
+        "the replacing tick",
+        world.relays.maintain_key_package(&bob.circle, true),
+    )
+    .await
+    .expect("the tick runs");
+    let current = tracked_row(&bob.circle).await.expect("a tracked package");
     assert!(
-        opens.welcomes_sent == 1 && lapsed.welcomes_sent == 1,
-        "an inbox relay acknowledged each Welcome",
+        replaced.relays_healed == 2 && current.key_package != old.key_package,
+        "premise: the relays acknowledged the replacement of the fetched package",
     );
 
-    clock.set(replaced_at + KEY_PACKAGE_REPLACEMENT_GRACE_SECS - 1);
-    within(
-        "the tick at the grace's last second",
-        world
-            .relays
-            .maintain_key_package(&within_grace.circle, within_grace.secret()),
-    )
-    .await
-    .expect("the tick runs");
-    let wrap = read_inbox_through_its_gate(world, &within_grace).await;
-    let invitation = take_in(alice, &within_grace, &wrap).await;
-    join(
-        alice,
-        &within_grace,
-        &invitation,
-        &opens.circle.expect("the circle").mls_group_id,
-    )
-    .await;
+    let opens = create(world, alice, vec![stale], "Key held").await;
+    assert!(
+        opens.welcomes_sent == 1,
+        "an inbox relay acknowledged the Welcome",
+    );
+    let group = opens.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(alice, &group, &bob, &[&world.gated, &world.plain]).await;
+    let held = read_inbox_through_its_gate(world, &bob, &[]).await;
+    let invitation = take_in(alice, &bob, &held).await;
+    join(alice, &bob, &invitation, &group).await;
 
-    clock.set(replaced_at + KEY_PACKAGE_REPLACEMENT_GRACE_SECS);
-    within(
-        "the tick at the grace's end",
-        world
-            .relays
-            .maintain_key_package(&past_grace.circle, past_grace.secret()),
-    )
-    .await
-    .expect("the tick runs");
-    let wrap = read_inbox_through_its_gate(world, &past_grace).await;
-    let invitation = take_in(alice, &past_grace, &wrap).await;
-    let accepted = past_grace
+    // The same account on a store that holds none of its packages' keys.
+    let Account { keys, circle, _dir } = bob;
+    drop(circle);
+    let dir = DataDir::new("split_plane_d_again");
+    let circle = CircleManagerFfi::new(dir.as_str(), secret_bytes(&keys)).expect("a fresh store");
+    for url in [gated, plain] {
+        circle
+            .add_user_relay(url.to_owned(), RelayTypeFfi::Inbox)
+            .await
+            .expect("an inbox relay");
+    }
+    let bob = Account {
+        keys,
+        circle,
+        _dir: dir,
+    };
+    let lapsed = create(world, alice, vec![staler], "Key gone").await;
+    assert!(
+        lapsed.welcomes_sent == 1,
+        "an inbox relay acknowledged the Welcome",
+    );
+    let group = lapsed.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(alice, &group, &bob, &[&world.gated, &world.plain]).await;
+    let gone = read_inbox_through_its_gate(world, &bob, &[&held]).await;
+    let invitation = take_in(alice, &bob, &gone).await;
+    let accepted = bob
         .circle
         .accept_invitation(invitation.mls_group_id.clone())
         .await
         .expect("the accept runs");
     assert!(
         accepted.joined.is_none() && accepted.failure == Some(AcceptFailureFfi::NeedsNewInvite),
-        "a Welcome to a package past its grace is the typed NeedsNewInvite",
+        "a Welcome to a package whose key is gone is the typed NeedsNewInvite",
     );
     assert!(
-        past_grace
-            .circle
+        bob.circle
             .get_pending_invitations()
             .await
             .expect("the pending invitations")
             .is_empty(),
         "the dead invitation was resolved like a decline",
     );
-    clock.set(0);
-    for bob in [&within_grace, &past_grace] {
-        await_refused_reads(&world.gated.front, &bob.hex(), 1).await;
-        assert!(
-            published_wraps(&world.gated.front, &bob.hex()).len() == 1,
-            "premise: the gated relay was sent the Welcome, and took it",
-        );
-    }
+    await_refused_reads(&world.gated.front, &bob.hex(), 2).await;
+    assert!(
+        published_wraps(&world.gated.front, &bob.hex()).len() == 2,
+        "premise: the gated relay was sent each Welcome, and took it",
+    );
     assert_only_identity_connections_authenticated(world);
 }
 
@@ -1070,6 +1104,8 @@ async fn a_welcome_stored_before_the_session_reaches_it(world: &World, alice: &A
         created.welcomes_sent == 1,
         "an inbox relay acknowledged the Welcome",
     );
+    let group = created.circle.expect("the circle").mls_group_id;
+    on_every_inbox_relay(alice, &group, &bob, &[&world.gated, &world.plain]).await;
     let stored = published_wraps(&world.plain.front, &pubkey);
     assert!(stored.len() == 1, "premise: the Welcome was stored first");
     // Read through the bridge's own cursor read, as Dart does: the FFI crate
@@ -1106,7 +1142,7 @@ async fn a_welcome_stored_before_the_session_reaches_it(world: &World, alice: &A
         wrap_id(&heard_again) == wrap_id(&heard),
         "the Welcome nobody took in reached the restarted session",
     );
-    let created_at = serde_json::from_str::<nostr::Event>(&heard)
+    let created_at = serde_json::from_str::<nostr::prelude::Event>(&heard)
         .expect("a gift wrap is an event")
         .created_at
         .as_secs();
@@ -1127,13 +1163,7 @@ async fn a_welcome_stored_before_the_session_reaches_it(world: &World, alice: &A
     );
 
     let invitation = take_in(alice, &bob, &heard_again).await;
-    join(
-        alice,
-        &bob,
-        &invitation,
-        &created.circle.expect("the circle").mls_group_id,
-    )
-    .await;
+    join(alice, &bob, &invitation, &group).await;
     assert!(
         published_wraps(&world.gated.front, &pubkey) == stored,
         "premise: the gated relay was sent the Welcome, and took it",

@@ -16,6 +16,7 @@ library;
 
 import 'package:flutter/foundation.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_change_driver.dart';
 
 /// A circle a carry-on found its leave ended for, by both of its ids.
@@ -70,7 +71,9 @@ class LeaverBackstop {
     _notBefore.clear();
   }
 
-  /// Carries on every circle's leave, once per circle. A background plane
+  /// Carries on every circle's leave, once per circle. [background] reads
+  /// what a call made away from the user may send, anew for each circle's
+  /// call (one that answers `null` sends nothing). A background plane
   /// passes no [inFront] and claims no foreground; a foreground plane passes
   /// its lifecycle read, which is read again before each circle — a pause
   /// stops the carry-on at the next circle, so a paused process begins no
@@ -83,6 +86,7 @@ class LeaverBackstop {
   Future<LeaveCarryOn> carryOn({
     required CircleManagerFfi manager,
     required CircleChangeDriver driver,
+    required BackgroundSendsRead background,
     bool Function()? inFront,
     bool Function()? stopped,
     bool pastWaits = false,
@@ -117,7 +121,8 @@ class LeaverBackstop {
         outcome = await driver.resumeLeave(
           circle: manager,
           mlsGroupId: groupId,
-          foreground: inFront?.call() ?? false,
+          inFront: inFront ?? neverInFront,
+          background: background,
         );
       } on Object catch (e) {
         debugPrint('[Leave] carry-on failed: ${e.runtimeType}');
@@ -127,7 +132,6 @@ class LeaverBackstop {
       if (forgets != _forgets) break;
       switch (outcome.status) {
         case LeaveStatusFfi.completed:
-        case LeaveStatusFfi.circleNotFound:
           _notBefore.remove(key);
           left.add((
             mlsGroupId: groupId.toList(),
@@ -135,17 +139,12 @@ class LeaverBackstop {
           ));
         case LeaveStatusFfi.notLeaving:
           _notBefore.remove(key);
-        case LeaveStatusFfi.adminMustStepDown:
-          // Answered only off the driver now (the core keeps the intent and
-          // re-plans there); mapped, never re-issued here.
-          _notBefore.remove(key);
-          debugPrint(
-            '[Leave] carry-on ended unmade: an admin step comes first',
-          );
         case LeaveStatusFfi.proposed:
         case LeaveStatusFfi.pending:
         case LeaveStatusFfi.foregroundOnly:
         case LeaveStatusFfi.engineHeld:
+        case LeaveStatusFfi.adminMustStepDown:
+        case LeaveStatusFfi.circleNotFound:
           // `Some(0)` means "at the next call", which is the next wake: one
           // call per circle per wake is what keeps it from spinning.
           final wait = outcome.retryAfterMs;
@@ -159,10 +158,6 @@ class LeaverBackstop {
           }
       }
     }
-    return LeaveCarryOn(
-      left: left,
-      namedWait: named,
-      unnamedStanding: unnamed,
-    );
+    return LeaveCarryOn(left: left, namedWait: named, unnamedStanding: unnamed);
   }
 }

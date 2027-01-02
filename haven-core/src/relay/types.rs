@@ -2,7 +2,7 @@
 //!
 //! This module defines types for relay status and publish results.
 
-use nostr::{Event, EventId};
+use nostr::prelude::{Event, EventId};
 
 use crate::log_alias::{self, bucket};
 
@@ -220,10 +220,10 @@ mod tests {
 
     #[test]
     fn relay_fetch_outcome_debug_redacts_the_relay_and_the_events() {
-        use nostr::{EventBuilder, Keys};
+        use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
         let keys = Keys::generate();
-        let event = EventBuilder::text_note("canary note 7f3a")
-            .sign_with_keys(&keys)
+        let event = EventBuilder::new(Kind::TextNote, "canary note 7f3a")
+            .finalize(&keys)
             .expect("sign");
         let outcome = RelayFetchOutcome {
             relay_url: RELAY.to_owned(),
@@ -284,7 +284,7 @@ mod tests {
     #[test]
     fn publish_result_is_success_with_accepted() {
         let result = PublishResult {
-            event_id: EventId::all_zeros(),
+            event_id: EventId::from_byte_array([0; 32]),
             accepted_by: vec!["wss://relay.example.com".to_string()],
             rejected_by: vec![],
             failed: vec![],
@@ -297,7 +297,7 @@ mod tests {
     #[test]
     fn publish_result_not_success_when_empty() {
         let result = PublishResult {
-            event_id: EventId::all_zeros(),
+            event_id: EventId::from_byte_array([0; 32]),
             accepted_by: vec![],
             rejected_by: vec![("wss://relay.com".to_string(), "rejected".to_string())],
             failed: vec!["wss://fail.com".to_string()],

@@ -14,17 +14,21 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
-use haven_core::circle::set_default_relays_for_test;
+use haven_core::circle::{set_default_relays_for_test, CircleManager};
 use haven_core::nostr::mls::types::KeyPackageAdmissionRule;
-use haven_core::nostr::mls::SessionManager;
 use haven_core::relay::fanout::ReinviteLookup;
-use haven_core::relay::maintenance::build_kp_maintenance_events;
+use haven_core::relay::maintenance::key_package_from_event;
 use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{set_discovery_relays_for_test, MemberLookup, RelayManager};
 use helpers::twin_key_packages::pre_migration;
-use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
-use nostr::prelude::ToBech32 as _;
-use nostr::{Event, EventBuilder, Filter, Keys, Kind, PublicKey, Tag, Timestamp};
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log, create_key_package_event,
+    haven_core_lines,
+};
+use nostr::prelude::{
+    Event, EventBuilder, Filter, FinalizeEvent as _, Keys, Kind, PublicKey, Tag, Timestamp,
+    ToBech32 as _,
+};
 use tempfile::TempDir;
 
 /// The discovery plane of this binary: two indexers, installed once.
@@ -81,7 +85,7 @@ fn signed(keys: &Keys, kind: Kind, content: &str, tags: Vec<Tag>, at: u64) -> Ev
     EventBuilder::new(kind, content)
         .tags(tags)
         .custom_created_at(Timestamp::from_secs(at))
-        .sign_with_keys(keys)
+        .finalize(keys)
         .expect("a locally built event signs")
 }
 
@@ -97,24 +101,15 @@ fn inbox(keys: &Keys, relay: &str) -> Event {
 
 async fn key_package(owner: &Keys) -> Event {
     let dir = TempDir::new().expect("temp dir");
-    let session = SessionManager::new_unencrypted(dir.path(), owner).expect("session");
-    build_kp_maintenance_events(
-        &session,
-        owner,
-        &["wss://own.example.com".to_owned()],
-        None,
-        None,
-    )
-    .await
-    .expect("mint a key package")
-    .event
+    let circle = CircleManager::new_unencrypted(dir.path(), owner).expect("a circle manager");
+    create_key_package_event(circle.host(), owner, &["wss://own.example.com".to_owned()]).await
 }
 
 /// What a new circle of an inviter requires.
 async fn rule() -> KeyPackageAdmissionRule {
     let dir = TempDir::new().expect("temp dir");
-    SessionManager::new_unencrypted(dir.path(), &Keys::generate())
-        .expect("session")
+    CircleManager::new_unencrypted(dir.path(), &Keys::generate())
+        .expect("a circle manager")
         .key_package_admission_rule(None)
         .await
         .expect("the rule for a new circle")
@@ -333,7 +328,6 @@ async fn only_a_pre_migration_package_is_found() {
 async fn a_reinvite_lookup_leaves_the_shared_pool_untouched() {
     let plane = discovery();
     let fixture = helpers::setup_circle(2, &["wss://location.example.com"]).await;
-    let admin = fixture.admin();
     let write = ScriptedRelay::start();
     let invitee = Keys::generate();
     let package = key_package(&invitee).await;
@@ -345,24 +339,37 @@ async fn a_reinvite_lookup_leaves_the_shared_pool_untouched() {
         asks(invitee.public_key(), Kind::RelayList),
         served(vec![nip65(&invitee, write.url())]),
     );
+    plane.b.answer(
+        asks(invitee.public_key(), Kind::InboxRelays),
+        served(vec![inbox(&invitee, "wss://inbox.example.com")]),
+    );
 
+    let admit = fixture
+        .admin()
+        .circle
+        .key_package_admission_rule(Some(&fixture.group))
+        .await
+        .expect("the circle's rule");
     let shared = RelayManager::new();
-    let found = shared
-        .member(
-            &admin.circle,
-            &fixture.group,
-            &invitee.public_key().to_hex(),
-        )
+    let (found, inboxes) = shared
+        .member(&invitee.public_key().to_hex(), &admit)
         .await
         .expect("the package is found");
-    assert_eq!(found.key_package_event.id, package.id);
+    let served = key_package_from_event(&package).expect("the served package parses");
+    assert!(
+        found.bytes == served.bytes
+            && served.source.is_some()
+            && found.source.map(|source| source.event_id)
+                == served.source.map(|source| source.event_id),
+        "the package found is not the one the write relay served"
+    );
+    assert!(
+        inboxes.len() == 1 && inboxes[0].0 == "wss://inbox.example.com",
+        "the Welcome would not be sent where the invitee reads"
+    );
     assert!(
         shared
-            .member(
-                &admin.circle,
-                &fixture.group,
-                &Keys::generate().public_key().to_hex(),
-            )
+            .member(&Keys::generate().public_key().to_hex(), &admit)
             .await
             .is_none(),
         "no package is no member"

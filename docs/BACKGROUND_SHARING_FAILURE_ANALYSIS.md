@@ -1,5 +1,10 @@
 # Background Location Sharing — Field Failure Analysis and Fix Plan
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 **Status:** analysis COMPLETE (2026-08-28); fix units A–F ALL IMPLEMENTED + REVIEWED
 (2026-08-29; each carries its own status line and review record; committed in `f786356`).
 **AMENDED 2026-09-09: a SIXTH silent wedge was added — C5b, the durable variant of C5 that a process
@@ -103,7 +108,8 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   `mls_session_handover.dart::requestSessionHandover`) asks again, waits ≤ `sessionYieldTimeout`
   (5 s) on the registry's release, and only then stops the FGS, waits ≤ `handoverTimeout`
   (20 s) and restarts it (Unit A, "Asked before it is stopped"). WorkManager 15-min
-  receive-only floor.
+  catch-up floor: it receives, then sends what it was permitted to (a circle's change, a leave),
+  never a location.
 - **iOS background** = the main isolate kept alive by ONE Haven-owned CoreLocation session.
   Since power-plan phase P3 (2026-09-04) its owner is native — `HavenLocationStreamHandler.swift`,
   not geolocator — and the shape is set once in `init` for BOTH accuracy profiles and BOTH toggle
@@ -126,7 +132,9 @@ external crates are the pinned versions in `haven-core/Cargo.toml` / `haven/pubs
   publish tick IS the background healer, at 72-168 s rather than 15 min.)*
   The self-heal timer (`LiveSyncHealBackstop` since 2026-10-11; `_liveSyncHealTimer` before) is
   CANCELLED for the whole background period (`map_shell.dart` `_onPaused`) — unchanged.
-  SLC relaunch + `BGAppRefreshTask` are receive-only catch-ups. *(AMENDED 2026-11-26, owner-directed
+  SLC relaunch + `BGAppRefreshTask` are receive-only catch-ups. *(AMENDED 2027-01-02: they seal and
+  publish no location; where its caller was permitted to send, the sweep they run may send a
+  circle's change for the first time.)* *(AMENDED 2026-11-26, owner-directed
   OD-R1: the wake handlers still are; a LOCATION relaunch under Always with the current background
   disclosure also resumes this device's own sharing, through MapShell's background-launch pause and
   the burst plane — §4's "CLOSED by P3" entry carries the reversal.)*
@@ -316,7 +324,10 @@ this document and in `POWER_EFFICIENCY_PLAN.md`. Read the five-wedge framing bel
   stays: while an eviction is due and unmade its circle's sends are deferred
   (`SendHeld::DepartureDue`) until a foreground — a real gap on a rarely-foregrounded device; a
   commit recorded in the foreground that no relay may hold gets no first transmission from a
-  background wake, so its circle is silent and deaf until the app is opened (tracker T-FANOUT (41));
+  background wake, so its circle is silent and deaf until the app is opened (tracker T-FANOUT (41))
+  — *both narrowed since the background-sends permission (`BackgroundSendsFfi`): a background call
+  its caller was permitted to send in makes that eviction and that first transmission too, and one
+  not permitted makes neither (tracker T-SENDS-LATCH)*;
   and the engine's own `Unrecoverable` verdict is still reported per circle (on the live plane, and
   through a circle's own decrypt on either plane).
 - Full record: `POWER_EFFICIENCY_PLAN.md` §4 OD4-c and §5.4 (L-121 the decision, L-133 the
@@ -1886,7 +1897,7 @@ F above; the Android and clock halves are untouched.**
   activity session and the bar like every other tier.
 - **The relaunch region lives inside `HavenSLCHandler`, not a new file** — no hand-built pbxproj
   ids, and the SLC gates (enable predicate + `authorizedAlways`), the `stopSLC` teardown and the
-  receive-only `runCatchup` channel are reused verbatim. One ~500 m (200 m since 2026-11-26, OD-R1, for a user whose relaunch resumes sharing)
+  `runCatchup` channel, which carries no location, are reused verbatim. One ~500 m (200 m since 2026-11-26, OD-R1, for a user whose relaunch resumes sharing)
   `CLCircularRegion`, exit-only,
   re-centred on every SLC delivery and on its own exit; `stopMonitoring()` iterates
   `monitoredRegions` so an OS-restored region (after a relaunch, where this class holds no
@@ -2326,7 +2337,7 @@ row here for battery is not a power change, it is this document's incident with 
   rollback is a permanent silent drop of the removal at the pinned rev — and a circle wedged anyway is
   named per circle instead of flattened into a self-clearing status.
   `od4c_removal_deferral_e2e.rs` carries the behavioural proofs and
-  `security_rule_gates.rs::od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit` pins
+  `security_rule_gates.rs::od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends` pins
   the structure, so this row now has tests that redden. ~~What is NOT closed is written out as C5b under
   C5: nothing consumes the verdict (so the user is still not told), the parked circle's sends stay
   refused until the next foreground pass, a device wedged by an earlier session is undetectable, and the
@@ -2341,9 +2352,10 @@ row here for battery is not a power change, it is this document's incident with 
   disclosed as residual 4 of `SECURITY.md`'s "iOS background sharing: presence only at
   publish instants (P4)". *(Superseded 2026-10-24 by the MDK v0.10.4 migration (W9q): nothing parks
   and a burst makes no commit, so the park, its redemption and the obligation table are gone (C5b's
-  last bullet); `od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit` now pins that a
+  last bullet); `od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends` now pins that a
   plane that makes no commit stages none, with the behavioural proofs in `live_plane_drive_e2e` and
-  `live_sync_burst_e2e`.)*
+  `live_sync_burst_e2e`. Amended 2027-01-02: that is the burst whose caller was not permitted to send;
+  a permitted one may make the eviction, in its own first drive.)*
 
 **Two more things this unit owes the reader, because they are wedge-shaped and neither is a C1–C5
 row.** First, **P2a re-created this document's own failure during its review**: two watchdog early

@@ -4,7 +4,7 @@
 //! so all circles sharing a relay set are served by one subscription on one
 //! socket.
 
-use nostr::{Alphabet, Filter, Kind, SingleLetterTag, Timestamp};
+use nostr::prelude::{Filter, Kind, SingleLetterTag, Timestamp};
 
 /// The group-message kind this plane subscribes to (MIP-04 `kind:445`).
 ///
@@ -27,17 +27,14 @@ pub const GROUP_EVENT_KIND: Kind = Kind::Custom(445);
 ///
 /// let f = group_filter(&["aa00".to_string(), "bb11".to_string()], 1_000);
 /// // One filter multiplexes both circles' `#h` values.
-/// assert!(f.kinds.as_ref().unwrap().contains(&nostr::Kind::Custom(445)));
+/// assert!(f.kinds.as_ref().unwrap().contains(&nostr::prelude::Kind::Custom(445)));
 /// ```
 #[must_use]
 pub fn group_filter(group_ids_hex: &[String], since_secs: i64) -> Filter {
     let since = u64::try_from(since_secs).unwrap_or(0);
     Filter::new()
         .kind(GROUP_EVENT_KIND)
-        .custom_tags(
-            SingleLetterTag::lowercase(Alphabet::H),
-            group_ids_hex.iter().cloned(),
-        )
+        .custom_tags(SingleLetterTag::LOWERCASE_H, group_ids_hex.iter().cloned())
         .since(Timestamp::from(since))
 }
 
@@ -54,7 +51,7 @@ mod tests {
         assert_eq!(f.since, Some(Timestamp::from(1_234)));
 
         // The `#h` generic tag must contain exactly the supplied hex ids.
-        let h = SingleLetterTag::lowercase(Alphabet::H);
+        let h = SingleLetterTag::LOWERCASE_H;
         let values = f.generic_tags.get(&h).expect("#h tag present");
         assert!(values.contains("aa00"));
         assert!(values.contains("bb11"));

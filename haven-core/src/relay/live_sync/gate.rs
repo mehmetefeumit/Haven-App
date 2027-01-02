@@ -3,11 +3,8 @@
 //! The [`generate_session_salt`] helper produces the ephemeral salt that makes
 //! subscription ids unlinkable across app sessions (PSI-2).
 //!
-//! (The former per-circle `MlsWriteGate` was removed in the MDK Dark Matter
-//! migration: write serialization is now enforced by the single process-global
-//! `AccountDeviceSession` behind one `tokio` mutex — see Security Rule 14 and
-//! `nostr::mls::storage::LiveSessionGuard` — so a separate per-circle gate is no
-//! longer meaningful.)
+//! MLS writes need no gate here: the one live session serialises them
+//! (Security Rule 14, `nostr::mls::storage::LiveSessionGuard`).
 
 use zeroize::Zeroizing;
 

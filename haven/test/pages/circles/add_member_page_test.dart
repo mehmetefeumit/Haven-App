@@ -648,12 +648,94 @@ void main() {
     );
 
     testWidgets(
+      '6b. an invitation too large for that person says so, in full and '
+      'aloud, and never that adding them again or waiting helps',
+      (tester) async {
+        final announcements = captureAccessibilityAnnouncements(tester);
+        final mockRelay = MockRelayService(
+          keyPackageResult: _makeKp(_newMemberHex),
+        );
+        final mockCircle = MockCircleService()
+          ..addMemberResult = const AddMemberResult(
+            delivery: ChangeDelivery.applied,
+            welcomesDelivered: 0,
+            welcomesTotal: 1,
+            // Both facts: adding them again as things stand ends the same.
+            reinviteOwed: true,
+            welcomeTooLarge: true,
+          );
+        final circle = _makeCircle();
+
+        final container = ProviderContainer(
+          overrides: _overrides(mockRelay: mockRelay, mockCircle: mockCircle),
+        );
+        addTearDown(container.dispose);
+
+        await tester.pumpWidget(
+          UncontrolledProviderScope(
+            container: container,
+            child: MaterialApp(
+              localizationsDelegates: AppLocalizations.localizationsDelegates,
+              supportedLocales: AppLocalizations.supportedLocales,
+              theme: ThemeData(
+                useMaterial3: false,
+                splashFactory: InkSplash.splashFactory,
+              ),
+              home: Scaffold(
+                body: Builder(
+                  builder: (ctx) => ElevatedButton(
+                    onPressed: () => Navigator.of(ctx).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => AddMemberPage(circle: circle),
+                      ),
+                    ),
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('Open'));
+        await tester.pumpAndSettle();
+
+        await _addMember(tester, _newMemberNpub);
+        await tester.pumpAndSettle();
+
+        // Pump individual frames to avoid pumpAndSettle hanging on
+        // JoinWatcher's long-lived timers.
+        await tester.tap(find.byKey(WidgetKeys.addMemberConfirm));
+        await tester.pump();
+        await tester.pump(Duration.zero);
+        await tester.pump(Duration.zero);
+
+        final l10n = AppLocalizations.of(tester.element(find.text('Open')));
+        const isolated = '\u2068Test Circle\u2069';
+        expect(find.text(l10n.changeNoteWelcomeTooLarge), findsOneWidget);
+        expect(announcements, contains(l10n.changeNoteWelcomeTooLarge));
+        expect(find.text(l10n.addMemberReinviteNeeded(isolated)), findsNothing);
+        expect(
+          find.text(l10n.addMemberSentSoFar(0, 1, isolated)),
+          findsNothing,
+        );
+        for (final snack in tester.widgetList<SnackBar>(
+          find.byType(SnackBar),
+        )) {
+          expect(snack.persist, isTrue, reason: 'a remedy stays until read');
+        }
+        container.read(joinWatcherProvider.notifier).cancel();
+      },
+    );
+
+    testWidgets(
       '6b. Welcomes the driver is still sending: the snack says how many '
       'were sent so far and that the rest are sent again, a screen reader '
       'hears it, and the page hands back a partial outcome',
       (tester) async {
-        // The rest are sent again by the driver, while the app is open, for
-        // up to a day: "sent so far", never "sent", and no re-invite asked.
+        // The driver sends the rest again, for up to four days: "sent so
+        // far", never "sent", and a new invite only if that ends unjoined.
         final announcements = captureAccessibilityAnnouncements(tester);
         final results = <AddMemberPageResult?>[];
         final mockCircle = MockCircleService()
@@ -697,11 +779,20 @@ void main() {
           contains(l10n.addMemberSentSoFar(1, 3, 'Test Circle')),
         );
         expect(
-          find.textContaining(
-            RegExp('remove (them|that person)', caseSensitive: false),
-          ),
+          find.text(l10n.addMemberReinviteNeeded('\u2068Test Circle\u2069')),
           findsNothing,
           reason: 'the rest are still being sent: no re-invite is owed yet',
+        );
+        // The one place a removal is advised is what follows the four days.
+        expect(
+          find.textContaining(
+            RegExp(
+              "(?<!hasn’t joined by then, )remove (them|that person)",
+              caseSensitive: false,
+            ),
+          ),
+          findsNothing,
+          reason: 'removing them is advised only once the sending has ended',
         );
         expect(observer.popped, isTrue);
         expect(results, [AddMemberPageResult.partial]);
@@ -808,76 +899,84 @@ void main() {
 
     // One person or several: only several can be helped by choosing fewer,
     // so each count shows its own copy and never the other's.
-    for (final several in [false, true]) {
-      testWidgets(
-        '6g. an invite the circle has no room for gets the copy for '
-        '${several ? 'several people' : 'one person'}, offers no retry, and '
-        'the page stays',
-        (tester) async {
-          final capture = LogCapture.install();
-          final observer = _RecordingNavigatorObserver();
-          final mockCircle = _FullCircleService();
-          final container = ProviderContainer(
-            overrides: _overrides(
-              mockRelay: MockRelayService()
-                ..keyPackageAnswers.addAll([
-                  _makeKp(_newMemberHex),
-                  if (several) _makeKp(_aliceHex),
-                ]),
-              mockCircle: mockCircle,
-            ),
-          );
-          addTearDown(container.dispose);
-          await _openAddMemberPage(tester, container, observer: observer);
-          await _addMember(tester, _newMemberNpub);
-          await tester.pumpAndSettle();
-          if (several) {
-            await _addMember(tester, _aliceNpub);
-            await tester.pumpAndSettle();
-          }
-          observer.reset();
-
-          await tester.tap(find.byKey(WidgetKeys.addMemberConfirm));
-          await tester.pump();
-          await tester.pump(Duration.zero);
-
-          expect(mockCircle.staged, [if (several) 2 else 1]);
-          final l10n = AppLocalizations.of(
-            tester.element(find.byType(AddMemberPage)),
-          );
-          final (shown, other) = several
-              ? (l10n.addMemberCircleFullSeveral, l10n.addMemberCircleFull)
-              : (l10n.addMemberCircleFull, l10n.addMemberCircleFullSeveral);
-          expect(find.text(shown), findsOneWidget);
-          expect(find.text(other), findsNothing);
-          expect(find.text(l10n.addMemberError), findsNothing);
-          expect(
-            find.textContaining(const CircleFullException().message),
-            findsNothing,
-            reason: 'Rule 8: the exception text never reaches the screen',
-          );
-          // The same invite is refused the same way, so the one action is
-          // Dismiss, never a retry.
-          final actions = tester
-              .widgetList<SnackBarAction>(find.byType(SnackBarAction))
-              .map((a) => a.label)
-              .toList();
-          expect(actions, [l10n.commonDismiss]);
-          expect(find.textContaining('try again'), findsNothing);
-          expect(observer.popped, isFalse);
-          capture
-            ..restore()
-            ..assertContains('[AddMember] Circle full')
-            ..assertNoNeedles([
-              _newMemberNpub,
-              _newMemberHex,
-              _aliceNpub,
-              _aliceHex,
-              'Test Circle',
-            ]);
-        },
+    Future<void> circleFull(
+      WidgetTester tester, {
+      required bool several,
+    }) async {
+      final capture = LogCapture.install();
+      final observer = _RecordingNavigatorObserver();
+      final mockCircle = _FullCircleService();
+      final container = ProviderContainer(
+        overrides: _overrides(
+          mockRelay: MockRelayService()
+            ..keyPackageAnswers.addAll([
+              _makeKp(_newMemberHex),
+              if (several) _makeKp(_aliceHex),
+            ]),
+          mockCircle: mockCircle,
+        ),
       );
+      addTearDown(container.dispose);
+      await _openAddMemberPage(tester, container, observer: observer);
+      await _addMember(tester, _newMemberNpub);
+      await tester.pumpAndSettle();
+      if (several) {
+        await _addMember(tester, _aliceNpub);
+        await tester.pumpAndSettle();
+      }
+      observer.reset();
+
+      await tester.tap(find.byKey(WidgetKeys.addMemberConfirm));
+      await tester.pump();
+      await tester.pump(Duration.zero);
+
+      expect(mockCircle.staged, [if (several) 2 else 1]);
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(AddMemberPage)),
+      );
+      final (shown, other) = several
+          ? (l10n.addMemberCircleFullSeveral, l10n.addMemberCircleFull)
+          : (l10n.addMemberCircleFull, l10n.addMemberCircleFullSeveral);
+      expect(find.text(shown), findsOneWidget);
+      expect(find.text(other), findsNothing);
+      expect(find.text(l10n.addMemberError), findsNothing);
+      expect(
+        find.textContaining(const CircleFullException().message),
+        findsNothing,
+        reason: 'Rule 8: the exception text never reaches the screen',
+      );
+      // The same invite is refused the same way, so the one action is
+      // Dismiss, never a retry.
+      final actions = tester
+          .widgetList<SnackBarAction>(find.byType(SnackBarAction))
+          .map((a) => a.label)
+          .toList();
+      expect(actions, [l10n.commonDismiss]);
+      expect(find.textContaining('try again'), findsNothing);
+      expect(observer.popped, isFalse);
+      capture
+        ..restore()
+        ..assertContains('[AddMember] Circle full')
+        ..assertNoNeedles([
+          _newMemberNpub,
+          _newMemberHex,
+          _aliceNpub,
+          _aliceHex,
+          'Test Circle',
+        ]);
     }
+
+    testWidgets(
+      '6g. an invite of one person the circle has no room for gets the copy '
+      'for one, offers no retry, and the page stays',
+      (tester) => circleFull(tester, several: false),
+    );
+
+    testWidgets(
+      '6h. an invite of several people the circle has no room for gets the '
+      'copy for several, offers no retry, and the page stays',
+      (tester) => circleFull(tester, several: true),
+    );
 
     testWidgets('6e. a change not made shows the error and keeps the page', (
       tester,

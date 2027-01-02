@@ -101,7 +101,6 @@ class _VerifyingRelayManager implements RelayManagerFfi {
   @override
   Future<CircleCreationOutcomeFfi> createCircleDriven({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
     required List<MemberKeyPackageFfi> members,
     required String name,
     required String circleType,
@@ -114,6 +113,8 @@ class _VerifyingRelayManager implements RelayManagerFfi {
       welcomesSent: 0,
       welcomesTotal: 0,
       unsentRecipients: [],
+      reinviteOwed: false,
+      welcomeTooLarge: false,
     );
   }
 
@@ -144,7 +145,6 @@ void main() {
       injectedManager: _CapturingManager(),
       changeDriver: driver,
     ).createCircle(
-      identitySecretBytes: List<int>.filled(32, 7),
       memberKeyPackages: _packages(),
       name: 'New Circle',
       circleType: CircleType.locationSharing,
@@ -167,11 +167,7 @@ void main() {
       changeDriver: driver,
     ).addMember(mlsGroupId: const [9, 9, 9], memberKeyPackages: _packages());
 
-    expect(
-      driver.members?.map((m) => m.authorNpub),
-      _authors,
-      reason: _reason,
-    );
+    expect(driver.members?.map((m) => m.authorNpub), _authors, reason: _reason);
   });
 
   test("the relay service's create hands the driven create its members and "
@@ -192,7 +188,6 @@ void main() {
     for (final foreground in [false, true]) {
       await relay.createCircle(
         circle: _CapturingManager(),
-        identitySecretBytes: List<int>.filled(32, 7),
         members: members,
         name: 'New Circle',
         circleType: 'location_sharing',
@@ -239,7 +234,6 @@ void main() {
       changeDriver: driver,
     );
     await service.createCircle(
-      identitySecretBytes: List<int>.filled(32, 7),
       memberKeyPackages: [fetched!],
       name: 'New Circle',
       circleType: CircleType.locationSharing,

@@ -1,8 +1,8 @@
 //! Log anonymity over a REAL two-engine receive path (Security Rule 15).
 //!
 //! Two `CircleManager`s that are genuine co-members, two `LiveSyncCore`s over one
-//! `MockRelay`, one location published through `RelayManager` and received by the
-//! peer's engine — then every log line this crate emitted during that flow is
+//! `MockRelay`, one location sealed and sent as the app sends it and received by
+//! the peer's engine — then every log line this crate emitted during that flow is
 //! searched for the identifiers that were in scope while it ran: both pubkeys,
 //! the `nostr_group_id`, the real MLS group id, the relay URL, the event ids, the
 //! circle name and the coordinates, each in every encoding a "more helpful" log
@@ -12,31 +12,32 @@
 //! # Why the assertions narrow to `haven_core` targets
 //!
 //! [`helpers::LogSink`] captures EVERY target, because a dependency's line lands
-//! in the same logcat / oslog as ours. But `nostr-relay-pool` logs relay URLs and
-//! subscription state on its own targets, and no change inside `haven-core` can
-//! silence them: the only lever is the log filter installed in
-//! `rust_builder::api::init_app`. So this test asserts what this crate controls,
-//! and the third-party residual is an `init_app` filter change (reported to the
-//! agent owning that file), not something a source fix here could close.
+//! in the same logcat / oslog as ours. But the WebSocket stack logs its frames on
+//! its own targets, which no change inside `haven-core` can silence: in the app
+//! `rust_builder`'s `HavenTargetFilter` drops every target but Haven's own. So
+//! this test asserts what this crate controls.
 //!
 //! The two anti-vacuity anchors matter as much as the absences: a capture that
 //! recorded nothing, or a receive path that never ran, would pass every
 //! "contains no identifier" assertion trivially.
 
 use std::sync::Arc;
-use std::time::Duration;
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
+use haven_core::circle::CircleConfig;
 use haven_core::location::LocationMessage;
-use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore, LiveSyncEvent};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore};
 use haven_core::relay::RelayManager;
-use nostr::{Event, Keys};
-use nostr_relay_builder::MockRelay;
-use tempfile::TempDir;
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Kind, Tag};
+use nostr_sdk::local_relay::MockRelay;
 
 mod helpers;
-use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
+use helpers::drive::ngid;
+use helpers::signals::{until_location, within};
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines, invitable,
+    joins, CircleMember,
+};
 
 /// The circle's user-authored name — user text, so it may never reach a log.
 const CIRCLE_NAME: &str = "Needle Circle Zephyr";
@@ -46,143 +47,50 @@ const CIRCLE_NAME: &str = "Needle Circle Zephyr";
 const NEEDLE_LAT: f64 = 12.345_678_9;
 const NEEDLE_LON: f64 = -98.765_432_1;
 
-/// Scales the two DELIVERY budgets below — the waits whose expiry FAILS the
-/// test. Absent or unparsable means 1, so an ordinary `cargo test` keeps today's
-/// timings; the coverage workflow raises it because an instrumented build is
-/// slower per basic block, not because the path is racy.
-fn wait_scale() -> u32 {
-    std::env::var("HAVEN_TEST_WAIT_SCALE")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|s| *s >= 1)
-        .unwrap_or(1)
-}
-
-/// Polls `condition` until it holds or `base` (scaled) elapses.
-async fn wait_until<F, Fut>(base: Duration, mut condition: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + base * wait_scale();
-    while tokio::time::Instant::now() < deadline {
-        if condition().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    condition().await
-}
-
-/// Waits for `bus` to deliver a decrypted location for `group_id` from `sender`.
-async fn wait_for_location(
-    bus: &mut tokio::sync::broadcast::Receiver<LiveSyncEvent>,
-    want_group_id: &[u8],
-    want_sender: &str,
-    base: Duration,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + base * wait_scale();
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_millis(250), bus.recv()).await {
-            Ok(Ok(LiveSyncEvent::Location {
-                nostr_group_id,
-                sender_pubkey,
-                ..
-            })) if nostr_group_id == want_group_id && sender_pubkey == want_sender => return true,
-            // The sender is gone: no later event can arrive.
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return false,
-            // Some other event, a lagged receiver, or the poll window expiring.
-            Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) | Err(_) => {}
-        }
-    }
-    false
-}
-
 /// A genuine two-member circle (Alice admin + Bob co-member), each with their own
 /// real MLS store.
 struct TwoMemberCircle {
-    alice: Arc<CircleManager>,
-    alice_keys: Keys,
-    bob: Arc<CircleManager>,
-    bob_keys: Keys,
-    mls_group_id: haven_core::nostr::mls::types::GroupId,
-    nostr_group_id: [u8; 32],
-    _alice_dir: TempDir,
-    _bob_dir: TempDir,
+    alice: CircleMember,
+    bob: CircleMember,
+    group: GroupId,
 }
 
 /// Builds Alice + Bob as real co-members through the PUBLIC circle API (create →
-/// confirm → welcome → accept), so the receive path below decrypts a real
-/// location from a real member.
+/// welcome → accept) under [`CIRCLE_NAME`], so the receive path below decrypts a
+/// real location from a real member.
 async fn build_two_member_circle(relays: &[String]) -> TwoMemberCircle {
-    let bob_dir = TempDir::new().unwrap();
-    let bob_keys = Keys::generate();
-    let bob = CircleManager::new_unencrypted(bob_dir.path(), &bob_keys).unwrap();
-    let bob_kp_event = build_kp_maintenance_events(
-        bob.session(),
-        &bob_keys,
-        &["wss://kp.example.com".to_string()],
-        None,
-        None,
-    )
-    .await
-    .expect("bob key package")
-    .event;
-    let bob_member = MemberKeyPackage {
-        key_package_event: bob_kp_event,
-        inbox_relays: vec!["wss://member-inbox.example.com".to_string()],
-        nip65_relays: vec![],
-        nip65_write_relays: vec![],
-    };
-
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap();
-    let config = CircleConfig::new(CIRCLE_NAME).with_relays(relays.to_vec());
-    let result = alice
-        .create_circle(&alice_keys, vec![bob_member], &config)
+    let (alice, bob) = (CircleMember::new(), CircleMember::new());
+    let created = alice
+        .circle
+        .create_circle(
+            &alice.keys,
+            vec![invitable(&bob).await],
+            &CircleConfig::new(CIRCLE_NAME).with_relays(relays.to_vec()),
+        )
         .await
         .expect("create circle");
-    // As the app's driven create leaves it: the founding Welcomes sent from
-    // their records and acknowledged, so no later drive sends them.
-    let _ = alice.land_staged_for_test().await;
-    let mls_group_id = result.circle.mls_group_id.clone();
-    let nostr_group_id = result.circle.nostr_group_id;
-
-    let welcome = &result.welcome_events[0];
-    bob.process_gift_wrapped_invitation(&bob_keys, &welcome.event)
-        .await
-        .expect("bob processes welcome");
-    bob.accept_invitation(&welcome.event.id)
-        .await
-        .expect("bob accepts");
-
+    joins(&bob, &created.welcome_events[0].event).await;
     TwoMemberCircle {
-        alice: Arc::new(alice),
-        alice_keys,
-        bob: Arc::new(bob),
-        bob_keys,
-        mls_group_id,
-        nostr_group_id,
-        _alice_dir: alice_dir,
-        _bob_dir: bob_dir,
+        alice,
+        bob,
+        group: created.circle.mls_group_id,
     }
 }
 
 /// Every identifier that was in scope while the flow ran, in the spellings a log
 /// line could carry it in. `assert_no_needles` expands each into its case, hex,
 /// prefix, `npub` and base64 forms, so truncation is covered without listing it.
-fn needles(fx: &TwoMemberCircle, url: &str, location_event: &Event) -> Vec<String> {
+fn needles(fx: &TwoMemberCircle, url: &str, sent: &[Event]) -> Vec<String> {
     let mut out = vec![
-        fx.alice_keys.public_key().to_hex(),
-        fx.bob_keys.public_key().to_hex(),
-        hex::encode(fx.nostr_group_id),
-        hex::encode(fx.mls_group_id.as_slice()),
+        fx.alice.pubkey_hex(),
+        fx.bob.pubkey_hex(),
+        hex::encode(ngid(&fx.alice, &fx.group)),
+        hex::encode(fx.group.as_slice()),
         CIRCLE_NAME.to_owned(),
-        location_event.id.to_hex(),
         url.to_owned(),
         url.trim_end_matches('/').to_owned(),
     ];
+    out.extend(sent.iter().map(|event| event.id.to_hex()));
     // The relay by host and by port separately: a line that drops the scheme
     // still names the endpoint.
     let authority = url
@@ -206,9 +114,9 @@ fn needles(fx: &TwoMemberCircle, url: &str, location_event: &Event) -> Vec<Strin
 
 /// Asserts the subscribe diagnostic states a bucketed MAGNITUDE, never a roster.
 ///
-/// It used to join one alias handle per circle, so the line's cardinality was the
-/// account's exact circle count — a disclosure no per-value redaction can fix,
-/// because the NUMBER of handles was the leak.
+/// One alias handle per circle would make the line's cardinality the account's
+/// exact circle count — a disclosure no per-value redaction can fix, because the
+/// NUMBER of handles would be the leak.
 fn assert_subscribe_states_a_bucket_not_a_roster(ours: &[helpers::LogLine]) {
     let subscribe_lines: Vec<&str> = ours
         .iter()
@@ -247,82 +155,68 @@ fn assert_subscribe_states_a_bucket_not_a_roster(ours: &[helpers::LogLine]) {
 /// A real receive path names no user, circle, relay, event or position.
 ///
 /// The flow is the shipped one end to end: two engines subscribe over one relay,
-/// `RelayManager` publishes Alice's kind-445, Bob's engine receives, routes,
-/// decrypts and emits it, a mid-session (un)subscribe runs, and both engines tear
-/// down. Every `haven_core` line that produced is then searched for the values
+/// Alice's session seals and sends a kind-445, `RelayManager` publishes her inbox
+/// list, Bob's engine receives, routes, decrypts and emits the location, a
+/// mid-session (un)subscribe runs, and both engines tear down. Every `haven_core` line that produced is then searched for the values
 /// that were in hand while it ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_two_engine_receive_path_logs_no_identifier() {
     let _ = haven_core::relay::allow_ws_loopback_for_test();
     let relay = MockRelay::run().await.expect("mock relay");
-    let url = relay.url().await.to_string();
+    let relay_url = relay.url().await;
+    let url = relay_url.to_string();
     let relays = vec![url.clone()];
 
     // Outside the capture: the fixture's own create/join lines belong to the
-    // circle module, and the event id has to be known to be a needle.
+    // circle module.
     let fx = build_two_member_circle(&relays).await;
-    let group_hex = hex::encode(fx.nostr_group_id);
-    let location = LocationMessage::new(NEEDLE_LAT, NEEDLE_LON);
-    let (location_event, _, _) = fx
-        .alice
-        .seal_location_for_test(&fx.mls_group_id, &location)
-        .await
-        .expect("alice encrypts a location for the circle");
+    let group_hex = hex::encode(ngid(&fx.alice, &fx.group));
+    // What the app publishes through `RelayManager` itself, so its lines are in
+    // the capture too.
+    let inbox_list = EventBuilder::new(Kind::InboxRelays, "")
+        .tag(Tag::custom("relay", [url.clone()]))
+        .finalize(&fx.alice.keys)
+        .expect("alice signs her inbox list");
 
     let spec = CircleSpec {
         group_id_hex: group_hex.clone(),
         relays: relays.clone(),
     };
-    let alice_engine = LiveSyncCore::new_local(
-        Arc::clone(&fx.alice),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
-    let bob_engine = LiveSyncCore::new_local(
-        Arc::clone(&fx.bob),
-        Arc::new(haven_core::relay::RelayManager::new()),
-    );
+    let alice_engine = LiveSyncCore::new_local(Arc::clone(&fx.alice.circle));
+    let bob_engine = LiveSyncCore::new_local(Arc::clone(&fx.bob.circle));
     let mut bob_bus = bob_engine.bus().subscribe();
 
-    let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = Arc::clone(&delivered);
-    let lines = capture_haven_log(async {
-        alice_engine
-            .start(std::slice::from_ref(&spec), &[])
-            .await
-            .expect("alice engine starts");
-        bob_engine
-            .start(std::slice::from_ref(&spec), &[])
-            .await
-            .expect("bob engine starts");
-        // A condition, not a duration: both REQs must be registered on the pool
-        // before the 445 goes out, or the relay has nobody to deliver it to.
-        assert!(
-            wait_until(Duration::from_secs(10), || async {
-                bob_engine.pool_subscription_count().await > 0
-                    && alice_engine.pool_subscription_count().await > 0
-            })
-            .await,
-            "both engines must register their REQ before the publish"
-        );
-
-        // The shipped publish path, so `RelayManager`'s own lines are in the
-        // capture too.
-        let manager = RelayManager::new();
-        manager
-            .publish_event(&location_event, &relays)
-            .await
-            .expect("the mock relay accepts the location");
-
-        observed.store(
-            wait_for_location(
-                &mut bob_bus,
-                &fx.nostr_group_id,
-                &fx.alice_keys.public_key().to_hex(),
-                Duration::from_secs(20),
+    let mut sent = vec![inbox_list.clone()];
+    let lines = Box::pin(capture_haven_log(async {
+        for engine in [&alice_engine, &bob_engine] {
+            engine
+                .start(std::slice::from_ref(&spec), &[])
+                .await
+                .expect("the engine starts");
+            // Answered to its end before the 445 goes out, so the relay has
+            // somebody to deliver it to.
+            within(
+                "the end of the circle's stored events",
+                engine.settles_until_for_test(|| engine.endpoint_settled_for_test(&relay_url)),
             )
-            .await,
-            std::sync::atomic::Ordering::SeqCst,
-        );
+            .await;
+        }
+
+        RelayManager::new()
+            .publish_event(&inbox_list, &relays)
+            .await
+            .expect("the mock relay accepts the list");
+        let (location, _, _) = fx
+            .alice
+            .circle
+            .seal_location_for_test(&fx.group, &LocationMessage::new(NEEDLE_LAT, NEEDLE_LON))
+            .await
+            .expect("alice sends a location to the circle");
+        sent.push(location);
+
+        // Anti-vacuity, before any absence is believed: the receive path really
+        // ran, to the decrypted location on Bob's bus.
+        until_location(&mut bob_bus, &fx.alice, NEEDLE_LAT).await;
 
         // The mid-session subscribe/unsubscribe pair: the two remaining places a
         // group id is in hand on this plane.
@@ -337,17 +231,11 @@ async fn a_two_engine_receive_path_logs_no_identifier() {
 
         let _ = alice_engine.stop().await;
         let _ = bob_engine.stop().await;
-    })
+    }))
     .await;
 
-    // Anti-vacuity, before any absence is believed: the receive path really ran…
-    assert!(
-        delivered.load(std::sync::atomic::Ordering::SeqCst),
-        "Bob's engine must receive, decrypt and emit Alice's kind-445 — without a \
-         real delivery the absences below prove nothing"
-    );
     let ours = haven_core_lines(&lines);
-    // …and it really logged, on both planes whose lines are the subject here.
+    // It really logged, on both planes whose lines are the subject here.
     assert_some_line_from(&ours, "haven_core::relay::live_sync");
     assert_some_line_from(&ours, "haven_core::relay::manager");
     assert!(
@@ -359,7 +247,7 @@ async fn a_two_engine_receive_path_logs_no_identifier() {
 
     assert_subscribe_states_a_bucket_not_a_roster(&ours);
 
-    let needles = needles(&fx, &url, &location_event);
+    let needles = needles(&fx, &url, &sent);
     assert_no_needles(
         &ours,
         &needles.iter().map(String::as_str).collect::<Vec<_>>(),

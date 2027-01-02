@@ -28,6 +28,7 @@ library;
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart' show GeolocatorPlatform;
@@ -45,8 +46,12 @@ import 'package:haven/src/services/ios_location_auth_service.dart';
 import 'package:haven/src/test_keys.dart';
 import 'package:haven/src/theme/theme.dart';
 import 'package:haven/src/widgets/common/long_message_snack_bar.dart';
+import 'package:haven/src/widgets/location/location_disclosure_dialog.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+// The store under shared_preferences, whose refusal is the subject.
+// ignore: depend_on_referenced_packages
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 
 import '../../helpers/log_capture.dart';
 
@@ -60,7 +65,7 @@ import '../../helpers/log_capture.dart';
 /// Extends the real [StateNotifier] subclass so the override type constraint
 /// is satisfied — NOT a value override, as required by the task spec.
 class _FakeDisclosureController extends LocationDisclosureController {
-  _FakeDisclosureController(this._result);
+  _FakeDisclosureController(this._result) : super(endBackgroundSends: () {});
 
   final bool _result;
 
@@ -375,6 +380,7 @@ Widget _buildApp({
     overrides: [
       backgroundSharingProvider.overrideWith(
         (_) => BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: ensurePermissions,
           isAndroid: isAndroid,
           // A test that supplies a session double is testing iOS, so take the
@@ -459,8 +465,134 @@ EnsurePermissionsFn _stubThatThrows() => () async {
 // Tests
 // =============================================================================
 
+/// A preference store that refuses every write of the
+/// background-sharing choice, as a full disk or a failing plugin does.
+class _RefusingStore extends InMemorySharedPreferencesStore {
+  _RefusingStore(Map<String, Object> initial, {required this.throws})
+    : super.withData({
+        for (final MapEntry(:key, :value) in initial.entries)
+          'flutter.$key': value,
+      });
+
+  /// Throws at the write instead of answering no.
+  final bool throws;
+
+  @override
+  Future<bool> setValue(String valueType, String key, Object value) async {
+    if (key != 'flutter.$kBackgroundSharingKey') {
+      return super.setValue(valueType, key, value);
+    }
+    if (throws) throw PlatformException(code: 'store');
+    return false;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('a store that refuses the choice', () {
+    void refuseWrites(Map<String, Object> initial, {required bool throws}) {
+      SharedPreferences.resetStatic();
+      final before = SharedPreferencesStorePlatform.instance;
+      SharedPreferencesStorePlatform.instance = _RefusingStore(
+        initial,
+        throws: throws,
+      );
+      addTearDown(() {
+        SharedPreferencesStorePlatform.instance = before;
+        SharedPreferences.resetStatic();
+      });
+    }
+
+    bool switchOn(WidgetTester tester) => tester
+        .widget<SwitchListTile>(find.byKey(WidgetKeys.backgroundSharingTile))
+        .value;
+
+    /// The error is the one snackbar, and a screen reader hears it as any
+    /// other: a live region.
+    void expectOnlyTheError(WidgetTester tester) {
+      final l10n = AppLocalizations.of(
+        tester.element(find.byType(LocationSettingsPage)),
+      );
+      expect(find.text(l10n.locationSettingsErrorSnack), findsOneWidget);
+      expect(find.text(l10n.locationSettingsDisabledSnack), findsNothing);
+      expect(find.text(l10n.locationSettingsEnabledSnack), findsNothing);
+      expect(find.text(l10n.locationSettingsBatteryOptSnack), findsNothing);
+      expect(
+        tester.getSemantics(find.text(l10n.locationSettingsErrorSnack)),
+        isSemantics(
+          label: l10n.locationSettingsErrorSnack,
+          isLiveRegion: true,
+          hasDismissAction: true,
+        ),
+      );
+    }
+
+    for (final throws in [false, true]) {
+      final how = throws ? 'throws' : 'answers no';
+
+      testWidgets('off, when it $how: the switch stays on and the page says '
+          'it failed, never that sharing is off', (tester) async {
+        refuseWrites({
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+          kLocationDisclosureBackgroundVersionKey: kBackgroundDisclosureVersion,
+        }, throws: throws);
+        await tester.pumpWidget(
+          _buildApp(
+            ensurePermissions: _stubThatThrows(),
+            fakeDisclosure: _FakeDisclosureController(false),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(switchOn(tester), isTrue, reason: 'premise');
+
+        await tester.tap(find.byKey(WidgetKeys.backgroundSharingTile));
+        await tester.pumpAndSettle();
+
+        expect(switchOn(tester), isTrue);
+        expectOnlyTheError(tester);
+      });
+
+      for (final battery in [false, true]) {
+        testWidgets('on, when it $how (battery exemption '
+            '${battery ? 'declined' : 'granted'}): the switch stays off, the '
+            'page says it failed, and nothing that follows a real change is '
+            'shown', (tester) async {
+          refuseWrites({
+            kLocationDisclosureBackgroundAcceptedKey: true,
+            kLocationDisclosureBackgroundVersionKey:
+                kBackgroundDisclosureVersion,
+          }, throws: throws);
+          // At the current disclosure without "Allow all the time": a change
+          // that is stored goes on to the all-time prompt.
+          final allTime = _FakeAllTime.missing();
+          await tester.pumpWidget(
+            _buildApp(
+              ensurePermissions: _stubReturning(
+                battery
+                    ? const EnsurePermissionsBatteryOptDenied()
+                    : const EnsurePermissionsGranted(),
+              ),
+              fakeDisclosure: _FakeDisclosureController(true),
+              isAndroid: true,
+              allTime: allTime,
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(switchOn(tester), isFalse, reason: 'premise');
+
+          await tester.tap(find.byKey(WidgetKeys.backgroundSharingTile));
+          await tester.pumpAndSettle();
+
+          expect(switchOn(tester), isFalse);
+          expect(find.byType(LocationDisclosureDialog), findsNothing);
+          expect(allTime.requests, 0);
+          expectOnlyTheError(tester);
+        });
+      }
+    }
+  });
 
   group('LocationSettingsPage', () {
     // -------------------------------------------------------------------------

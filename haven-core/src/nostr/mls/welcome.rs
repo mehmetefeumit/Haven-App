@@ -2,16 +2,16 @@
 //!
 //! # Why hold, not decrypt
 //!
-//! In the Dark Matter stack, feeding a gift-wrapped welcome (kind 1059) into
-//! `AccountDeviceSession::ingest` **auto-joins** the group and emits
+//! Feeding a gift-wrapped welcome (kind 1059) into MDK's runtime
+//! **auto-joins** the group and emits
 //! `GroupEvent::GroupJoined`. There is no "pending / declined" MLS state — the
 //! act of ingesting is the act of accepting. To preserve Haven's accept /
 //! decline UX (and Rule 10: a decline must leave no on-wire trace), Haven holds
 //! the **still-NIP-59-encrypted 1059 event** in this store and only ingests it
 //! when the user taps Accept:
 //!
-//! - **Accept** → hand the held 1059 to `SessionManager::accept_welcome`, which
-//!   ingests it (the engine peels + joins, emitting `GroupJoined`).
+//! - **Accept** → hand the held 1059 to [`super::accept_welcome`], which ingests it
+//!   (the engine peels + joins, emitting `GroupJoined`).
 //! - **Decline** → [`PendingWelcomeStore::remove_recording`] drops the held 1059
 //!   locally. It is never ingested, so no join commit, no self-remove, nothing
 //!   on the wire.
@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use nostr::{Event, EventId};
+use nostr::prelude::{Event, EventId};
 
 use crate::log_alias::{self, bucket, EventIdHex};
 
@@ -44,7 +44,7 @@ pub struct WelcomePreview {
     /// The inviter's public key (hex-encoded), from the NIP-59 seal author.
     ///
     /// Never empty, and always a well-formed public key: the preview is only
-    /// ever built by `SessionManager::preview_welcome`, which refuses a welcome
+    /// ever built by [`super::preview_welcome`], which refuses a welcome
     /// whose peel exposes no usable author rather than previewing a blank
     /// identity beside an Accept button.
     pub inviter_pubkey: String,
@@ -249,14 +249,14 @@ impl std::fmt::Debug for PendingWelcomeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{EventBuilder, Keys, Kind};
+    use nostr::prelude::{EventBuilder, FinalizeEvent, Keys, Kind};
 
     /// Builds a throwaway signed event to stand in for a held 1059 in store
     /// mechanics tests. (A real gift wrap is produced by the peeler; the store
     /// only ever treats the event as opaque held bytes keyed by its id.)
     fn fake_gift_wrap(tag: &str) -> Event {
         EventBuilder::new(Kind::Custom(1059), tag)
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .expect("sign test event")
     }
 

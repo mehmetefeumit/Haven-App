@@ -40,6 +40,7 @@ import 'package:haven/src/services/catchup_service.dart';
 import 'package:haven/src/services/relay_service.dart' show CatchupResult;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../mocks/mock_relay_service.dart';
 
 // ---------------------------------------------------------------------------
@@ -54,6 +55,7 @@ class _CountingRelayService extends MockRelayService {
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async {
     catchupCalls++;
@@ -86,11 +88,14 @@ void main() {
     test('runCatchup(isBackgroundWake:true) returns empty after sharing is '
         'disabled even if the timer fires before it is cancelled', () async {
       // Step 1: Sharing starts enabled.
-      SharedPreferences.setMockInitialValues({kBackgroundSharingKey: true,
-        kLocationDisclosureBackgroundAcceptedKey: true});
+      SharedPreferences.setMockInitialValues({
+        kBackgroundSharingKey: true,
+        kLocationDisclosureBackgroundAcceptedKey: true,
+      });
 
       final relay = _CountingRelayService();
       final service = CatchupService(
+        gate: fakeSendsGate(),
         relayService: relay,
         circleManagerFactory: () async => _FakeCircleManager(),
         ownPubkeyHex: () async => 'test_pubkey',
@@ -136,6 +141,7 @@ void main() {
 
         final relay = _CountingRelayService();
         final service = CatchupService(
+          gate: fakeSendsGate(),
           relayService: relay,
           circleManagerFactory: () async => _FakeCircleManager(),
           ownPubkeyHex: () async => 'test_pubkey',
@@ -182,10 +188,13 @@ void main() {
     test(
       'state transitions from true → false when setEnabled(false) is called',
       () async {
-        SharedPreferences.setMockInitialValues({kBackgroundSharingKey: true,
-        kLocationDisclosureBackgroundAcceptedKey: true});
+        SharedPreferences.setMockInitialValues({
+          kBackgroundSharingKey: true,
+          kLocationDisclosureBackgroundAcceptedKey: true,
+        });
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           ensurePermissions: () async {
             throw StateError('must not be called when disabling');
           },

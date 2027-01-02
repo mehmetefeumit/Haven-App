@@ -23,7 +23,6 @@ use haven_core::relay::fanout::{
 use helpers::drive::{through, ManualClock, Recorder};
 use helpers::stranded::{mls_db, split};
 use helpers::{create_key_package_event, setup_circle, CircleMember};
-use nostr::JsonUtil as _;
 
 const ONE: &str = "wss://one.left-canary4e8b.example.com";
 const TWO: &str = "wss://two.left-canary4e8b.example.com";
@@ -76,8 +75,8 @@ async fn package_of(member: &CircleMember) -> MemberKeyPackage {
 }
 
 /// The last event `transport` was handed.
-fn last_sent(transport: &ScriptedFanout) -> nostr::Event {
-    nostr::Event::from_json(
+fn last_sent(transport: &ScriptedFanout) -> nostr::prelude::Event {
+    nostr::prelude::Event::from_json(
         transport
             .calls()
             .pop()
@@ -89,7 +88,11 @@ fn last_sent(transport: &ScriptedFanout) -> nostr::Event {
 
 /// `admin` removes `member` from `group`, a relay acknowledging it; the
 /// removal commit is handed back.
-async fn removal_of(admin: &CircleMember, group: &GroupId, member: &CircleMember) -> nostr::Event {
+async fn removal_of(
+    admin: &CircleMember,
+    group: &GroupId,
+    member: &CircleMember,
+) -> nostr::prelude::Event {
     let transport = ScriptedFanout::default();
     transport.answer(ONE, [Answer::Accepted]);
     let outbox = Recorder::acking(true);
@@ -108,7 +111,11 @@ async fn removal_of(admin: &CircleMember, group: &GroupId, member: &CircleMember
 
 /// `admin` invites `member` to `group`, a relay acknowledging the invite;
 /// its Welcome's gift wrap is handed back.
-async fn invite_of(admin: &CircleMember, group: &GroupId, member: &CircleMember) -> nostr::Event {
+async fn invite_of(
+    admin: &CircleMember,
+    group: &GroupId,
+    member: &CircleMember,
+) -> nostr::prelude::Event {
     let package = package_of(member).await;
     let transport = ScriptedFanout::default();
     transport.answer(ONE, [Answer::Accepted]);
@@ -133,7 +140,7 @@ async fn leave_pressed(
     transport: &ScriptedFanout,
     member: &CircleMember,
     group: &GroupId,
-) -> nostr::Event {
+) -> nostr::prelude::Event {
     let pressed = driver
         .leave(&member.circle, group, &member.keys.public_key())
         .await
@@ -396,8 +403,8 @@ async fn a_rejoin_after_a_completed_leave_carries_no_stale_leave_request() {
     // the forget: the invite is made once the wall clock has passed the
     // second the forget was made in. At most one second, and no race — the
     // outcome is fixed once that second has passed.
-    let forgotten_by = nostr::Timestamp::now().as_secs();
-    while nostr::Timestamp::now().as_secs() <= forgotten_by {
+    let forgotten_by = nostr::prelude::Timestamp::now().as_secs();
+    while nostr::prelude::Timestamp::now().as_secs() <= forgotten_by {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let _ = removal_of(&admin, &group, &member).await;
@@ -620,7 +627,7 @@ async fn a_removal_owing_a_relay(
     admin: &CircleMember,
     group: &GroupId,
     target: &CircleMember,
-) -> nostr::Event {
+) -> nostr::prelude::Event {
     let transport = ScriptedFanout::default();
     transport.answer(ONE, [Answer::Accepted]);
     transport.answer(TWO, [Answer::Silent]);
@@ -635,7 +642,7 @@ async fn a_removal_owing_a_relay(
         haven_core::relay::fanout::EvolutionStatus::Confirmed,
         "premise: applied on ONE's acknowledgement",
     );
-    nostr::Event::from_json(
+    nostr::prelude::Event::from_json(
         transport
             .calls()
             .into_iter()
@@ -877,7 +884,11 @@ async fn a_rejoin_deletes_the_groups_fanout_rows() {
 /// `admin` removes `member`, who never sees it, and invites them back:
 /// accepted, the Welcome would replace `member`'s still-active copy, which
 /// MDK does only on consent. The gift wrap is handed back, held.
-async fn an_offer(admin: &CircleMember, group: &GroupId, member: &CircleMember) -> nostr::Event {
+async fn an_offer(
+    admin: &CircleMember,
+    group: &GroupId,
+    member: &CircleMember,
+) -> nostr::prelude::Event {
     let _ = removal_of(admin, group, member).await;
     let welcome = invite_of(admin, group, member).await;
     member
@@ -1300,18 +1311,19 @@ async fn a_rejoin_offer_for_a_circle_being_left_is_declined() {
 /// `welcome`, opened with `invitee`'s keys and wrapped again by `sealer`:
 /// the same MLS Welcome, from a seal author who did not write it.
 async fn rewrapped(
-    welcome: &nostr::Event,
-    invitee: &nostr::Keys,
-    sealer: &nostr::Keys,
-) -> nostr::Event {
+    welcome: &nostr::prelude::Event,
+    invitee: &nostr::prelude::Keys,
+    sealer: &nostr::prelude::Keys,
+) -> nostr::prelude::Event {
     use nostr::nips::nip44;
     let seal = nip44::decrypt(invitee.secret_key(), &welcome.pubkey, &welcome.content)
         .expect("the wrap opens");
-    let seal = nostr::Event::from_json(seal).expect("a seal");
+    let seal = nostr::prelude::Event::from_json(seal).expect("a seal");
     let rumor =
         nip44::decrypt(invitee.secret_key(), &seal.pubkey, &seal.content).expect("the seal opens");
-    let rumor: nostr::UnsignedEvent = nostr::UnsignedEvent::from_json(rumor).expect("a rumor");
-    let forged = nostr::EventBuilder::new(rumor.kind, rumor.content.clone())
+    let rumor: nostr::prelude::UnsignedEvent =
+        nostr::prelude::UnsignedEvent::from_json(rumor).expect("a rumor");
+    let forged = nostr::prelude::EventBuilder::new(rumor.kind, rumor.content.clone())
         .tags(rumor.tags.clone())
         .custom_created_at(rumor.created_at)
         .build(sealer.public_key());
@@ -1334,7 +1346,7 @@ async fn welcomer_mismatch_forgets_group() {
             let (admin, _, group) = split(fx);
             let member = CircleMember::new();
             let welcome = invite_of(&admin, &group, &member).await;
-            let stranger = nostr::Keys::generate();
+            let stranger = nostr::prelude::Keys::generate();
             let welcome = if honest {
                 welcome
             } else {
@@ -1570,7 +1582,7 @@ async fn a_welcomer_mismatch_over_a_removed_copy_ends_its_circle() {
             let welcome = if honest {
                 welcome
             } else {
-                rewrapped(&welcome, &member.keys, &nostr::Keys::generate()).await
+                rewrapped(&welcome, &member.keys, &nostr::prelude::Keys::generate()).await
             };
             let _ = member
                 .session()
@@ -1829,7 +1841,7 @@ async fn a_rejoin_offer_whose_author_is_not_the_inviter_is_declined() {
     let member = others.remove(0);
     let _ = removal_of(&admin, &group, &member).await;
     let welcome = invite_of(&admin, &group, &member).await;
-    let welcome = rewrapped(&welcome, &member.keys, &nostr::Keys::generate()).await;
+    let welcome = rewrapped(&welcome, &member.keys, &nostr::prelude::Keys::generate()).await;
     member
         .circle
         .process_gift_wrapped_invitation(&member.keys, &welcome)

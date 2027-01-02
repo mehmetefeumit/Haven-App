@@ -19,7 +19,8 @@ use haven_core::circle::{
     PRODUCTION_INBOX_RELAYS,
 };
 use haven_core::relay::dedup_relay_targets;
-use nostr::Kind;
+use haven_core::relay::dial_witness::DialWatch;
+use nostr::prelude::Kind;
 use proptest::prelude::*;
 
 // Counter for unique test paths so parallel test runs don't collide.
@@ -103,9 +104,13 @@ fn seed_then_reopen_remembers_sentinel() {
 #[tokio::test(flavor = "current_thread")]
 async fn an_old_seed_inbox_list_loses_the_gated_relay_when_the_manager_opens_and_only_once() {
     let dir = tempfile::TempDir::new().expect("temp dir");
-    let keys = nostr::Keys::generate();
+    let keys = nostr::prelude::Keys::generate();
     let old_seed = PRODUCTION_DEFAULT_RELAYS;
     let gated = "wss://relay.damus.io";
+    // Both lists name production relays, and no test may reach one.
+    let Ok(watch) = DialWatch::arm() else {
+        panic!("this binary's only watch");
+    };
     assert!(
         old_seed.contains(&gated) && !PRODUCTION_INBOX_RELAYS.contains(&gated),
         "non-vacuity: the old seed held the gated relay and the new one does not"
@@ -137,13 +142,12 @@ async fn an_old_seed_inbox_list_loses_the_gated_relay_when_the_manager_opens_and
     );
     {
         let manager = opened.expect("opened");
-        assert_eq!(
-            manager.list_user_relays(RelayType::Inbox).unwrap(),
-            PRODUCTION_INBOX_RELAYS
+        assert!(
+            manager.list_user_relays(RelayType::Inbox).unwrap() == PRODUCTION_INBOX_RELAYS,
+            "the inbox list is not the current seed",
         );
-        assert_eq!(
-            manager.list_user_relays(RelayType::KeyPackage).unwrap(),
-            old_seed,
+        assert!(
+            manager.list_user_relays(RelayType::KeyPackage).unwrap() == old_seed,
             "the KeyPackage list keeps the relay, which serves KeyPackages"
         );
         manager.add_user_relay(gated, RelayType::Inbox).unwrap();
@@ -156,6 +160,10 @@ async fn an_old_seed_inbox_list_loses_the_gated_relay_when_the_manager_opens_and
             .iter()
             .any(|u| u == gated),
         "re-added by the user after the retirement, so it stays"
+    );
+    assert!(
+        watch.dials().is_empty(),
+        "opening the manager dialled a relay"
     );
 }
 
@@ -205,12 +213,15 @@ fn publish_targets_are_exactly_the_user_list() {
     // Two-plane invariant (I2): targets are EXACTLY the stored user list,
     // verbatim and in order — never a force-union with anything else. The
     // seeded defaults appear only because they are in the user's own list.
-    assert_eq!(targets, user);
+    assert!(targets == user, "the targets are not the stored list");
 
     // Leak invariant (I1): a user whose list does NOT contain a given default
     // never has it injected. nostr.wine is not a production default.
     let custom_only = dedup_relay_targets(&["wss://nostr.wine".to_string()]);
-    assert_eq!(custom_only, vec!["wss://nostr.wine".to_string()]);
+    assert!(
+        custom_only == ["wss://nostr.wine"],
+        "the targets of a custom-only list are not that list",
+    );
     for d in PRODUCTION_DEFAULT_RELAYS {
         assert!(
             !custom_only.iter().any(|u| u.starts_with(d)),
@@ -382,8 +393,7 @@ proptest! {
         for t in &targets {
             prop_assert!(
                 expected_keys.contains(&dedup_key_oracle(t)),
-                "output relay not present in user input (injected): {}",
-                t
+                "an output relay is not in the user's input (injected)"
             );
         }
 

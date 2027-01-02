@@ -55,14 +55,15 @@ private let HAVEN_RUNNER_LOG = OSLog(subsystem: "haven_ios", category: "runner")
   // M7-D: BGTask handler. Retained as a property so its CLLocationManager,
   // channel reference, and registration state survive for the app's lifetime.
   // `registerBGTask()` MUST run before `super.application(_:didFinish...)`
-  // returns — Apple's hard contract for BGTaskScheduler.register.
-  private let bgTaskHandler = HavenBGTaskHandler()
+  // returns — Apple's hard contract for BGTaskScheduler.register. `@objc` on
+  // this and the next two handlers: RunnerTests reads them through the runtime.
+  @objc private let bgTaskHandler = HavenBGTaskHandler()
 
   // M7-D: SLC handler. Retained as a property (mirrors locationAuthHandler
   // pattern). Holds a strong FlutterMethodChannel reference so neither the
   // CLLocationManager nor the channel deallocate while the app is running or
   // during a background SLC relaunch.
-  private lazy var slcHandler: HavenSLCHandler = HavenSLCHandler(bgTaskHandler: bgTaskHandler)
+  @objc private lazy var slcHandler: HavenSLCHandler = HavenSLCHandler(bgTaskHandler: bgTaskHandler)
 
   // CoreLocation background session objects (CLBackgroundActivitySession /
   // CLServiceSession). Retained for the app's lifetime: DEALLOCATION
@@ -74,7 +75,7 @@ private let HAVEN_RUNNER_LOG = OSLog(subsystem: "haven_ios", category: "runner")
   // delegate and the live event sink must survive every background
   // transition, and a local would deallocate the stream when
   // didFinishLaunching returns.
-  private let locationStreamHandler = HavenLocationStreamHandler()
+  @objc private let locationStreamHandler = HavenLocationStreamHandler()
 
   // Tells Dart the default network changed, so the live-sync engine re-dials
   // sockets the old network carried.
@@ -139,6 +140,11 @@ private let HAVEN_RUNNER_LOG = OSLog(subsystem: "haven_ios", category: "runner")
 
     // Register the background-session arm/disarm/status channel.
     backgroundSessionHandler.register(with: messenger)
+
+    // Each tells Dart, over that channel, when a background task it holds
+    // expires.
+    bgTaskHandler.sessionHandler = backgroundSessionHandler
+    slcHandler.sessionHandler = backgroundSessionHandler
 
     // The two handlers share one tier decision: the session handler owns the
     // Always-confirmed predicate, the stream handler applies the indicator

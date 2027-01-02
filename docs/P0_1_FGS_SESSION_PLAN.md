@@ -1,5 +1,10 @@
 # P0-1 — Android background publishing is dead: fix plan
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 **Status:** FIXED 2026-08-03 — see §2b. The architecture is (b″) plus one piece
 neither branch had named: the release on the way down has to be DURABLE, not
 instantaneous. §3 still lands independently. §4-§7 are the routing design, which

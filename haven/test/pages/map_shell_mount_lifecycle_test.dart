@@ -103,8 +103,35 @@ void main() {
           'Future<void> beforeMissedPause() => '
           'ref.read(backgroundSharingProvider.notifier).loaded;',
         ),
-        reason: 'a pause that read the consent still loading takes the '
+        reason:
+            'a pause that read the consent still loading takes the '
             'sharing-off branch: on Android nothing is handed to the service',
+      );
+    });
+
+    // What it does is driven in `change_taken_mark_test.dart`.
+    test("a background isolate's word that a relay took a change is read at a "
+        "mount in front, and at every resume after the service's last cycle "
+        'and before the 30 s debounce', () {
+      const read = '_settleChangeTakenMark();';
+      final init = _flat(
+        methodSource(source, className: '_MapShellState', method: 'initState'),
+      );
+      expect(init, contains('gateMount(); if (appIsResumed()) $read'));
+      final resume = _flat(
+        methodSource(source, className: '_MapShellState', method: '_onResumed'),
+      );
+      expect(read.allMatches(resume), hasLength(1));
+      final at = resume.indexOf(read);
+      expect(at, greaterThan(resume.indexOf('.waitUntilIdle()')));
+      expect(at, lessThan(resume.indexOf('_endMlsSessionHandoff();')));
+      expect(at, lessThan(resume.indexOf('resumeExtrasDue(')));
+      expect(
+        _flat(source),
+        contains(
+          'ref .read(changeTakenMarkProvider) '
+          '.settle(ref.read(clockSkewDetectorProvider))',
+        ),
       );
     });
 
@@ -156,20 +183,25 @@ void main() {
       expect(
         resumed,
         contains('if (!resumeExtrasDue()) return;'),
-        reason: "the resume debounce is the gate's, which pays an owed "
+        reason:
+            "the resume debounce is the gate's, which pays an owed "
             'start-up at a resume it debounces',
       );
       expect(
         contact,
-        contains('await _publishPool?.initialize(); '
-            'if (!mounted || !stillInFront()) return;'),
-        reason: 'a pause landing during the pool open did not stop the rest '
+        contains(
+          'await _publishPool?.initialize(); '
+          'if (!mounted || !stillInFront()) return;',
+        ),
+        reason:
+            'a pause landing during the pool open did not stop the rest '
             'of the contact',
       );
       expect(
         resumed,
         contains('unawaited(_carryOnLeaves());'),
-        reason: 'a leave this device asked for is carried on by nothing '
+        reason:
+            'a leave this device asked for is carried on by nothing '
             'until the next launch',
       );
     });
@@ -247,8 +279,7 @@ void main() {
       );
     });
 
-    test("MapShell hands the gate the location service's launch reports",
-        () {
+    test("MapShell hands the gate the location service's launch reports", () {
       expect(
         _flat(source),
         contains(
@@ -256,7 +287,8 @@ void main() {
           '_geolocatorService?.locationLaunches ?? '
           'const Stream<void>.empty();',
         ),
-        reason: 'a flag the native side sets after the mount read it would '
+        reason:
+            'a flag the native side sets after the mount read it would '
             'never be read again in a process no lifecycle message reaches',
       );
     });
@@ -275,10 +307,12 @@ void main() {
       final roster = body.indexOf(
         'ref.read(circlesProvider.future).timeout(kConsentArmBound)',
       );
-      expect(
-        [loaded, sharing, disclosure, roster],
-        everyElement(isNonNegative),
-      );
+      expect([
+        loaded,
+        sharing,
+        disclosure,
+        roster,
+      ], everyElement(isNonNegative));
       expect(loaded, lessThan(sharing));
       expect(sharing, lessThan(disclosure));
       expect(
@@ -306,7 +340,8 @@ void main() {
       expect(
         paused.indexOf('final launch = takeLaunchSession();', edge),
         greaterThan(edge),
-        reason: 'a relaunch whose pause raced the consent load never starts '
+        reason:
+            'a relaunch whose pause raced the consent load never starts '
             'its session',
       );
       expect(

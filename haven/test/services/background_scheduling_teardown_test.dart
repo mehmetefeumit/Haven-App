@@ -183,6 +183,7 @@ void main() {
         await initial.setBool(kLocationDisclosureBackgroundAcceptedKey, true);
 
         final notifier = BackgroundSharingNotifier(
+          endBackgroundSends: () {},
           // stubThatThrows proves the permission fn is NOT called when
           // disabling.
           ensurePermissions: () async {
@@ -237,6 +238,7 @@ void main() {
 
       // Non-Android seam: no permission check → enable proceeds directly.
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
       );
@@ -299,6 +301,7 @@ void main() {
       await initial.setBool(kBackgroundSharingKey, true);
 
       final notifier = BackgroundSharingNotifier(
+        endBackgroundSends: () {},
         ensurePermissions: () async {
           throw StateError('should not be called');
         },

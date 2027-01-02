@@ -500,6 +500,8 @@ register-negative main#1/run_negative_phase#?/sleep:3#1 charge JOB_REGISTER_TIME
 force-run */force_run_until_marker#1/sleep:1#1 charge MARKER_TIMEOUT + FORCE_RUN_ROUND_POLL
 force-run-tail */force_run_until_marker#1/wait_for_marker#1/sleep:2#1 within force-run it waits only what is left of force-run's own deadline
 setup-marker main#1/phase_a#1/wait_for_marker#1/sleep:2#1 charge MARKER_TIMEOUT + 2
+# The read-back of the "Allow all the time" grant the worker's send permission rests on.
+grant-read main#1/phase_a#1/grant_background_location#1/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS
 # Phase B's restart: the AVD-name read, the power-off, then the wait for the powered-off
 # guest's emulator to exit (a wall-clock loop, one tick past its bound).
 restart-avd main#1/phase_b#1/restart_guest#1/timeout:ADB_READ_SECS#1 charge ADB_READ_SECS

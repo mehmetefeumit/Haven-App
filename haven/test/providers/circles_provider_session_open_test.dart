@@ -36,7 +36,9 @@ class _ScriptedBridge implements RustLibApi {
     required List<int> identitySecretBytes,
   }) async {
     opens++;
-    if (guardHeld) throw StateError('an MLS session is already open');
+    if (guardHeld) {
+      throw const OpenFailureFfi(kind: OpenFailureKindFfi.sessionHeld);
+    }
     return manager;
   }
 

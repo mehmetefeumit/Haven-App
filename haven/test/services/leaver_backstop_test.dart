@@ -10,6 +10,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 
 import '../helpers/fake_change_driver.dart';
@@ -19,28 +20,36 @@ void main() {
   const a = [1, 1, 1];
   const b = [2, 2, 2];
 
-  ({LeaverBackstop backstop, FakeChangeDriver driver, _Roster manager})
-  build({DateTime Function()? clock}) => (
+  ({LeaverBackstop backstop, FakeChangeDriver driver, _Roster manager}) build({
+    DateTime Function()? clock,
+  }) => (
     backstop: LeaverBackstop(clock: clock),
     driver: FakeChangeDriver(),
     manager: _Roster([a, b]),
   );
 
-  test('a background plane asks every circle once, claiming no foreground',
-      () async {
-    final t = build();
+  test(
+    'a background plane asks every circle once, claiming no foreground',
+    () async {
+      final t = build();
 
-    final carried = await t.backstop.carryOn(
-      manager: t.manager,
-      driver: t.driver,
-    );
+      final carried = await t.backstop.carryOn(
+        manager: t.manager,
+        driver: t.driver,
+        background: unreadBackgroundSends,
+      );
 
-    expect(carried.left, isEmpty, reason: 'no circle has a leave: none ended');
-    expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
-    expect(t.driver.groupIds, [a, b]);
-    expect(t.driver.managers, everyElement(same(t.manager)));
-    expect(t.driver.foregrounds, [false, false]);
-  });
+      expect(
+        carried.left,
+        isEmpty,
+        reason: 'no circle has a leave: none ended',
+      );
+      expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
+      expect(t.driver.groupIds, [a, b]);
+      expect(t.driver.managers, everyElement(same(t.manager)));
+      expect(t.driver.foregrounds, [false, false]);
+    },
+  );
 
   test('a foreground plane claims the foreground, and a pause stops it at '
       'the next circle', () async {
@@ -51,6 +60,7 @@ void main() {
     await t.backstop.carryOn(
       manager: t.manager,
       driver: driver,
+      background: unreadBackgroundSends,
       inFront: () => resumed,
     );
 
@@ -58,49 +68,60 @@ void main() {
     expect(driver.foregrounds, [true]);
   });
 
-  test('a leave refused until an admin steps down ends unmade: never asked '
-      'for again, never handed back as left, and said with fixed text',
-      () async {
-    final capture = LogCapture.install();
+  test('a leave the core could not carry on now still stands: asked for again '
+      'at the next wake, and never handed back as left', () async {
+    for (final status in [
+      LeaveStatusFfi.adminMustStepDown,
+      LeaveStatusFfi.circleNotFound,
+      LeaveStatusFfi.foregroundOnly,
+      LeaveStatusFfi.engineHeld,
+    ]) {
+      final t = build();
+      t.driver.resumeLeaveOutcomes = {
+        a.join(','): LeaveOutcomeFfi(
+          status: status,
+          changeNewlyAccepted: false,
+        ),
+      };
+
+      Future<LeaveCarryOn> wake() => t.backstop.carryOn(
+        manager: t.manager,
+        driver: t.driver,
+        background: unreadBackgroundSends,
+        inFront: () => true,
+      );
+      final carried = await wake();
+      expect(carried.left, isEmpty, reason: status.name);
+      expect(carried.standing, isTrue, reason: status.name);
+
+      await wake();
+      expect(
+        t.driver.groupIds.where((id) => id!.join(',') == a.join(',')),
+        hasLength(2),
+        reason: status.name,
+      );
+    }
+  });
+
+  test('a leave that ended is handed back by its public id', () async {
     final t = build();
     t.driver.resumeLeaveOutcomes = {
       a.join(','): const LeaveOutcomeFfi(
-        status: LeaveStatusFfi.adminMustStepDown,
+        status: LeaveStatusFfi.completed,
+        changeNewlyAccepted: false,
       ),
     };
 
     final carried = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
       inFront: () => true,
     );
 
-    expect(carried.left, isEmpty);
-    expect(t.driver.calls, ['resumeLeave', 'resumeLeave']);
-    capture
-      ..assertContains('[Leave] carry-on ended unmade')
-      ..assertNoNeedles([_hex(a), _hex(_nostrIdOf(a)), 'wss://circle.example']);
-  });
-
-  test('a leave that ended, or whose circle is gone, is handed back by its '
-      'public id', () async {
-    final t = build();
-    t.driver.resumeLeaveOutcomes = {
-      a.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.completed),
-      b.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.circleNotFound),
-    };
-
-    final carried = await t.backstop.carryOn(
-      manager: t.manager,
-      driver: t.driver,
-      inFront: () => true,
-    );
-
-    expect(carried.left.map((c) => c.mlsGroupId), [a, b]);
-    expect(carried.left.map((c) => c.nostrGroupId), [
-      _nostrIdOf(a),
-      _nostrIdOf(b),
-    ]);
+    expect(carried.left.map((c) => c.mlsGroupId), [a]);
+    expect(carried.left.map((c) => c.nostrGroupId), [_nostrIdOf(a)]);
+    expect(carried.standing, isFalse);
   });
 
   test('a standing leave is asked again at the next wake, never twice in one, '
@@ -112,15 +133,18 @@ void main() {
       a.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.pending,
         retryAfterMs: BigInt.zero,
+        changeNewlyAccepted: false,
       ),
       b.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.proposed,
         retryAfterMs: BigInt.from(30000),
+        changeNewlyAccepted: false,
       ),
     };
     Future<void> wake() => t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
       inFront: () => true,
     );
 
@@ -129,11 +153,11 @@ void main() {
 
     now = now.add(const Duration(seconds: 29));
     await wake();
-    expect(
-      t.driver.groupIds,
-      [a, b, a],
-      reason: 'b was asked again inside the 30 s its last answer named',
-    );
+    expect(t.driver.groupIds, [
+      a,
+      b,
+      a,
+    ], reason: 'b was asked again inside the 30 s its last answer named');
 
     now = now.add(const Duration(seconds: 1));
     await wake();
@@ -148,20 +172,30 @@ void main() {
       a.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.proposed,
         retryAfterMs: BigInt.from(60000),
+        changeNewlyAccepted: false,
       ),
     };
-    await t.backstop.carryOn(manager: t.manager, driver: t.driver);
-    now = now.add(const Duration(seconds: 10));
-
-    await t.backstop.carryOn(manager: t.manager, driver: t.driver);
-    expect(
-      t.driver.groupIds,
-      [a, b, b],
-      reason: 'premise: a is inside its wait',
-    );
     await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
+    );
+    now = now.add(const Duration(seconds: 10));
+
+    await t.backstop.carryOn(
+      manager: t.manager,
+      background: unreadBackgroundSends,
+      driver: t.driver,
+    );
+    expect(t.driver.groupIds, [
+      a,
+      b,
+      b,
+    ], reason: 'premise: a is inside its wait');
+    await t.backstop.carryOn(
+      manager: t.manager,
+      driver: t.driver,
+      background: unreadBackgroundSends,
       pastWaits: true,
     );
 
@@ -176,13 +210,18 @@ void main() {
       a.join(','): LeaveOutcomeFfi(
         status: LeaveStatusFfi.proposed,
         retryAfterMs: BigInt.from(60000),
+        changeNewlyAccepted: false,
       ),
-      b.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.pending),
+      b.join(','): const LeaveOutcomeFfi(
+        status: LeaveStatusFfi.pending,
+        changeNewlyAccepted: false,
+      ),
     };
 
     final first = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
     );
     expect(first.namedWait, const Duration(seconds: 60));
     expect(first.unnamedStanding, isTrue);
@@ -192,6 +231,7 @@ void main() {
     final later = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
     );
     expect(
       later.namedWait,
@@ -204,6 +244,7 @@ void main() {
     final forgotten = await t.backstop.carryOn(
       manager: t.manager,
       driver: t.driver,
+      background: unreadBackgroundSends,
     );
     expect(forgotten.standing, isFalse, reason: 'a forgotten wait still held');
   });
@@ -215,12 +256,16 @@ void main() {
     final driver = _FailingFor(a);
     t.driver.resumeLeaveOutcomes = {};
     driver.resumeLeaveOutcomes = {
-      b.join(','): const LeaveOutcomeFfi(status: LeaveStatusFfi.completed),
+      b.join(','): const LeaveOutcomeFfi(
+        status: LeaveStatusFfi.completed,
+        changeNewlyAccepted: false,
+      ),
     };
 
     final carried = await t.backstop.carryOn(
       manager: t.manager,
       driver: driver,
+      background: unreadBackgroundSends,
     );
 
     expect(carried.left.map((c) => c.mlsGroupId), [b]);
@@ -233,22 +278,25 @@ void main() {
     ]);
   });
 
-  test('an unreadable roster asks nothing and says so with a type alone',
-      () async {
-    final capture = LogCapture.install();
-    final t = build();
+  test(
+    'an unreadable roster asks nothing and says so with a type alone',
+    () async {
+      final capture = LogCapture.install();
+      final t = build();
 
-    final carried = await t.backstop.carryOn(
-      manager: _Roster.unreadable(),
-      driver: t.driver,
-      inFront: () => true,
-    );
+      final carried = await t.backstop.carryOn(
+        manager: _Roster.unreadable(),
+        driver: t.driver,
+        background: unreadBackgroundSends,
+        inFront: () => true,
+      );
 
-    expect(carried.left, isEmpty);
-    expect(t.driver.calls, isEmpty);
-    expect(capture.joined, contains('[Leave] carry-on: circles unreadable'));
-    capture.assertNoNeedles([_Roster.planted]);
-  });
+      expect(carried.left, isEmpty);
+      expect(t.driver.calls, isEmpty);
+      expect(capture.joined, contains('[Leave] carry-on: circles unreadable'));
+      capture.assertNoNeedles([_Roster.planted]);
+    },
+  );
 }
 
 List<int> _nostrIdOf(List<int> groupId) => [for (final x in groupId) x + 100];
@@ -269,7 +317,8 @@ class _FailingFor extends FakeChangeDriver {
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) {
     if (mlsGroupId.join(',') == failing.join(',')) {
       return Future.error(StateError(planted));
@@ -277,12 +326,14 @@ class _FailingFor extends FakeChangeDriver {
     return super.resumeLeave(
       circle: circle,
       mlsGroupId: mlsGroupId,
-      foreground: foreground,
+      inFront: inFront,
+      background: background,
     );
   }
 }
 
-/// A driver that runs [onCall] inside each `resumeLeave`, before answering.
+/// A driver that runs [onCall] inside each `resumeLeave`, once the core has
+/// been told and before it answers.
 class _OnCall extends FakeChangeDriver {
   _OnCall(this.onCall);
 
@@ -292,14 +343,17 @@ class _OnCall extends FakeChangeDriver {
   Future<LeaveOutcomeFfi> resumeLeave({
     required CircleManagerFfi circle,
     required List<int> mlsGroupId,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) {
-    onCall();
-    return super.resumeLeave(
+    final answer = super.resumeLeave(
       circle: circle,
       mlsGroupId: mlsGroupId,
-      foreground: foreground,
+      inFront: inFront,
+      background: background,
     );
+    onCall();
+    return answer;
   }
 }
 

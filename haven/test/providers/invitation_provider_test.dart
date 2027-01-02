@@ -18,11 +18,13 @@ import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/invitation_provider.dart';
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
 import 'package:haven/src/services/relay_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/circle_service_retention_stubs.dart';
 import '../mocks/mock_circle_service.dart';
@@ -166,18 +168,20 @@ void main() {
       expect(
         relay.lastFetchSince,
         _now.subtract(const Duration(days: 7)),
-        reason: 'a narrower window never fetches a wrap backdated past it, and '
+        reason:
+            'a narrower window never fetches a wrap backdated past it, and '
             "a wider one asks for more than the engine's own inbox lookback",
       );
       expect(inboxGiftWrapLookback, fallbackInboxGiftWrapLookback);
     });
 
     test("the lookback's fallback mirrors INBOX_GIFTWRAP_LOOKBACK_SECS", () {
-      final match = RegExp(
-        r'pub const INBOX_GIFTWRAP_LOOKBACK_SECS: i64 = ([\d_]+);',
-      ).firstMatch(
-        File('../haven-core/src/relay/cursor.rs').readAsStringSync(),
-      );
+      final match =
+          RegExp(
+            r'pub const INBOX_GIFTWRAP_LOOKBACK_SECS: i64 = ([\d_]+);',
+          ).firstMatch(
+            File('../haven-core/src/relay/cursor.rs').readAsStringSync(),
+          );
       expect(match, isNotNull, reason: 'the Rust constant moved or changed');
       expect(
         Duration(seconds: int.parse(match!.group(1)!.replaceAll('_', ''))),
@@ -617,7 +621,6 @@ class _MockCircleServiceWithInvitations
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -658,6 +661,7 @@ class _MockCircleServiceWithInvitations
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -669,7 +673,6 @@ class _MockCircleServiceWithInvitations
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock circle service that throws on getPendingInvitations.
@@ -703,7 +706,6 @@ class _ThrowingCircleServiceInvitations
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -744,6 +746,7 @@ class _ThrowingCircleServiceInvitations
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -755,7 +758,6 @@ class _ThrowingCircleServiceInvitations
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock circle service that throws on processGiftWrappedInvitation.
@@ -780,7 +782,6 @@ class _MockCircleServiceThrowsOnProcess
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -821,6 +822,7 @@ class _MockCircleServiceThrowsOnProcess
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -832,7 +834,6 @@ class _MockCircleServiceThrowsOnProcess
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock identity service for testing.
@@ -895,24 +896,27 @@ class _MockIdentityService implements IdentityService {
 }
 
 /// Mock relay service for testing.
-class _MockRelayService implements RelayService {
+class _MockRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -922,7 +926,8 @@ class _MockRelayService implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => const RelayListMaintenanceResult.failed();
 
   @override
@@ -1013,7 +1018,6 @@ class _MockCircleServiceReturnsNull
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -1049,6 +1053,7 @@ class _MockCircleServiceReturnsNull
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -1060,7 +1065,6 @@ class _MockCircleServiceReturnsNull
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }
 
 /// Mock service for mixed-batch tests: the first call returns a real
@@ -1084,7 +1088,6 @@ class _MockCircleServiceMixedBatch
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -1134,6 +1137,7 @@ class _MockCircleServiceMixedBatch
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -1145,5 +1149,4 @@ class _MockCircleServiceMixedBatch
     required List<int> identitySecretBytes,
     required List<String> eventIds,
   }) async => throw UnimplementedError();
-
 }

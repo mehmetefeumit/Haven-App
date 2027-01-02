@@ -285,6 +285,38 @@ actually weakened also fails, so stale allowances cannot accumulate.
 *justified*. It can only force it to be named in the diff, where review sees it.
 That is a visibility mechanism, not a correctness one, and the script says so.
 
+## At an MDK bump
+
+Rule 13 fails until `pinned_dependencies.mdk_rev` names the revision
+`haven-core/Cargo.toml` pins. Change it only with these five steps, each read from
+the pinned source and never from the manifest as it stands:
+
+1. Set `pinned_dependencies.mdk_rev` to the new revision.
+2. Re-read the kind constants of every MDK crate Haven builds, and say for each
+   kind whether Haven sends it, reads it or never meets it, and what holds it
+   off. In `transport-nostr-peeler/src/lib.rs`: 445, 1059, 444, 442 and 1159. In
+   `transport-nostr-adapter/src/`: 30443, 5, 10002 and 10050. In `cgka-engine`:
+   450 (the leaf proof's signing template) and the kinds Haven has no use for,
+   459 to 461 (private KeyPackages) and 462 and 463 (a replacement group's
+   KeyPackages). In `cgka-traits`: 490 (the newer identity proof), and the kinds
+   of the events carried inside a group message, 5, 7, 9, 1009, 1200, 1210,
+   1984, 1985 and 4891 (`app_event.rs`), none of which Haven builds; it reads the
+   content of no inner kind but its own location update
+   (`inner_location_content`). In `marmot-pairing`, which
+   comes in with the adapter: 452 to 456 (device pairing), which Haven never
+   calls. What holds 442, 462, 463 and 490 off is that every open keeps MDK's
+   post-quantum hold and turns both of its upgrade tiers off
+   (`haven-core/src/nostr/mls/open.rs`); 459 to 461 and 1159 are driven only by
+   `marmot-app`, which Haven does not depend on. A kind the peeler can build or
+   read gets an entry in the manifest even when Haven never sends it. For a kind declared
+   "never sent", follow every caller of its constructor; one a shipped build can
+   reach goes to the owner before anything is printed.
+3. Run the gate and declare each undeclared token with its kind and what the site
+   does with it: sends, signs, compares, or test support only.
+4. Correct every note and statement that names code the bump removed. A symbol is
+   pointed at whatever carries the promise now, never at the nearest name.
+5. Repeat all of it at the next bump, a point release included.
+
 ## What the gate cannot prove
 
 Stated plainly, because a guard that overclaims is worse than one that does not
@@ -292,12 +324,13 @@ exist:
 
 * **Event-kind enumeration is necessary but not sufficient.** Kinds 445, 1059
   and the 444 rumor are built out-of-tree in the rev-pinned
-  `transport-nostr-peeler`; kinds 0 and 5 carry no kind token or number at all
-  (`EventBuilder::metadata`, `EventBuilder::delete`); three sites compute the
-  kind at runtime, one of which signs. So the gate keys on construction-shaped
+  `transport-nostr-peeler`; a kind-5 retraction names no kind where Haven builds
+  it (`EventDeletionRequest::new`); some sites compute the kind at runtime. So
+  the gate keys on construction-shaped
   **tokens** rather than numbers, and pins `pinned_dependencies.mdk_rev` against
   `haven-core/Cargo.toml` — that pin is the only mechanism that can force a
-  re-derivation when an MDK bump introduces a kind. The authoritative
+  re-derivation when an MDK bump introduces a kind (the steps are under "At an
+  MDK bump" above). The authoritative
   closed-world check remains the send-side wire journal
   (`tooling/e2e/ci/check-wire-journal.sh` + `tooling/e2e/wire_allowlist.json`),
   which observes what actually left the device.
@@ -502,7 +535,7 @@ Recorded here rather than papered over:
   `accept_welcome` and no `UpdateAppComponents` path that adds it to a group
   lacking it — but this device's own application 445s are stamped regardless,
   by the installed `RetentionBoundPeeler`, and the group's declaration IS read
-  back (`SessionManager::group_message_retention_secs`, which the invariant
+  back (`GroupReads::group_message_retention_secs`, which the invariant
   cites as a symbol). The residue is that in a circle created by a client that
   declared nothing, *other* members' location 445s carry no expiration, so the
   circle's `#h` stream is mixed. What is genuinely unproven is the other

@@ -97,6 +97,7 @@ FfiRelayEvent _locationEvent(String content) => FfiRelayEvent(
   nostrGroupId: Uint8List.fromList(_circle.nostrGroupId),
   senderPubkey: _senderPubkey,
   content: content,
+  changeNewlyAccepted: false,
 );
 
 void main() {

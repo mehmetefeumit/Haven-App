@@ -17,7 +17,7 @@
 use std::fmt;
 
 use haven_core::nostr::KIND_GROUP_MESSAGE;
-use nostr::{Event, Kind, TagKind};
+use nostr::prelude::{Event, Kind};
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
@@ -209,7 +209,7 @@ impl DropClass {
         if event.kind.as_u16() != KIND_GROUP_MESSAGE {
             return None;
         }
-        Some(if event.tags.find(TagKind::Expiration).is_some() {
+        Some(if event.tags.expiration().is_some() {
             Self::Application
         } else {
             Self::Handshake
@@ -666,6 +666,8 @@ impl fmt::Display for Schedule {
 
 #[cfg(test)]
 mod tests {
+    use nostr::prelude::FinalizeEvent as _;
+
     use super::*;
 
     fn ops() -> Vec<ScheduledOp> {
@@ -813,26 +815,26 @@ mod tests {
 
     #[test]
     fn a_frames_class_is_read_off_the_wire_and_names_the_products_own_discriminator() {
-        use nostr::{EventBuilder, Keys, Tag, Timestamp};
+        use nostr::prelude::{EventBuilder, Keys, Tag, Timestamp};
 
         let keys = Keys::generate();
         let application = EventBuilder::new(Kind::Custom(KIND_GROUP_MESSAGE), "x")
             .tag(Tag::expiration(Timestamp::from(
                 Timestamp::now().as_secs() + 228,
             )))
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .expect("signs");
         let handshake = EventBuilder::new(Kind::Custom(KIND_GROUP_MESSAGE), "x")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .expect("signs");
         let welcome = EventBuilder::new(Kind::GiftWrap, "x")
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .expect("signs");
-        let note = EventBuilder::text_note("x")
+        let note = EventBuilder::new(Kind::TextNote, "x")
             .tag(Tag::expiration(Timestamp::from(
                 Timestamp::now().as_secs() + 228,
             )))
-            .sign_with_keys(&keys)
+            .finalize(&keys)
             .expect("signs");
         assert_eq!(DropClass::of(&application), Some(DropClass::Application));
         assert_eq!(

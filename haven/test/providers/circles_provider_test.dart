@@ -12,8 +12,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
-import 'package:haven/src/rust/api.dart' show LocationPublishFfi;
+import 'package:haven/src/rust/api.dart'
+    show DeviceClockComplaintFfi, LocationPublishFfi;
 import 'package:haven/src/services/circle_service.dart';
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/identity_service.dart';
 
 import '../mocks/mock_circle_service.dart';
@@ -61,6 +63,69 @@ void main() {
       expect(circles, isEmpty);
       expect(mockService.methodCalls, contains('getVisibleCircles'));
     });
+
+    test('with no circle left, a complaint about the time on a location goes; '
+        'one about a KeyPackage stands', () async {
+      final container = containerOver(MockCircleService());
+      final detector = container.read(clockSkewDetectorProvider)
+        ..recordRelayRejection(
+          ClockedSend.location,
+          DeviceClockComplaintFfi.ahead,
+        )
+        ..recordRelayRejection(
+          ClockedSend.keyPackage,
+          DeviceClockComplaintFfi.ahead,
+        );
+      await container.read(circlesProvider.future);
+      expect(detector.complaintAbout(ClockedSend.location), isNull);
+      expect(detector.complaintAbout(ClockedSend.keyPackage), isNotNull);
+    });
+
+    test('a complaint about the time on a change stands while a leave is '
+        'owed, and goes when the last leave ends', () async {
+      // The core lists a circle until its leave ends, and deletes its row
+      // with it.
+      final circles = [TestCircleFactory.createCircle()];
+      final container = containerOver(MockCircleService(circles: circles));
+      final detector = container.read(clockSkewDetectorProvider)
+        ..recordRelayRejection(
+          ClockedSend.change,
+          DeviceClockComplaintFfi.ahead,
+        );
+
+      await container.read(circlesProvider.future);
+      expect(detector.complaintAbout(ClockedSend.change), isNotNull);
+
+      circles.clear();
+      container.invalidate(circlesProvider);
+      await container.read(circlesProvider.future);
+      expect(detector.complaintAbout(ClockedSend.change), isNull);
+    });
+
+    for (final (left, service) in [
+      (
+        'a circle is left',
+        MockCircleService(circles: [TestCircleFactory.createCircle()]),
+      ),
+      (
+        'the circles could not be read',
+        MockCircleService(shouldThrowOnGetCircles: true),
+      ),
+    ]) {
+      test('while $left, a complaint about the time on a location '
+          'stands', () async {
+        final container = containerOver(service);
+        final detector = container.read(clockSkewDetectorProvider)
+          ..recordRelayRejection(
+            ClockedSend.location,
+            DeviceClockComplaintFfi.ahead,
+          );
+        await container
+            .read(circlesProvider.future)
+            .then((_) {}, onError: (Object _) {});
+        expect(detector.complaintAbout(ClockedSend.location), isNotNull);
+      });
+    }
 
     test('returns circles from service', () async {
       final testCircles = [
@@ -309,8 +374,7 @@ void main() {
       expect(selected!.displayName, 'Test');
     });
 
-    test("keeps the selection when the circle's routing id rotates",
-        () async {
+    test("keeps the selection when the circle's routing id rotates", () async {
       final circles = [
         TestCircleFactory.createCircle(
           mlsGroupId: [10, 20, 30],
@@ -542,7 +606,6 @@ class _ThrowingCircleService implements CircleService {
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -576,9 +639,6 @@ class _ThrowingCircleService implements CircleService {
       LeaveDelivery.left;
 
   @override
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId}) async {}
-
-  @override
   Future<List<RejoinOffer>> rejoinOffersForInvitation(
     List<int> invitationId,
   ) async => const [];
@@ -609,6 +669,7 @@ class _ThrowingCircleService implements CircleService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -679,12 +740,11 @@ class _ThrowingCircleService implements CircleService {
     String? displayName,
   }) async {}
 
-
   @override
   Future<EpochRepairResult> repairCircleEpoch(
     Circle circle, {
     required String selfPubkeyHex,
-  }) async => const EpochRepairApplied();
+  }) async => const EpochRepairScheduled();
 
   @override
   Future<ChangeDelivery> updateCircleRelays({
@@ -755,7 +815,6 @@ class _ThrowingErrorCircleService implements CircleService {
 
   @override
   Future<CircleCreationResult> createCircle({
-    required List<int> identitySecretBytes,
     required List<KeyPackageData> memberKeyPackages,
     required String name,
     required CircleType circleType,
@@ -789,9 +848,6 @@ class _ThrowingErrorCircleService implements CircleService {
       LeaveDelivery.left;
 
   @override
-  Future<void> leaveDisbandedCircle({required List<int> mlsGroupId}) async {}
-
-  @override
   Future<List<RejoinOffer>> rejoinOffersForInvitation(
     List<int> invitationId,
   ) async => const [];
@@ -822,6 +878,7 @@ class _ThrowingErrorCircleService implements CircleService {
     required List<int> mlsGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async => throw UnimplementedError();
 
   @override
@@ -892,12 +949,11 @@ class _ThrowingErrorCircleService implements CircleService {
     String? displayName,
   }) async {}
 
-
   @override
   Future<EpochRepairResult> repairCircleEpoch(
     Circle circle, {
     required String selfPubkeyHex,
-  }) async => const EpochRepairApplied();
+  }) async => const EpochRepairScheduled();
 
   @override
   Future<ChangeDelivery> updateCircleRelays({

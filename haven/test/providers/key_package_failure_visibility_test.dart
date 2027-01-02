@@ -29,6 +29,7 @@
 library;
 
 import 'package:fake_async/fake_async.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/providers/identity_provider.dart';
@@ -68,7 +69,7 @@ class _FfiShapedRelay extends MockRelayService {
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async {
     kpCalls++;
     return classifyKeyPackageMaintenance(ffiOutcome);
@@ -76,23 +77,22 @@ class _FfiShapedRelay extends MockRelayService {
 }
 
 final _testIdentity = Identity(
-  pubkeyHex:
-      'aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234',
+  pubkeyHex: 'aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234aaaa1234',
   npub: 'npub1test',
   createdAt: DateTime(2024),
 );
 
-/// A tick that republished into a fresh slot and was acked by [relaysAcked]
-/// relays. `relaysHealed == 0` is what `RelayManagerFfi` reports when
-/// `publish_event` came back `AllRelaysFailed` — the event went out and no
-/// relay accepted it.
+/// A tick that sent the package its slot was first given, acked by
+/// [relaysAcked] relays: with none, the core reports the slot alone.
 ///
 /// `relaysTargeted` matches `respondersProbed`: a publish branch is only
 /// reachable once relays are configured AND at least one answered the probe,
 /// so a zero here would describe a tick the Rust side cannot produce.
 KpMaintenanceOutcomeFfi _republishAckedBy(int relaysAcked) {
   return KpMaintenanceOutcomeFfi(
-    action: KpMaintenanceActionFfi.republishedFreshD,
+    action: relaysAcked == 0
+        ? KpMaintenanceActionFfi.seededD
+        : KpMaintenanceActionFfi.republishedStableD,
     canonicalOnRelays: 0,
     relaysTargeted: 2,
     respondersProbed: 2,
@@ -100,13 +100,13 @@ KpMaintenanceOutcomeFfi _republishAckedBy(int relaysAcked) {
     relayErrors: relaysAcked == 0 ? 1 : 0,
     expiredInitKeyPurged: false,
     publishedCurrent: relaysAcked > 0,
-    retiredMalformedSlot: false,
+    newlyAccepted: false,
   );
 }
 
-/// A tick that produced no evidence at all: `decide_kp_maintenance` fails
-/// closed on an empty responder set, so the FFI reports `alreadyHealthy` with
-/// every observation counter at zero.
+/// A tick that produced no evidence at all: `KpMaintenanceOutcome::of_tick`
+/// saw nothing replaced, acknowledged or seeded, so the FFI reports
+/// `alreadyHealthy` with every observation counter at zero.
 ///
 /// [relaysTargeted] is the ONE field that separates "the account has no
 /// `KeyPackage` relays configured" (`0`) from "every configured relay was
@@ -123,7 +123,7 @@ KpMaintenanceOutcomeFfi _unprobedTick({required int relaysTargeted}) {
     relayErrors: 0,
     expiredInitKeyPurged: false,
     publishedCurrent: false,
-    retiredMalformedSlot: false,
+    newlyAccepted: false,
   );
 }
 
@@ -176,6 +176,13 @@ Duration _timeToNextTick(
 }
 
 void main() {
+  final binding = TestWidgetsFlutterBinding.ensureInitialized();
+
+  // A KeyPackage is maintained only in front of the user.
+  setUp(
+    () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+  );
+
   /// The nominal cadence's earliest possible firing (10 min, jittered -25 %).
   /// Anything sooner than this cannot have come from the ordinary loop.
   const nominalFloor = Duration(minutes: 7, seconds: 30);
@@ -192,7 +199,8 @@ void main() {
         expect(
           _timeToNextTick(async, relay),
           lessThan(nominalFloor),
-          reason: 'the account is uninvitable until a publish lands; the loop '
+          reason:
+              'the account is uninvitable until a publish lands; the loop '
               'must not wait out a full nominal interval as if it were fine',
         );
 
@@ -236,7 +244,7 @@ void main() {
   group('a tick that reached no relay at all', () {
     test('brings the next attempt forward too', () {
       fakeAsync((async) {
-        // `decide_kp_maintenance` fails closed with no responders and the FFI
+        // With no responders and nothing sent, `KpMaintenanceOutcome::of_tick`
         // reports `alreadyHealthy` — the literal wording of "nothing to do".
         // Nothing was verified, so the loop must come back sooner, not later.
         //
@@ -273,7 +281,7 @@ void main() {
             relayErrors: 0,
             expiredInitKeyPurged: false,
             publishedCurrent: true,
-            retiredMalformedSlot: false,
+            newlyAccepted: false,
           ),
         );
         final container = _containerFor(relay)
@@ -309,7 +317,8 @@ void main() {
         expect(
           _timeToNextTick(async, relay),
           greaterThanOrEqualTo(nominalFloor),
-          reason: 'no relay is configured, so there is nothing to retry — the '
+          reason:
+              'no relay is configured, so there is nothing to retry — the '
               'loop must keep the ordinary cadence and wait for the user',
         );
 
@@ -353,7 +362,8 @@ void main() {
       expect(
         unreachable,
         lessThan(unconfigured),
-        reason: 'if these two ever schedule alike, one of them is being '
+        reason:
+            'if these two ever schedule alike, one of them is being '
             'treated as the other — the collapse this field exists to undo',
       );
     });

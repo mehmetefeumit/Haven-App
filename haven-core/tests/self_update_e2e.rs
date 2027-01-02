@@ -1,307 +1,575 @@
-//! The self-update (W13): the epoch-rotation repair any member may make, and
-//! the one post-join self-update MDK records at every Welcome join, made by a
-//! full drive after catch-up — and never by a wake, a timer or elapsed time.
+//! The self-update: the epoch-rotation repair any member may make, and the
+//! one post-join self-update MDK records at every Welcome join, made by a
+//! full drive after catch-up — and never by a wake that may not send, a timer
+//! or elapsed time.
 //!
-//! Real MDK engines over their own stores; "a kill" is the manager dropped
-//! and the same stores opened again. The fanout transport is scripted
-//! ([`ScriptedFanout`]) and sends nothing. Every instant the post-join reads
-//! is the session's injectable clock (`set_legacy_clock_for_test`) and the
-//! driver's is [`ManualClock`]; the only real time paid is the engine's own
-//! convergence window where a peer applies a commit
-//! (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK).
+//! Members drive their own circle API over a loopback relay, on clocks that
+//! stand where the test put them; "a kill" is the manager dropped and the
+//! same stores opened again. What was made is counted at the relay.
 
 mod helpers;
 
-use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::types::{
-    GroupId, IngestOutcome, LocationMessageResult, ScreenedIngest,
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use cgka_traits::maintenance::{
+    GroupMaintenanceStatus, MaintenancePhase, MaintenanceTrigger, MonotonicClock, WallClock,
 };
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::{
-    DriveMode, FanoutClock, FanoutSend, ModeSource, ResumeOutcome, UnrecordedPublisher,
-    RESTAGE_BASE_MS,
+use cgka_traits::OutboundFanoutStorage as _;
+use haven_core::circle::{CircleManager, RelayType, CIRCLES_DB_FILENAME};
+use haven_core::nostr::mls::types::GroupId;
+use haven_core::nostr::mls::{ChangeNote, CommitNotes as _};
+use haven_core::relay::catchup::{run_catchup_in_background, run_catchup_in_foreground};
+use haven_core::relay::fanout::ResumeOutcome;
+use haven_core::relay::runtime_transport::{BackgroundSends, DriveMode, SendsLatch};
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::{set_discovery_relays_for_test, RelayManager};
+use haven_core::util::unix_now_secs;
+use helpers::drive::{
+    epoch, finishes, group_messages, has_fix, records_of, roster, sealed_by, settle, staged,
+    takes_in, MemberClocks, HOUR_MS, MINUTE_MS, SECOND_MS,
 };
-use haven_core::relay::live_sync::{EngineProcessor, EventBus, LiveDriver};
-use helpers::drive::{through, ManualClock, Recorder, HOUR_MS, MINUTE_MS, SECOND_MS};
-use helpers::{setup_circle, CircleFixture, CircleMember};
-use nostr::{Event, JsonUtil as _};
+use helpers::{setup_circle_of, CircleFixture, CircleMember, ClosedMember};
+use nostr::prelude::{Event, Keys};
 
-const RELAY: &str = "wss://one.self-update-canary4b1e.example.com";
+/// MDK's grace after the end of stored events, and its quiet window.
+const GRACE_MS: u64 = 15 * SECOND_MS;
+const QUIET_MS: u64 = MINUTE_MS;
+/// The largest jitter MDK draws before a post-join self-update.
+const JITTER_MAX_MS: u64 = 30 * SECOND_MS;
+/// The gap between two circles' self-updates is drawn from this range.
+const GAP_MS: std::ops::RangeInclusive<u64> = 2 * SECOND_MS..=30 * SECOND_MS;
+/// The first wait a refused self-update earns; each refusal after it doubles
+/// it.
+const REFUSED_WAIT_MS: u64 = MINUTE_MS;
+/// More full drives than it takes to go through every wait of one
+/// self-update, each [`A_WAIT_MS`] after the last.
+const DRIVES: usize = 8;
+const A_WAIT_MS: u64 = 3 * MINUTE_MS;
 
-/// The session clock's origin: every instant the post-join reads is an
-/// offset from here.
-const T0: u64 = ManualClock::ORIGIN;
+/// The process's discovery plane, a loopback relay: whatever a drive looks up,
+/// it asks nobody else.
+static DISCOVERY: LazyLock<ScriptedRelay> = LazyLock::new(|| {
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    set_discovery_relays_for_test(vec![relay.url().to_owned()]).expect("installed once");
+    relay
+});
 
-/// Past MDK's grace (15 s), quiet window (60 s) and the largest jitter it
-/// samples (30 s).
-const PAST_EVERY_WINDOW_MS: u64 = 15 * SECOND_MS + MINUTE_MS + 30 * SECOND_MS + 1;
-
-/// One device's driver: the scripted transport, the publisher of what has no
-/// record, and the driver's clock.
-struct Driver {
-    transport: std::sync::Arc<ScriptedFanout>,
-    publisher: std::sync::Arc<Recorder>,
-    clock: std::sync::Arc<ManualClock>,
-    sent: std::sync::Mutex<Vec<Event>>,
+/// A member's wall and uptime, which stand still between two steps, and what
+/// ends its background sends.
+struct StillClock {
+    latch: Arc<SendsLatch>,
+    origin_ms: u64,
+    passed_ms: AtomicU64,
 }
 
-impl Driver {
-    fn accepting() -> Self {
-        Self::answering(RELAY, &[Answer::Accepted])
+impl StillClock {
+    fn step(&self, ms: u64) {
+        self.passed_ms.fetch_add(ms, Ordering::SeqCst);
     }
 
-    /// `relay` answering each call in turn, the last answer repeating.
-    fn answering(relay: &str, answers: &[Answer]) -> Self {
-        let transport = ScriptedFanout::default();
-        transport.answer(relay, answers.iter().copied());
-        Self {
-            transport: std::sync::Arc::new(transport),
-            publisher: std::sync::Arc::new(Recorder::acking(true)),
-            clock: ManualClock::at(0),
-            sent: std::sync::Mutex::new(Vec::new()),
-        }
+    fn passed(&self) -> u64 {
+        self.passed_ms.load(Ordering::SeqCst)
+    }
+}
+
+impl WallClock for StillClock {
+    fn now(&self) -> cgka_traits::Timestamp {
+        cgka_traits::Timestamp(self.now_ms() / SECOND_MS)
     }
 
-    /// A live plane over `member` on this driver.
-    fn processor(&self, member: &CircleMember) -> EngineProcessor {
-        EngineProcessor::with_driver(
-            std::sync::Arc::clone(&member.circle),
-            EventBus::new(),
-            LiveDriver {
-                fanout: std::sync::Arc::clone(&self.transport) as std::sync::Arc<dyn FanoutSend>,
-                publisher: std::sync::Arc::clone(&self.publisher)
-                    as std::sync::Arc<dyn UnrecordedPublisher>,
-                clock: std::sync::Arc::clone(&self.clock) as std::sync::Arc<dyn FanoutClock>,
-            },
+    fn now_ms(&self) -> u64 {
+        self.origin_ms + self.passed()
+    }
+}
+
+impl MonotonicClock for StillClock {
+    fn elapsed(&self) -> Duration {
+        Duration::from_millis(self.passed())
+    }
+}
+
+/// A member, and the clock its session reads.
+struct Member {
+    at: CircleMember,
+    clock: Arc<StillClock>,
+}
+
+impl Member {
+    fn new() -> Self {
+        let clock = Arc::new(StillClock {
+            latch: Arc::default(),
+            // A whole second, so a wait in seconds ends on the one it names.
+            origin_ms: u64::try_from(unix_now_secs()).expect("after 1970") * SECOND_MS,
+            passed_ms: AtomicU64::new(0),
+        });
+        let closed = ClosedMember {
+            keys: Keys::generate(),
+            dir: tempfile::TempDir::new().expect("temp dir"),
+            clocks: MemberClocks::held(),
+        };
+        Self::over(closed, clock)
+    }
+
+    /// Starts a process over a member's stores, on `clock`.
+    fn over(closed: ClosedMember, clock: Arc<StillClock>) -> Self {
+        LazyLock::force(&DISCOVERY);
+        let ClosedMember { keys, dir, clocks } = closed;
+        let mut options = clocks.options();
+        options.wall = Arc::clone(&clock) as Arc<dyn WallClock>;
+        options.uptime = Arc::clone(&clock) as Arc<dyn MonotonicClock>;
+        let circle = CircleManager::new_on_clocks_for_test(
+            dir.path(),
+            &keys,
+            Arc::new(RelayManager::new()),
+            Arc::clone(&clock.latch),
+            options,
         )
+        .expect("the member's stores open");
+        let at = CircleMember {
+            circle: Arc::new(circle),
+            keys,
+            dir,
+            clocks,
+        };
+        Self { at, clock }
     }
 
-    /// One resume of `member` in `mode`, with the session's clock and the
-    /// driver's both at `offset_ms`.
-    async fn resume(&self, member: &CircleMember, mode: &dyn ModeSource, offset_ms: u64) {
-        let _ = self.resume_outcome(member, mode, offset_ms).await;
+    /// The same member after a kill.
+    fn reopen(self) -> Self {
+        Self::over(self.at.closed(), self.clock)
     }
 
-    /// [`Self::resume`], with what it answered.
-    async fn resume_outcome(
-        &self,
-        member: &CircleMember,
-        mode: &dyn ModeSource,
-        offset_ms: u64,
-    ) -> ResumeOutcome {
-        member.session().set_legacy_clock_for_test(T0 + offset_ms);
-        self.clock.set(offset_ms);
-        through(&self.transport, &self.publisher, &self.clock, mode)
-            .resume(&member.circle)
+    /// The full drive of an app in front, `after_ms` after the last.
+    async fn drives(&self, after_ms: u64) -> ResumeOutcome {
+        self.clock.step(after_ms);
+        let drive = self
+            .at
+            .circle
+            .drive_foreground(self.clock.now_ms())
             .await
+            .expect("a hold");
+        assert!(!drive.resumed.errored, "a call of the drive failed");
+        drive.resumed
     }
 
-    /// The distinct events the transport was asked to send, oldest first.
-    fn sent(&self) -> Vec<Event> {
-        let mut seen = self.sent.lock().expect("sent");
-        for call in self.transport.calls() {
-            if seen.iter().all(|event| event.id != call.event_id) {
-                seen.push(Event::from_json(&call.payload).expect("a sent event"));
+    async fn resume(&self, after_ms: u64) {
+        let _ = self.drives(after_ms).await;
+    }
+
+    /// The pass a plane of the app in front makes.
+    async fn plane_passes(&self) {
+        let host = self.at.host();
+        let mut plane = host.drive().await.expect("a hold");
+        let ran = plane.run_maintenance(self.at.circle.receive_state()).await;
+        drop(plane);
+        assert!(ran.is_ok(), "the plane's pass runs");
+    }
+
+    /// The circle is caught up in this session, and a plane has made the pass
+    /// that follows: MDK's windows run from here.
+    async fn caught_up(&self, group: &GroupId) {
+        self.at.host().mark_caught_up(group);
+        self.plane_passes().await;
+    }
+
+    /// Full drives, past every wait of one, until `relay` was sent one more
+    /// commit than it holds: the self-update made. No drive sends two.
+    async fn makes_one(&self, relay: &ScriptedRelay) -> Event {
+        let before = commits_on(relay).len();
+        for _ in 0..DRIVES {
+            self.resume(A_WAIT_MS).await;
+            if commits_on(relay).len() > before {
+                break;
             }
         }
-        seen.clone()
+        let made = commits_on(relay).split_off(before);
+        assert_eq!(made.len(), 1, "one self-update is made");
+        made.into_iter().next().expect("the self-update")
+    }
+
+    /// Full drives past every wait of a self-update make none.
+    async fn makes_none(&self, relay: &ScriptedRelay) {
+        let before = commits_on(relay).len();
+        for _ in 0..DRIVES {
+            self.resume(A_WAIT_MS).await;
+        }
+        assert_eq!(commits_on(relay).len(), before, "another self-update");
+    }
+
+    /// What MDK keeps of the circle's maintenance.
+    async fn status(&self, group: &GroupId) -> GroupMaintenanceStatus {
+        self.at
+            .host()
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold")
+            .local(Some(group), |rt| rt.maintenance_status(group))
+            .unwrap_or_else(|_| panic!("the circle's maintenance is read"))
+    }
+
+    /// The phases of the circle's post-join obligations.
+    async fn post_join(&self, group: &GroupId) -> Vec<MaintenancePhase> {
+        self.status(group)
+            .await
+            .obligations
+            .into_iter()
+            .filter(|owed| owed.trigger == MaintenanceTrigger::PostJoin)
+            .map(|owed| owed.phase)
+            .collect()
+    }
+
+    /// The user's repair, asked for when a day and more has passed since the
+    /// stamps the circle's rows keep on the system's clock.
+    async fn asks_for_a_repair(&self, group: &GroupId) {
+        let later = u64::try_from(unix_now_secs()).expect("after 1970") + 25 * 60 * 60;
+        let asked = self
+            .at
+            .circle
+            .repair_epoch_rotation(group, later)
+            .await
+            .expect("the repair is judged");
+        assert!(
+            matches!(asked, haven_core::circle::RepairOutcome::Scheduled),
+            "premise: the repair is scheduled"
+        );
     }
 }
 
-/// The joiner's post-join obligation phases.
-async fn post_join_phases(member: &CircleMember, group: &GroupId) -> Vec<&'static str> {
-    member
-        .session()
-        .obligations_for_test(group)
-        .await
+/// The commits and proposals `relay` holds: the group messages that carry no
+/// expiration, which every location does.
+fn commits_on(relay: &ScriptedRelay) -> Vec<Event> {
+    group_messages(relay)
         .into_iter()
-        .filter(|(trigger, _)| *trigger == "post_join")
-        .map(|(_, phase)| phase)
+        .filter(|event| {
+            event.tags.iter().all(|tag| {
+                tag.as_slice()
+                    .first()
+                    .is_none_or(|name| name != "expiration")
+            })
+        })
         .collect()
 }
 
-async fn leaf(member: &CircleMember, group: &GroupId) -> Vec<u8> {
-    member
-        .session()
-        .own_leaf_hash_for_test(group)
-        .await
-        .expect("the member's own leaf")
+/// A circle of `size` members on `relay`, the first its admin.
+async fn circle(size: usize, relay: &ScriptedRelay) -> (Vec<Member>, GroupId) {
+    let (clocks, circles): (Vec<_>, Vec<_>) = (0..size)
+        .map(|_| Member::new())
+        .map(|member| (member.clock, member.at))
+        .unzip();
+    let CircleFixture { members, group } = setup_circle_of(circles, &[relay.url()]).await;
+    let members = members
+        .into_iter()
+        .zip(clocks)
+        .map(|(at, clock)| Member { at, clock })
+        .collect();
+    (members, group)
 }
 
-async fn epoch(member: &CircleMember, group: &GroupId) -> u64 {
-    member.session().epoch(group).await.expect("epoch")
+/// A circle of two on `relay`: its admin, and the joiner.
+async fn pair(relay: &ScriptedRelay) -> (Member, Member, GroupId) {
+    let (mut members, group) = circle(2, relay).await;
+    let joiner = members.pop().expect("the joiner");
+    (members.pop().expect("the admin"), joiner, group)
 }
 
-/// Whether `reader` decrypts a fix `sender` seals now.
-async fn reads(
-    sender: &CircleMember,
-    reader: &CircleMember,
-    group: &GroupId,
-    latitude: f64,
-) -> bool {
-    let (event, _, _) = sender
+/// `admin` removes `gone`, and its commit.
+async fn removes(admin: &Member, gone: &Member, group: &GroupId, relay: &ScriptedRelay) -> Event {
+    let before = commits_on(relay).len();
+    let _ = admin
+        .at
         .circle
-        .seal_location_for_test(group, &LocationMessage::new(latitude, 1.0))
+        .remove_members_driven(group, &[gone.at.pubkey_hex()])
         .await
-        .expect("a seal");
-    reader
-        .circle
-        .ingest_for_test(&event)
-        .await
-        .expect("an ingest")
-        .iter()
-        .any(|result| matches!(result, LocationMessageResult::Location { .. }))
+        .expect("the removal is asked for");
+    let mut sent = commits_on(relay).split_off(before);
+    assert_eq!(sent.len(), 1, "premise: the removal is one commit");
+    sent.pop().expect("the removal")
 }
 
-/// Marks `member` caught up with the circle at `offset_ms`, as the end of a
-/// sweep or of the live plane's stored events does.
-fn caught_up_at(member: &CircleMember, group: &GroupId, offset_ms: u64) {
-    member.session().set_legacy_clock_for_test(T0 + offset_ms);
-    member.session().mark_caught_up_for_test(group);
+/// Whether each of the two reads what the other seals at its epoch.
+async fn read_each_other(one: &Member, other: &Member, group: &GroupId) {
+    for (sender, reader, latitude) in [(one, other, 1.5), (other, one, 2.5)] {
+        let fix = sealed_by(&sender.at, group, latitude).await;
+        let read = reader
+            .at
+            .circle
+            .ingest_for_test(&fix)
+            .await
+            .expect("the location is taken in");
+        assert!(
+            has_fix(&read, &sender.at, latitude),
+            "one of the circle does not read the other"
+        );
+    }
 }
 
-fn joiner(fx: &CircleFixture) -> &CircleMember {
-    &fx.members[1]
-}
+// ── The one self-update after a join ─────────────────────────────────────────
 
-/// B joins. Full resumes before catch-up stage nothing; after it and MDK's
-/// windows, exactly one self-update is staged under a record, confirmed on
-/// the relay's acknowledgement, and it rotates B's leaf and completes the
-/// obligation. A applies it, both read each other, and ten more resumes stage
-/// nothing.
-#[tokio::test]
+/// B joins. Full drives before catch-up make nothing; after it and MDK's
+/// windows, exactly one self-update is sent and confirmed on the relay's
+/// acknowledgement, and it completes what the join owed. A applies it, both
+/// read each other, and no later drive makes another.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_join_is_followed_by_exactly_one_self_update() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let (admin, b) = (fx.admin(), joiner(&fx));
-    let driver = Driver::accepting();
-    let joined_leaf = leaf(b, &fx.group).await;
+    let relay = ScriptedRelay::start();
+    let (admin, b, group) = pair(&relay).await;
     assert_eq!(
-        post_join_phases(b, &fx.group).await,
-        vec!["catch_up"],
-        "premise: MDK recorded the joiner's post-join obligation"
+        b.post_join(&group).await,
+        [MaintenancePhase::CatchUp],
+        "premise: MDK recorded what the join owes"
     );
     assert!(
-        post_join_phases(admin, &fx.group).await.is_empty(),
+        admin.post_join(&group).await.is_empty(),
         "premise: the founder owes none"
     );
 
-    for offset in [0, 10 * MINUTE_MS, 10 * 60 * MINUTE_MS] {
-        driver.resume(b, &DriveMode::Full, offset).await;
-    }
+    b.plane_passes().await;
+    b.makes_none(&relay).await;
+    b.plane_passes().await;
     assert!(
-        driver.sent().is_empty(),
-        "a full resume before the circle is caught up stages nothing"
+        commits_on(&relay).is_empty() && staged(&b.at, &group).await.is_none(),
+        "a self-update before catch-up"
     );
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::CatchUp]);
 
-    let start = 11 * 60 * MINUTE_MS;
-    caught_up_at(b, &fx.group, start);
-    let early = driver
-        .resume_outcome(b, &DriveMode::Full, start + SECOND_MS)
-        .await;
-    assert!(driver.sent().is_empty(), "nothing inside MDK's windows");
+    b.caught_up(&group).await;
+    let (before, leaf) = (epoch(&b.at, &group), b.leaf_rotated_at(&group).await);
+    let made = b.makes_one(&relay).await;
+    settle(&b.at, &group).await;
+    assert_eq!(epoch(&b.at, &group), before + 1);
+    assert!(staged(&b.at, &group).await.is_none(), "it is confirmed");
     assert!(
-        early
-            .retry_after_ms
-            .is_some_and(|wait| wait <= PAST_EVERY_WINDOW_MS),
-        "the resume asks to come back when the windows end"
+        b.leaf_rotated_at(&group).await > leaf,
+        "it did not rotate the leaf the joiner came in with"
     );
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
 
-    let epoch_before = epoch(b, &fx.group).await;
-    driver
-        .resume(b, &DriveMode::Full, start + PAST_EVERY_WINDOW_MS)
-        .await;
-    let sent = driver.sent();
-    assert_eq!(sent.len(), 1, "exactly one self-update was sent");
-    assert_eq!(
-        epoch(b, &fx.group).await,
-        epoch_before + 1,
-        "the relay's acknowledgement confirmed it"
-    );
-    assert_ne!(
-        leaf(b, &fx.group).await,
-        joined_leaf,
-        "it rotated the joiner's Welcome leaf"
-    );
-    assert_eq!(post_join_phases(b, &fx.group).await, vec!["complete"]);
+    takes_in(&admin.at, &group, &[made]).await;
+    assert_eq!(epoch(&admin.at, &group), before + 1);
+    read_each_other(&admin, &b, &group).await;
+    b.makes_none(&relay).await;
+}
 
-    admin
-        .circle
-        .ingest_for_test(&sent[0])
-        .await
-        .expect("the admin takes the self-update in");
-    assert_eq!(epoch(admin, &fx.group).await, epoch_before + 1);
-    assert!(reads(admin, b, &fx.group, 1.5).await);
-    assert!(reads(b, admin, &fx.group, 2.5).await);
-
-    for tick in 1..=10 {
-        driver
-            .resume(
-                b,
-                &DriveMode::Full,
-                start + PAST_EVERY_WINDOW_MS + tick * 60 * MINUTE_MS,
-            )
-            .await;
+/// Not before the 15 s grace after the end of stored events and the 60 s
+/// quiet window after it, which an epoch change starts again, and no later
+/// than the largest jitter allows. Each drive names when to come back, and
+/// coming back at those instants alone is enough: nothing else makes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_join_self_update_waits_out_grace_quiet_and_jitter_without_a_timer() {
+    let relay = ScriptedRelay::start();
+    let (members, group) = circle(3, &relay).await;
+    let [admin, b, gone] = members.as_slice() else {
+        panic!("three members");
+    };
+    let removal = removes(admin, gone, &group, &relay).await;
+    let others = commits_on(&relay).len();
+    b.caught_up(&group).await;
+    b.resume(0).await;
+    let caught_up = b.clock.passed();
+    for _ in 0..74 {
+        b.resume(SECOND_MS).await;
     }
     assert_eq!(
-        driver.sent().len(),
-        1,
-        "no further self-update is ever made"
+        commits_on(&relay).len(),
+        others,
+        "made before the grace and the quiet window had both passed"
+    );
+
+    // The epoch change a second before the quiet window would have ended.
+    takes_in(&b.at, &group, &[removal]).await;
+    let changed = b.clock.passed();
+    assert_eq!(changed, caught_up + GRACE_MS + QUIET_MS - SECOND_MS);
+    let mut wait = 0;
+    for _ in 0..DRIVES {
+        let drive = b.drives(wait).await;
+        if commits_on(&relay).len() > others {
+            break;
+        }
+        wait = drive
+            .maintenance_after_ms
+            .expect("a drive that made nothing yet names when to come back");
+    }
+
+    assert_eq!(commits_on(&relay).len(), others + 1, "never made");
+    let made = b.clock.passed();
+    assert!(
+        made >= changed + QUIET_MS,
+        "within a minute of the epoch change"
+    );
+    assert!(
+        made <= changed + GRACE_MS + QUIET_MS + JITTER_MAX_MS + 2 * SECOND_MS,
+        "long after its windows had passed"
     );
 }
 
-/// Drives `member`'s post-join self-update to its relay's acknowledgement:
-/// caught up at `start`, then one full resume past MDK's windows. Returns
-/// the commit, for the peers to take in.
-async fn settle_post_join(
-    driver: &Driver,
-    member: &CircleMember,
-    group: &GroupId,
-    start: u64,
-) -> Event {
-    let before = driver.sent().len();
-    caught_up_at(member, group, start);
-    driver
-        .resume(member, &DriveMode::Full, start + PAST_EVERY_WINDOW_MS)
-        .await;
-    let sent = driver.sent();
-    assert_eq!(
-        sent.len(),
-        before + 1,
-        "premise: the post-join self-update was made"
+/// B's post-join self-update is confirmed, then the admin's removal made at
+/// the same epoch arrives: privileged, it wins, and takes B's back. What the
+/// join owes is owed again, and B makes a fresh one. In a second circle a
+/// repair B asked for first is the self-update owed, and none follows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_post_join_self_update_is_made_again_and_a_repair_satisfies_it() {
+    let relay = ScriptedRelay::start();
+    let (members, group) = circle(3, &relay).await;
+    let [admin, b, gone] = members.as_slice() else {
+        panic!("three members");
+    };
+    b.caught_up(&group).await;
+    let lost = b.makes_one(&relay).await;
+    settle(&b.at, &group).await;
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
+
+    let removal = removes(admin, gone, &group, &relay).await;
+    takes_in(&b.at, &group, &[removal]).await;
+    assert!(
+        roster(&b.at, &group) == roster(&admin.at, &group),
+        "premise: the removal won"
     );
-    sent.last().cloned().expect("the self-update")
+    b.caught_up(&group).await;
+    let again = b.makes_one(&relay).await;
+    assert!(again.id != lost.id, "the one taken back was sent again");
+    settle(&b.at, &group).await;
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
+    takes_in(&admin.at, &group, &[again]).await;
+    read_each_other(admin, b, &group).await;
+
+    let relay = ScriptedRelay::start();
+    let (_admin, c, group) = pair(&relay).await;
+    c.asks_for_a_repair(&group).await;
+    c.caught_up(&group).await;
+    c.makes_one(&relay).await;
+    c.makes_none(&relay).await;
+    assert_eq!(c.post_join(&group).await, [MaintenancePhase::Complete]);
 }
 
-/// A self-update a kill left staged with no record — the engine wrote its
-/// durable evolution, the process died before Haven's record — is cleared at
-/// the open: no evolution, nothing pending, nothing handed out to publish,
-/// and the user told nothing, because nobody asked for it. The obligation is
-/// still open, and the next caught-up full resume makes a fresh one.
-#[tokio::test]
+/// B is removed before its self-update is due: it is owed no more, and
+/// nothing is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_joiner_never_self_updates() {
+    let relay = ScriptedRelay::start();
+    let (admin, b, group) = pair(&relay).await;
+    let removal = removes(&admin, &b, &group, &relay).await;
+    takes_in(&b.at, &group, &[removal]).await;
+    b.caught_up(&group).await;
+
+    b.makes_none(&relay).await;
+
+    assert!(staged(&b.at, &group).await.is_none());
+}
+
+// ── A kill ───────────────────────────────────────────────────────────────────
+
+/// Ends `member`'s process, leaving its staged commit with no record of its
+/// sending, as a kill between the engine's write of it and the record does.
+async fn killed_before_the_record(member: Member, group: &GroupId) -> ClosedMemberOn {
+    let records = records_of(&member.at, group).await;
+    assert_eq!(records.len(), 1, "premise: the staged commit has a record");
+    let closed = member.at.closed();
+    let store = store_of(&closed);
+    for record in &records {
+        store
+            .delete_outbound_fanout(record.message_id())
+            .expect("the record is taken out");
+    }
+    drop(store);
+    ClosedMemberOn {
+        closed,
+        clock: member.clock,
+    }
+}
+
+/// The MLS store of a member whose process ended.
+fn store_of(closed: &ClosedMember) -> storage_sqlite::SqliteAccountStorage {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let (db, key) = helpers::stranded::mls_db(closed.dir.path());
+    storage_sqlite::SqliteAccountStorage::open_encrypted_with_options(
+        db,
+        &key,
+        haven_core::nostr::mls::StorageConfig::test_storage_options(),
+    )
+    .expect("the store opens")
+}
+
+/// Makes the stores an earlier version's: none of this one's sessions ever
+/// opened them.
+fn of_an_earlier_version(closed: &ClosedMember) {
+    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
+    let circles = rusqlite::Connection::open(closed.dir.path().join(CIRCLES_DB_FILENAME))
+        .expect("the circle store opens");
+    let unmarked = circles
+        .execute(
+            "DELETE FROM user_settings WHERE key = 'mdk_v024_upgraded'",
+            [],
+        )
+        .expect("the mark is taken out");
+    assert_eq!(unmarked, 1, "premise: this version had opened them");
+}
+
+/// A member whose process ended, and its clock.
+struct ClosedMemberOn {
+    closed: ClosedMember,
+    clock: Arc<StillClock>,
+}
+
+impl ClosedMemberOn {
+    fn opened(self) -> Member {
+        Member::over(self.closed, self.clock)
+    }
+}
+
+/// B's self-update, sent on a connection the relay closed unanswered: staged,
+/// and pending.
+async fn stages_one_unanswered(b: &Member, relay: &ScriptedRelay, group: &GroupId) -> Event {
+    let sent: Arc<Mutex<Option<Event>>> = Arc::default();
+    relay.on_publish({
+        let sent = Arc::clone(&sent);
+        move |event| {
+            *sent.lock().expect("the event") = Some(event.clone());
+            Verdict::HangUp
+        }
+    });
+    for _ in 0..DRIVES {
+        b.resume(A_WAIT_MS).await;
+        if sent.lock().expect("the event").is_some() {
+            break;
+        }
+    }
+    relay.on_publish(|_| Verdict::Keep);
+    assert!(
+        staged(&b.at, group).await.is_some(),
+        "premise: the self-update is pending"
+    );
+    let event = sent.lock().expect("the event").take();
+    event.expect("premise: it was sent")
+}
+
+/// A self-update a kill left staged with no record in an earlier version —
+/// the engine wrote its durable evolution, the process died before the record
+/// of its sending — is cleared at the upgrade's open: nothing pending, nothing
+/// handed out to be sent, and the user told nothing, because nobody asked for
+/// it. It is still owed, and the next caught-up drives make a fresh one.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_self_update_a_kill_left_without_its_record_is_cleared_at_the_open_and_made_again() {
-    let mut fx = setup_circle(2, &[RELAY]).await;
-    let group = fx.group.clone();
-    let b = fx.members.remove(1);
-    let joined_leaf = leaf(&b, &group).await;
-    b.session()
-        .send(haven_core::nostr::mls::types::SendIntent::SelfUpdate {
-            group_id: group.clone(),
-        })
-        .await
-        .expect("the engine stages a self-update and nothing records it");
+    let relay = ScriptedRelay::start();
+    let (admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    let (before, leaf) = (epoch(&b.at, &group), b.leaf_rotated_at(&group).await);
+    let killed = stages_one_unanswered(&b, &relay, &group).await;
     assert_eq!(
-        b.session()
-            .group_evolution_count_for_test()
-            .await
-            .expect("read"),
+        b.unfinished_evolutions(&group).await,
         1,
-        "premise: the engine wrote the self-update's durable evolution"
+        "premise: the engine keeps the self-update it staged"
     );
+    let closed = killed_before_the_record(b, &group).await;
+    of_an_earlier_version(&closed.closed);
+    let offers = relay.offers();
 
     // The open's clear, under in-process log capture: it names nothing.
     let mut reopened = None;
     let lines = helpers::capture_haven_log(async {
-        reopened = Some(b.reopen());
+        reopened = Some(closed.opened());
     })
     .await;
     let b = reopened.expect("the member reopened");
@@ -310,1000 +578,557 @@ async fn a_self_update_a_kill_left_without_its_record_is_cleared_at_the_open_and
         &helpers::haven_core_lines(&lines),
         &[
             hex::encode(group.as_slice()).as_str(),
-            b.pubkey_hex().as_str(),
-            RELAY,
+            hex::encode(helpers::drive::ngid(&b.at, &group)).as_str(),
+            b.at.pubkey_hex().as_str(),
+            killed.id.to_hex().as_str(),
+            relay.url(),
         ],
     );
+    assert!(
+        staged(&b.at, &group).await.is_none(),
+        "nothing is left pending"
+    );
     assert_eq!(
-        b.session()
-            .group_evolution_count_for_test()
-            .await
-            .expect("read"),
+        b.unfinished_evolutions(&group).await,
         0,
-        "no self-update evolution survives the open without its record"
+        "no self-update survives the open without its record"
     );
+    b.makes_none(&relay).await;
+    assert_eq!(relay.offers(), offers, "something restored was sent");
+    assert_eq!(epoch(&b.at, &group), before);
+    assert_eq!(b.leaf_rotated_at(&group).await, leaf);
     assert!(
-        matches!(
-            b.session().epoch_state(&group).await,
-            Some(haven_core::nostr::mls::types::EpochState::Stable { .. })
-        ),
-        "nothing is left pending: the hydrate cleared the commit"
+        !b.told(&group).contains(&ChangeNote::ChangeUndone),
+        "nobody asked for it, so nobody is told it was undone"
     );
-    let driver = Driver::accepting();
-    driver.resume(&b, &DriveMode::Full, 0).await;
-    assert!(
-        driver.sent().is_empty() && driver.publisher.handed().is_empty(),
-        "nothing the open restored is handed out to be published"
-    );
-    assert_eq!(leaf(&b, &group).await, joined_leaf);
-    assert!(
-        !b.session()
-            .peek_change_notes(&group)
-            .contains(&haven_core::nostr::mls::ChangeNote::ChangeUndone),
-        "nobody asked for the post-join self-update, so nobody is told it was undone"
-    );
-    assert_eq!(post_join_phases(&b, &group).await, vec!["catch_up"]);
 
-    let commit = settle_post_join(&driver, &b, &group, MINUTE_MS).await;
-    assert_ne!(
-        leaf(&b, &group).await,
-        joined_leaf,
-        "a fresh self-update was made"
-    );
-    assert_eq!(post_join_phases(&b, &group).await, vec!["complete"]);
-    assert!(
-        !b.session()
-            .peek_change_notes(&group)
-            .contains(&haven_core::nostr::mls::ChangeNote::ChangeUndone),
-        "nor once the engine's announcement of the clear has been read"
-    );
-    fx.admin()
-        .circle
-        .ingest_for_test(&commit)
-        .await
-        .expect("the admin takes it in");
-    assert!(reads(&b, fx.admin(), &group, 3.5).await);
+    b.caught_up(&group).await;
+    let commit = b.makes_one(&relay).await;
+    settle(&b.at, &group).await;
+    assert!(commit.id != killed.id, "the cleared one was sent");
+    assert!(b.leaf_rotated_at(&group).await > leaf);
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
+    assert!(!b.told(&group).contains(&ChangeNote::ChangeUndone));
+    takes_in(&admin.at, &group, &[commit]).await;
+    read_each_other(&admin, &b, &group).await;
 }
 
-/// The same kill inside the user's repair: the repair's mark is still
-/// standing at the open, so the user IS told their repair was undone, and
-/// the mark ends with the open.
-#[tokio::test]
+/// The same kill inside a repair the user asked an earlier version for, whose
+/// mark still stands: the user is told it was undone, and the mark ends with
+/// the open.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_repair_a_kill_left_without_its_record_is_told_undone_at_the_open() {
-    let mut fx = setup_circle(2, &[RELAY]).await;
-    let group = fx.group.clone();
-    let b = fx.members.remove(1);
-    assert!(b.session().mark_repair_for_test(&group));
-    b.session()
-        .send(haven_core::nostr::mls::types::SendIntent::SelfUpdate {
-            group_id: group.clone(),
-        })
-        .await
-        .expect("the engine stages the repair and nothing records it");
+    let relay = ScriptedRelay::start();
+    let (_admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    stages_one_unanswered(&b, &relay, &group).await;
+    let closed = killed_before_the_record(b, &group).await;
+    of_an_earlier_version(&closed.closed);
+    let notes = closed.closed.balky_notes();
+    assert!(notes.kept.mark_repair(&group, true), "premise: marked");
+    drop(notes);
 
-    let b = b.reopen();
-    assert_eq!(b.session().repair_marked_for_test(&group), Some(false));
-    let driver = Driver::accepting();
-    driver.resume(&b, &DriveMode::Full, 0).await;
+    let b = closed.opened();
+    b.resume(0).await;
+
+    assert!(staged(&b.at, &group).await.is_none());
+    assert_eq!(b.unfinished_evolutions(&group).await, 0);
     assert!(
-        b.session()
-            .peek_change_notes(&group)
-            .contains(&haven_core::nostr::mls::ChangeNote::ChangeUndone),
+        b.told(&group).contains(&ChangeNote::ChangeUndone),
         "the user asked for the repair, so they are told it was undone"
     );
-}
-
-/// Two members repair at one epoch and take each other's commit in: both
-/// settle on one epoch and one roster and read each other. Neither repairs
-/// again on its own, and no full resume makes another self-update.
-#[tokio::test]
-async fn two_members_repairing_at_once_converge_on_one_branch() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let (admin, b) = (fx.admin(), joiner(&fx));
-    let driver = Driver::accepting();
-    let post_join = settle_post_join(&driver, b, &fx.group, 0).await;
-    admin
-        .circle
-        .ingest_for_test(&post_join)
-        .await
-        .expect("ingest");
-    let start = epoch(admin, &fx.group).await;
-
-    // A day and more past the post-join's epoch change, so gate 3 is open.
-    let later = u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + 25 * 60 * 60;
-    let (_, Some(from_admin)) = admin
-        .circle
-        .repair_rotation_for_test(&fx.group, later)
-        .await
-        .expect("the admin's repair")
-    else {
-        panic!("the admin repairs");
-    };
-    let (_, Some(from_b)) = b
-        .circle
-        .repair_rotation_for_test(&fx.group, later)
-        .await
-        .expect("the joiner's repair")
-    else {
-        panic!("the joiner repairs");
-    };
-    admin
-        .circle
-        .ingest_landing_for_test(&from_b)
-        .await
-        .expect("ingest");
-    b.circle
-        .ingest_landing_for_test(&from_admin)
-        .await
-        .expect("ingest");
-
-    assert_eq!(epoch(admin, &fx.group).await, start + 1);
+    let closed = b.at.closed();
     assert_eq!(
-        epoch(b, &fx.group).await,
-        start + 1,
-        "one branch, one epoch"
-    );
-    assert_eq!(
-        drive_roster(admin, &fx.group).await,
-        drive_roster(b, &fx.group).await
-    );
-    assert!(reads(admin, b, &fx.group, 4.5).await);
-    assert!(reads(b, admin, &fx.group, 5.5).await);
-
-    // Asked again at the device's real clock, as the app asks: the epoch
-    // change both just applied holds it.
-    let now = u64::try_from(haven_core::util::unix_now_secs()).expect("clock");
-    for (who, member) in [("admin", admin), ("joiner", b)] {
-        assert!(
-            matches!(
-                member
-                    .circle
-                    .repair_rotation_for_test(&fx.group, now)
-                    .await
-                    .expect("outcome")
-                    .0,
-                haven_core::relay::fanout::RepairOutcome::Skipped(_)
-            ),
-            "{who}'s repair is not made again: the epoch change and the rate limit hold it"
-        );
-    }
-    let sent = driver.sent().len();
-    for tick in 1..=5 {
-        driver
-            .resume(
-                b,
-                &DriveMode::Full,
-                PAST_EVERY_WINDOW_MS + tick * 60 * MINUTE_MS,
-            )
-            .await;
-    }
-    assert_eq!(
-        driver.sent().len(),
-        sent,
-        "no full resume makes another self-update"
+        closed.balky_notes().kept.repair_marked(&group),
+        Some(false),
+        "the mark outlived the open"
     );
 }
 
-async fn drive_roster(member: &CircleMember, group: &GroupId) -> Vec<String> {
-    helpers::drive::roster(member, group).await
-}
+/// The same kill in this version: the engine kept the commit it staged, so it
+/// is not given up. The same bytes are sent again, once, and complete what
+/// the join owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_update_a_kill_left_without_its_record_is_sent_again_unchanged() {
+    let relay = ScriptedRelay::start();
+    let (admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    let killed = stages_one_unanswered(&b, &relay, &group).await;
 
-/// B's post-join self-update is confirmed, then the admin's removal from the
-/// same epoch arrives: privileged, it wins, and B's leaf is back at its
-/// Welcome leaf. The obligation opens again and B's next full resume, once
-/// the quiet window its re-arm restarts and the jitter have passed — the
-/// switch moved no epoch, so nothing else restarts it — makes a fresh one.
-/// In a second circle a repair B makes first completes the obligation, and
-/// no post-join self-update follows it.
-#[tokio::test]
-async fn a_lost_post_join_self_update_is_made_again_and_a_repair_satisfies_it() {
-    let fx = setup_circle(3, &[RELAY]).await;
-    let (admin, b) = (fx.admin(), joiner(&fx));
-    let joined_leaf = leaf(b, &fx.group).await;
-    let driver = Driver::accepting();
-    let lost = settle_post_join(&driver, b, &fx.group, 0).await;
-    assert_eq!(post_join_phases(b, &fx.group).await, vec!["complete"]);
-
-    // The admin, not having seen it, removes the third member from the same
-    // epoch.
-    let removal = admin
-        .circle
-        .remove_members_for_test(&fx.group, &[fx.members[2].pubkey_hex()])
-        .await
-        .expect("the admin's removal");
-    let at = PAST_EVERY_WINDOW_MS + MINUTE_MS;
-    b.session().set_legacy_clock_for_test(T0 + at);
-    b.circle
-        .ingest_landing_for_test(&removal)
-        .await
-        .expect("ingest");
-    assert_eq!(
-        leaf(b, &fx.group).await,
-        joined_leaf,
-        "premise: the privileged removal won, and took B's self-update back"
-    );
-    driver.resume(b, &DriveMode::Full, at + SECOND_MS).await;
-    assert_eq!(
-        post_join_phases(b, &fx.group).await,
-        vec!["catch_up"],
-        "the obligation opens again"
-    );
-    let jitter = b
-        .session()
-        .post_join_jitter_for_test(&fx.group)
-        .await
-        .expect("the obligation's jitter")
-        .min(30 * SECOND_MS);
-    let not_before = at + SECOND_MS + MINUTE_MS + jitter;
-    let before = driver.sent().len();
-    driver.resume(b, &DriveMode::Full, not_before - 1).await;
-    assert_eq!(
-        driver.sent().len(),
-        before,
-        "not a millisecond inside the quiet window the re-arm restarted"
-    );
-    driver.resume(b, &DriveMode::Full, not_before).await;
-    let sent = driver.sent();
-    assert_eq!(sent.len(), before + 1, "a fresh self-update is made");
-    assert_ne!(sent.last().map(|event| event.id), Some(lost.id));
-    assert_ne!(leaf(b, &fx.group).await, joined_leaf);
-    assert_eq!(post_join_phases(b, &fx.group).await, vec!["complete"]);
-
-    // A repair made first satisfies the obligation.
-    let other = setup_circle(2, &[RELAY]).await;
-    let c = joiner(&other);
-    let later = u64::try_from(haven_core::util::unix_now_secs()).expect("clock") + 25 * 60 * 60;
-    let (_, Some(_)) = c
-        .circle
-        .repair_rotation_for_test(&other.group, later)
-        .await
-        .expect("the joiner's repair")
-    else {
-        panic!("the joiner repairs");
-    };
-    let second = Driver::accepting();
-    caught_up_at(c, &other.group, 0);
-    for tick in 1..=4 {
-        second
-            .resume(c, &DriveMode::Full, tick * PAST_EVERY_WINDOW_MS)
-            .await;
-    }
+    let b = killed_before_the_record(b, &group).await.opened();
+    b.caught_up(&group).await;
+    let sent = b.makes_up_to_one(&relay).await;
     assert!(
-        second.sent().is_empty(),
-        "no post-join self-update follows the repair"
+        sent.as_json() == killed.as_json(),
+        "another commit was made beside the one the engine kept"
     );
-    assert_eq!(post_join_phases(c, &other.group).await, vec!["complete"]);
-}
-
-/// B is removed before its self-update is due: the obligation fails and
-/// nothing is staged.
-#[tokio::test]
-async fn a_removed_joiner_never_self_updates() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let (admin, b) = (fx.admin(), joiner(&fx));
-    let removal = admin
-        .circle
-        .remove_members_for_test(&fx.group, &[b.pubkey_hex()])
-        .await
-        .expect("the admin removes B");
-    b.circle.ingest_for_test(&removal).await.expect("ingest");
-    let driver = Driver::accepting();
-    caught_up_at(b, &fx.group, 0);
-    for tick in 1..=3 {
-        driver
-            .resume(b, &DriveMode::Full, tick * PAST_EVERY_WINDOW_MS)
-            .await;
-    }
-    assert!(
-        driver.sent().is_empty(),
-        "a removed joiner makes no self-update"
-    );
-    assert_eq!(post_join_phases(b, &fx.group).await, vec!["failed"]);
-}
-
-/// A clock offset, on [`ManualClock`], at the device's real time plus a day
-/// and an hour: past every repair gate a fresh circle stamps in real time.
-fn repair_clock_offset() -> u64 {
-    let real_ms = u64::try_from(haven_core::util::unix_now_millis()).expect("clock");
-    real_ms + 25 * 60 * MINUTE_MS - ManualClock::ORIGIN
+    settle(&b.at, &group).await;
+    assert_eq!(b.unfinished_evolutions(&group).await, 0);
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
+    b.makes_none(&relay).await;
+    assert!(!b.told(&group).contains(&ChangeNote::ChangeUndone));
+    takes_in(&admin.at, &group, &[sent]).await;
+    read_each_other(&admin, &b, &group).await;
 }
 
 /// (a) The self-update is staged and no relay answers; after a restart the
-/// record is restored, the same bytes are sent again, the acknowledgement
-/// completes the obligation, and exactly one self-update evolution exists.
+/// same bytes are sent again, the acknowledgement completes what the join
+/// owed, and no second is made.
 /// (b) The circle holds a commit of B's own when the self-update falls due:
-/// nothing is staged, the obligation stays open across a restart, and the
-/// first resume after the circle is stable again makes it.
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
+/// none is made beside it, before and after a restart, and what is then sent
+/// is that commit again.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_join_during_pending_publish_still_self_updates_after_restart() {
-    // (a)
-    let mut fx = setup_circle(2, &[RELAY]).await;
-    let group = fx.group.clone();
-    let b = fx.members.remove(1);
-    let silent = Driver::answering(RELAY, &[Answer::Silent]);
-    caught_up_at(&b, &group, 0);
-    silent
-        .resume(&b, &DriveMode::Full, PAST_EVERY_WINDOW_MS)
-        .await;
-    let staged = silent.sent();
-    assert_eq!(
-        staged.len(),
-        1,
-        "premise: the self-update was sent once and not acknowledged"
-    );
-    assert_eq!(post_join_phases(&b, &group).await, vec!["catch_up"]);
-
-    let b = b.reopen();
-    let acking = Driver::accepting();
-    acking
-        .resume(&b, &DriveMode::Full, PAST_EVERY_WINDOW_MS + MINUTE_MS)
-        .await;
-    let resent = acking.sent();
-    assert_eq!(
-        resent.iter().map(|event| event.id).collect::<Vec<_>>(),
-        vec![staged[0].id],
-        "the restored record sends the same bytes, and nothing else"
-    );
-    assert_eq!(resent[0].as_json(), staged[0].as_json());
-    assert_eq!(post_join_phases(&b, &group).await, vec!["complete"]);
-    assert_eq!(
-        b.session()
-            .group_evolution_count_for_test()
-            .await
-            .expect("read"),
-        1,
-        "exactly one self-update evolution exists"
-    );
-
-    // (b)
-    let mut fx = setup_circle(2, &[RELAY]).await;
-    let group = fx.group.clone();
-    let b = fx.members.remove(1);
-    let unreachable = Driver::answering(RELAY, &[Answer::Unreachable]);
-    let repair_at = repair_clock_offset();
-    b.session().set_legacy_clock_for_test(T0 + repair_at);
-    unreachable.clock.set(repair_at);
-    let repaired = through(
-        &unreachable.transport,
-        &unreachable.publisher,
-        &unreachable.clock,
-        &DriveMode::Full,
-    )
-    .repair_rotation(&b.circle, &group)
-    .await
-    .expect("the repair");
+    let relay = ScriptedRelay::start();
+    let (admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    let sent = stages_one_unanswered(&b, &relay, &group).await;
     assert!(
-        matches!(
-            repaired,
-            haven_core::relay::fanout::RepairOutcome::Rotated(_)
-        ),
-        "premise: B's repair is staged and no relay could be reached"
+        b.post_join(&group).await != [MaintenancePhase::Complete],
+        "premise: no relay acknowledged it"
     );
-    let repair: Vec<_> = unreachable.sent().iter().map(|event| event.id).collect();
-    assert_eq!(repair.len(), 1, "premise: the repair was tried once");
-    caught_up_at(&b, &group, repair_at);
-    unreachable
-        .resume(&b, &DriveMode::Full, repair_at + PAST_EVERY_WINDOW_MS)
-        .await;
-    assert_eq!(
-        unreachable
-            .sent()
-            .iter()
-            .map(|event| event.id)
-            .collect::<Vec<_>>(),
-        repair,
-        "no self-update was staged beside B's own commit"
-    );
-    assert_eq!(post_join_phases(&b, &group).await, vec!["catch_up"]);
 
     let b = b.reopen();
-    assert_eq!(post_join_phases(&b, &group).await, vec!["catch_up"]);
-    // The repair is refused for good; the self-update waits out the wait
-    // that refusal earned, then is acknowledged.
-    let after = Driver::answering(RELAY, &[Answer::Refused, Answer::Accepted]);
-    let restart = repair_at + 2 * PAST_EVERY_WINDOW_MS;
-    caught_up_at(&b, &group, restart);
-    let refused = after
-        .resume_outcome(&b, &DriveMode::Full, restart + PAST_EVERY_WINDOW_MS)
-        .await;
-    assert_eq!(
-        after.sent().len(),
-        1,
-        "the repair's refusal, and nothing else"
+    b.resume(HOUR_MS).await;
+    let resent = commits_on(&relay);
+    assert!(
+        resent.len() == 1 && resent[0].as_json() == sent.as_json(),
+        "the same bytes are sent again, and nothing else"
     );
-    let wait = refused
-        .retry_after_ms
-        .expect("the resume asks to come back when the refusal's wait ends");
-    assert!(wait > 0 && wait <= RESTAGE_BASE_MS);
-    after
-        .resume(&b, &DriveMode::Full, restart + PAST_EVERY_WINDOW_MS + wait)
-        .await;
-    assert_eq!(after.sent().len(), 2, "then the self-update");
-    assert_eq!(post_join_phases(&b, &group).await, vec!["complete"]);
-    assert_eq!(
-        b.session()
-            .group_evolution_count_for_test()
-            .await
-            .expect("read"),
-        1,
-        "the refused repair's evolution went with its rollback"
+    settle(&b.at, &group).await;
+    b.resume(SECOND_MS).await;
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
+    b.caught_up(&group).await;
+    b.makes_none(&relay).await;
+    takes_in(&admin.at, &group, &resent).await;
+    read_each_other(&admin, &b, &group).await;
+
+    let relay = ScriptedRelay::start();
+    let (members, group) = circle(2, &relay).await;
+    let (clocks, circles): (Vec<_>, Vec<_>) = members
+        .into_iter()
+        .map(|member| (member.clock, member.at))
+        .unzip();
+    let fx = CircleFixture {
+        members: circles,
+        group: group.clone(),
+    };
+    helpers::stranded::co_admin(&fx, &relay).await;
+    let mut members = fx.members;
+    let b = Member {
+        at: members.pop().expect("the joiner"),
+        clock: Arc::clone(&clocks[1]),
+    };
+    let other = ScriptedRelay::start();
+    helpers::drive::stage_relays(&b.at, &group, &relay, &[relay.url(), other.url()]).await;
+    relay.on_publish(|_| Verdict::HangUp);
+    let own = records_of(&b.at, &group).await;
+    b.caught_up(&group).await;
+    for _ in 0..DRIVES {
+        b.resume(A_WAIT_MS).await;
+    }
+    let b = b.reopen();
+    b.caught_up(&group).await;
+    for _ in 0..DRIVES {
+        b.resume(A_WAIT_MS).await;
+    }
+    let held = records_of(&b.at, &group).await;
+    assert!(
+        own.len() == 1 && held.len() == 1 && own[0].message_id() == held[0].message_id(),
+        "a self-update was made beside the commit the circle already holds"
     );
+
+    relay.on_publish(|_| Verdict::Keep);
+    b.clock.step(HOUR_MS);
+    let confirmed = b.makes_one(&relay).await;
+    assert!(
+        confirmed.id.as_bytes() == own[0].message_id().as_slice(),
+        "what was sent is not the pending commit, alone"
+    );
+    assert!(staged(&b.at, &group).await.is_none(), "it is confirmed");
 }
 
-/// A post-join self-update every relay proves it refuses — `invalid:`, as
-/// for a device whose clock is wrong — is made again only after the wait its
-/// rollback earned, doubling from a minute, however often the live
-/// foreground and the poll drive; each resume inside a wait asks to come
-/// back when it ends. Once the relay takes one, the obligation completes and
-/// nothing more is made.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_post_join_self_update_is_made_again_only_after_a_doubling_wait() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let b = joiner(&fx);
-    let driver = Driver::answering(RELAY, &[Answer::Invalid]);
-    let live = driver.processor(b);
-    assert!(
-        live.for_test().prove_foreground(),
-        "premise: B's live plane is in the foreground"
-    );
-    caught_up_at(b, &fx.group, 0);
+// ── Refused ──────────────────────────────────────────────────────────────────
 
-    // A full drive every five seconds for an hour, the poll's and the live
-    // plane's in turn.
-    let mut made_at: Vec<u64> = Vec::new();
-    let mut asked_back: Vec<(u64, Option<u64>)> = Vec::new();
-    let mut at = PAST_EVERY_WINDOW_MS;
-    while at <= PAST_EVERY_WINDOW_MS + HOUR_MS {
-        if (at / (5 * SECOND_MS)).is_multiple_of(2) {
-            let outcome = driver.resume_outcome(b, &DriveMode::Full, at).await;
-            asked_back.push((at, outcome.retry_after_ms));
-        } else {
-            b.session().set_legacy_clock_for_test(T0 + at);
-            driver.clock.set(at);
-            live.for_test().drive_due().await;
+/// Has `relay` refuse every commit as a device whose clock is wrong is, and
+/// answers when `clock` read each.
+fn refuses_noting(relay: &ScriptedRelay, clock: &Arc<StillClock>) -> Arc<Mutex<Vec<u64>>> {
+    let made: Arc<Mutex<Vec<u64>>> = Arc::default();
+    relay.on_publish({
+        let (made, clock) = (Arc::clone(&made), Arc::clone(clock));
+        move |_| {
+            made.lock().expect("the offers").push(clock.passed());
+            Verdict::Refuse("invalid: created_at too far from now".to_owned())
         }
-        if driver.sent().len() > made_at.len() {
-            made_at.push(at);
-        }
-        at += 5 * SECOND_MS;
+    });
+    made
+}
+
+/// A post-join self-update the circle's relay refuses is made again only
+/// after the wait its refusal earned, doubling from a minute, however often
+/// the app drives; each drive inside a wait asks to come back. Once the relay
+/// takes one, nothing more is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_post_join_self_update_is_made_again_only_after_a_doubling_wait() {
+    let relay = ScriptedRelay::start();
+    let (_admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    let made = refuses_noting(&relay, &b.clock);
+
+    let mut asked_back = true;
+    while b.clock.passed() < HOUR_MS {
+        let drive = b.drives(5 * SECOND_MS).await;
+        asked_back &= drive.maintenance_after_ms.is_some() || drive.retry_after_ms.is_some();
     }
+
+    let made = made.lock().expect("the offers").clone();
     assert!(
-        (2..=7).contains(&made_at.len()),
-        "an hour of refusals made {} self-updates, not a bounded doubling few",
-        made_at.len()
+        (2..=7).contains(&made.len()),
+        "an hour of refusals made {} self-updates, not a doubling few",
+        made.len()
     );
-    for (k, pair) in made_at.windows(2).enumerate() {
+    for (k, pair) in made.windows(2).enumerate() {
         assert!(
-            pair[1] - pair[0] >= RESTAGE_BASE_MS << k,
-            "self-update {} came before the doubling wait its refusal earned",
+            pair[1] - pair[0] >= REFUSED_WAIT_MS << k,
+            "self-update {} came before the wait its refusal earned",
             k + 2
         );
     }
-    let last = *made_at.last().expect("made");
-    for &(asked_at, retry) in &asked_back {
-        if asked_at > made_at[0] && asked_at < made_at[1] {
-            let left = made_at[0] + RESTAGE_BASE_MS - asked_at;
-            assert!(
-                retry.is_some_and(|wait| wait <= left),
-                "a resume inside the wait did not ask to come back when it ends"
-            );
-        }
-    }
+    assert!(asked_back, "a drive inside a wait did not ask to come back");
 
-    driver.transport.answer(RELAY, [Answer::Accepted]);
+    relay.on_publish(|_| Verdict::Keep);
     // Past the longest wait there is.
-    let at = last + HOUR_MS;
-    driver.resume(b, &DriveMode::Full, at).await;
-    assert_eq!(
-        driver.sent().len(),
-        made_at.len() + 1,
-        "the relay that takes it again is sent one"
-    );
-    assert_eq!(post_join_phases(b, &fx.group).await, vec!["complete"]);
-    for tick in 1..=10 {
-        driver
-            .resume(b, &DriveMode::Full, at + tick * 10 * MINUTE_MS)
-            .await;
-        live.for_test().drive_due().await;
-    }
-    assert_eq!(
-        driver.sent().len(),
-        made_at.len() + 1,
-        "nothing more is made once it is acknowledged"
-    );
+    b.resume(HOUR_MS).await;
+    b.makes_up_to_one(&relay).await;
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
+    b.makes_none(&relay).await;
 }
 
-/// While a refused post-join self-update waits out its rollback's wait, the
+/// While a refused post-join self-update waits out its refusal's wait, the
 /// circle's recovery read says nothing holds it: no eviction is owed, so it
-/// is not a departure due, and its sends are not held.
-#[tokio::test]
+/// is not a departure due, and its locations go out.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_refused_self_updates_wait_is_not_read_as_a_departure_due() {
-    let fx = setup_circle(2, &[RELAY]).await;
-    let b = joiner(&fx);
-    let driver = Driver::answering(RELAY, &[Answer::Invalid]);
-    caught_up_at(b, &fx.group, 0);
-    let refused = driver
-        .resume_outcome(b, &DriveMode::Full, PAST_EVERY_WINDOW_MS)
-        .await;
-    assert!(
-        driver.sent().len() == 1 && refused.retry_after_ms.is_some(),
-        "premise: the self-update was refused and its wait runs"
+    let relay = ScriptedRelay::start();
+    let (_admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    let made = refuses_noting(&relay, &b.clock);
+    for _ in 0..DRIVES {
+        b.resume(A_WAIT_MS).await;
+        if !made.lock().expect("the offers").is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        made.lock().expect("the offers").len(),
+        1,
+        "premise: the self-update was refused"
     );
-    let at = PAST_EVERY_WINDOW_MS + SECOND_MS;
-    b.session().set_legacy_clock_for_test(T0 + at);
-    driver.clock.set(at);
-    for mode in [DriveMode::Full, DriveMode::FinishOnly] {
-        assert_eq!(
-            through(&driver.transport, &driver.publisher, &driver.clock, &mode)
-                .circle_recovery(&b.circle, &fx.group)
+    b.clock.step(SECOND_MS);
+    for foreground in [true, false] {
+        assert!(
+            b.at.circle
+                .circle_recovery_for_test(&group, foreground)
                 .await
-                .expect("the recovery read"),
-            None,
+                .expect("the recovery read")
+                .is_none(),
             "a refused self-update's wait was read as holding the circle"
         );
     }
+    relay.on_publish(|_| Verdict::Keep);
+    sealed_by(&b.at, &group, 1.0).await;
 }
 
-/// Over 48 simulated hours, a finish-only resume, a background burst's drive
-/// and a background catch-up make no self-update for a caught-up joiner
-/// whose windows have long passed. The first full resume does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// ── Never by a wake, a queue or time ─────────────────────────────────────────
+
+/// Over 48 hours no wake makes a self-update for a caught-up joiner whose
+/// windows have long passed: not one that only finishes, nor a background
+/// drive or catch-up where sharing may not resume by itself. One that may
+/// send as the app in front does makes it, once.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_post_join_self_update_is_never_made_outside_a_full_drive() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = nostr_relay_builder::MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let fx = setup_circle(2, &[url.as_str()]).await;
-    let b = joiner(&fx);
-    let driver = Driver::answering(&url, &[Answer::Accepted]);
-    let relays = haven_core::relay::RelayManager::new();
-    let burst = driver.processor(b);
-    burst.for_test().set_background_burst(true);
-    caught_up_at(b, &fx.group, 0);
+    let relay = ScriptedRelay::start();
+    let (_admin, b, group) = pair(&relay).await;
+    let relays = RelayManager::new();
+    let sends = |permitted| BackgroundSends {
+        permitted,
+        window: None,
+        epoch: b.clock.latch.epoch(),
+    };
+    b.caught_up(&group).await;
     for hour in 1..=48 {
-        let at = hour * 60 * MINUTE_MS;
-        driver.resume(b, &DriveMode::FinishOnly, at).await;
-        burst.for_test().drive_due().await;
+        b.clock.step(HOUR_MS);
+        let _ = finishes(&b.at).await;
+        let wake = b.at.circle.drive_background(sends(false)).await;
+        assert!(wake.is_ok(), "a hold");
         if hour % 6 == 0 {
-            let _ =
-                haven_core::relay::catchup::run_catchup_all_circles(&b.circle, &relays, 20).await;
-            caught_up_at(b, &fx.group, at);
+            let _ = run_catchup_in_background(&b.at.circle, &relays, 20, sends(false)).await;
+            b.at.host().mark_caught_up(&group);
         }
     }
     assert!(
-        driver.sent().is_empty(),
-        "no plane that only finishes made a self-update"
+        commits_on(&relay).is_empty(),
+        "a wake that may not send made a self-update"
     );
-    assert_eq!(
-        b.session().self_update_asks_for_test(),
-        0,
-        "none even asked the engine"
-    );
-    assert_eq!(post_join_phases(b, &fx.group).await, vec!["catch_up"]);
+    assert!(staged(&b.at, &group).await.is_none(), "nor staged one");
 
-    driver
-        .resume(b, &DriveMode::Full, 49 * 60 * MINUTE_MS)
-        .await;
-    assert_eq!(driver.sent().len(), 1, "the first full resume makes it");
+    for _ in 0..DRIVES {
+        b.clock.step(A_WAIT_MS);
+        let wake = b.at.circle.drive_background(sends(true)).await;
+        assert!(wake.is_ok(), "a hold");
+    }
+    assert_eq!(commits_on(&relay).len(), 1, "one self-update is made");
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
 }
 
-/// Not before the 15 s grace after the end of stored events, the 60 s quiet
-/// window after it — restarted by an epoch change — and the obligation's own
-/// jitter; the resume's `retry_after_ms` names the instant it may be made,
-/// and it is made exactly then. Nothing arms a timer for it.
-#[tokio::test]
-async fn a_post_join_self_update_waits_out_grace_quiet_and_jitter_without_a_timer() {
-    let fx = setup_circle(3, &[RELAY]).await;
-    let (admin, b) = (fx.admin(), joiner(&fx));
-    let driver = Driver::accepting();
-    caught_up_at(b, &fx.group, 0);
-    let early = driver
-        .resume_outcome(b, &DriveMode::Full, 74 * SECOND_MS)
-        .await;
-    assert!(
-        driver.sent().is_empty(),
-        "nothing before grace and quiet have both passed"
-    );
-    let wait = early
-        .retry_after_ms
-        .expect("the resume names when to come back");
-    let jitter = b
-        .session()
-        .post_join_jitter_for_test(&fx.group)
+/// An outsider floods the circle with envelopes nobody can open while B's
+/// self-update is due, and a commit gives each of them another try: however
+/// the engine orders that work, one self-update is made in all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_update_due_during_a_flood_is_made_once() {
+    let relay = ScriptedRelay::start();
+    let (members, group) = circle(3, &relay).await;
+    let [admin, b, gone] = members.as_slice() else {
+        panic!("three members");
+    };
+    let like = sealed_by(&admin.at, &group, 1.0).await;
+    b.caught_up(&group).await;
+    b.resume(0).await;
+    helpers::stranded::fill_the_deferral_store(&b.at, &group, &like).await;
+    let removal = removes(admin, gone, &group, &relay).await;
+    b.at.circle
+        .ingest_for_test(&removal)
         .await
-        .expect("the obligation's jitter");
-    assert_eq!(
-        wait,
-        SECOND_MS + jitter.min(30 * SECOND_MS),
-        "grace and quiet end at 75 s, then MDK's own jitter, capped at 30 s"
-    );
+        .expect("the removal is taken in");
+    b.at.clocks.pass_the_window();
 
-    // An epoch change at 50 s restarts the quiet window.
-    let removal = admin
-        .circle
-        .remove_members_for_test(&fx.group, &[fx.members[2].pubkey_hex()])
-        .await
-        .expect("the admin removes the third member");
-    b.session().set_legacy_clock_for_test(T0 + 50 * SECOND_MS);
-    b.circle.ingest_for_test(&removal).await.expect("ingest");
-    let not_before = 74 * SECOND_MS + wait;
-    let quieted = driver.resume_outcome(b, &DriveMode::Full, not_before).await;
-    assert!(
-        driver.sent().is_empty(),
-        "the epoch change restarted the quiet window"
-    );
-    let moved = not_before + quieted.retry_after_ms.expect("the new instant is named");
-    assert!(
-        moved >= 50 * SECOND_MS + MINUTE_MS,
-        "not within 60 s of the epoch change"
-    );
-    driver.resume(b, &DriveMode::Full, moved - 1).await;
-    assert!(driver.sent().is_empty(), "not a millisecond early");
-    driver.resume(b, &DriveMode::Full, moved).await;
-    assert_eq!(
-        driver.sent().len(),
-        1,
-        "made exactly at the instant the resume named"
-    );
+    let made = b.makes_one(&relay).await;
+    b.makes_none(&relay).await;
 
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/nostr/mls/manager.rs"),
-    )
-    .expect("the session manager's source");
-    for function in [
-        "fn post_join_due(",
-        "fn settle_post_join(",
-        "fn post_join_may_stage(",
-    ] {
-        let from = source.find(function).expect("the function exists");
-        let body = &source[from..from + source[from..].find("\n    }\n").expect("its end")];
-        for armed in ["tokio::time", "spawn", "interval", "sleep"] {
-            assert!(!body.contains(armed), "{function} arms {armed}");
-        }
-    }
+    settle(&b.at, &group).await;
+    assert_eq!(b.post_join(&group).await, [MaintenancePhase::Complete]);
+    assert_eq!(b.unfinished_evolutions(&group).await, 0);
+    takes_in(&admin.at, &group, &[made]).await;
+    read_each_other(admin, b, &group).await;
 }
 
-/// A kind-445 for the circle routed by `routing` that nobody can decrypt:
-/// its public `h` tag on random bytes, signed by a throwaway key — what
-/// anyone who has seen the tag can mint.
-fn undecryptable(routing: &[u8; 32]) -> Event {
-    use rand::RngCore as _;
-    let mut bytes = [0u8; 96];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    nostr::EventBuilder::new(
-        nostr::Kind::Custom(445),
-        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
-    )
-    .tag(nostr::Tag::custom(
-        nostr::TagKind::custom("h"),
-        [hex::encode(routing)],
-    ))
-    .sign_with_keys(&nostr::Keys::generate())
-    .expect("a forged envelope")
-}
-
-/// An outsider floods the circle with envelopes nobody can decrypt while
-/// B's self-update is due: the engine queues each self-update B asks for
-/// instead of making it, and the hold that queued it retires it, so no
-/// queued self-update survives any resume and none is drained later. Once
-/// the flood is spent, exactly one self-update is made.
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn a_self_update_the_engine_queued_is_never_drained() {
-    let fx = setup_circle(3, &[RELAY]).await;
-    let (admin, b) = (fx.admin(), joiner(&fx));
-    let routing = helpers::drive::ngid(b, &fx.group).await;
-    // MDK's whole per-circle deferral store, so the advance that applies the
-    // commit below leaves rows untried.
-    loop {
-        let ScreenedIngest::Ingested(ingest) = b
-            .session()
-            .process_event(&undecryptable(&routing))
-            .await
-            .expect("an undecryptable envelope is not an ingest failure")
-        else {
-            panic!("a well-formed envelope passes the pre-auth screen");
-        };
-        match ingest.outcome {
-            IngestOutcome::TransportDeferred { .. } => {}
-            IngestOutcome::ResourceRefused { .. } => break,
-            _ => panic!("an undecryptable envelope is deferred or refused"),
-        }
-    }
-    // A commit re-arms every deferred row: the engine tries each again at the
-    // new epoch, four a send.
-    let removal = admin
-        .circle
-        .remove_members_for_test(&fx.group, &[fx.members[2].pubkey_hex()])
-        .await
-        .expect("the admin removes the third member");
-    b.session().set_legacy_clock_for_test(T0);
-    let session = b.session();
-    let before = epoch(b, &fx.group).await;
-    session.process_event(&removal).await.expect("ingest");
-    // Applied through single user-facing advances, which drain nothing,
-    // each waiting out the deadline the engine announces.
-    for _ in 0..40 {
-        if epoch(b, &fx.group).await > before {
-            break;
-        }
-        if let Some(after) = session.receive_retick_after(&fx.group).await {
-            tokio::time::sleep(after).await;
-        }
-        session
-            .advance_convergence(&fx.group)
-            .await
-            .expect("advance");
-    }
-    assert!(
-        epoch(b, &fx.group).await > before,
-        "premise: the removal applied"
-    );
-    assert!(
-        b.session().deferred_peels_untried_for_test(&fx.group).await,
-        "premise: the flood is re-armed and untried"
-    );
-    let driver = Driver::accepting();
-    caught_up_at(b, &fx.group, 0);
-    let mut queued_seen = false;
-    for tick in 1..=3 {
-        let asks = b.session().self_update_asks_for_test();
-        driver
-            .resume(b, &DriveMode::Full, tick * PAST_EVERY_WINDOW_MS)
-            .await;
-        let asked = b.session().self_update_asks_for_test() > asks;
-        assert_eq!(
-            b.session()
-                .queued_self_update_count_for_test(&fx.group)
-                .await
-                .expect("read the queue"),
-            0,
-            "resume {tick} left a queued self-update for a later drain"
-        );
-        assert!(
-            driver.sent().is_empty(),
-            "nothing is made while the flood is untried"
-        );
-        queued_seen |= asked;
-    }
-    assert!(
-        queued_seen,
-        "premise: a self-update was asked for and queued by the engine"
-    );
-    // The flood is spent: each row has had its try.
-    for _ in 0..400 {
-        if !b.session().deferred_peels_untried_for_test(&fx.group).await {
-            break;
-        }
-        b.session()
-            .advance_convergence(&fx.group)
-            .await
-            .expect("advance");
-    }
-    assert!(!b.session().deferred_peels_untried_for_test(&fx.group).await);
-    driver
-        .resume(b, &DriveMode::Full, 4 * PAST_EVERY_WINDOW_MS)
-        .await;
-    assert_eq!(driver.sent().len(), 1, "exactly one self-update was made");
-    assert_eq!(
-        b.session()
-            .group_evolution_count_for_test()
-            .await
-            .expect("read"),
-        1,
-        "exactly one self-update evolution"
-    );
-    for tick in 13..=16 {
-        driver
-            .resume(b, &DriveMode::Full, tick * PAST_EVERY_WINDOW_MS)
-            .await;
-    }
-    assert_eq!(
-        driver.sent().len(),
-        1,
-        "nothing queued was drained afterwards"
-    );
-}
-
-/// A device in two circles owes two post-join self-updates: one resume makes
-/// one, and the other waits at least a CSPRNG gap of 2 s more on the clock
-/// that makes them, so their commits never share a second
+/// A device in two circles owes two post-join self-updates: one drive makes
+/// one, and the other is made at least a gap drawn from 2 to 30 s later on
+/// the clock that makes them, so the two commits never share a second
 /// (`INV-R-PER-CIRCLE-PUBLISH-DECORRELATED`).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_upgrade_burst_makes_one_self_update_a_resume_and_spaces_the_next() {
-    let founder = CircleMember::new();
-    let b = CircleMember::new();
-    let first = helpers::found_circle(&founder, &[&b], &[RELAY]).await;
-    let second = helpers::found_circle(&founder, &[&b], &[RELAY]).await;
-    let driver = Driver::accepting();
-    caught_up_at(&b, &first, 0);
-    caught_up_at(&b, &second, 0);
-    let due = PAST_EVERY_WINDOW_MS;
-    let made = driver.resume_outcome(&b, &DriveMode::Full, due).await;
-    assert_eq!(driver.sent().len(), 1, "one self-update per resume");
-    let spaced = made
-        .retry_after_ms
-        .expect("the next circle's instant is named");
+    let (first, second) = (ScriptedRelay::start(), ScriptedRelay::start());
+    let (founder, b) = (CircleMember::new(), Member::new());
+    let groups = [
+        helpers::found_circle(&founder, &[&b.at], &[first.url()]).await,
+        helpers::found_circle(&founder, &[&b.at], &[second.url()]).await,
+    ];
+    for group in &groups {
+        b.caught_up(group).await;
+    }
+    let made = || (commits_on(&first).len(), commits_on(&second).len());
+    for _ in 0..DRIVES {
+        b.resume(A_WAIT_MS).await;
+        if made() != (0, 0) {
+            break;
+        }
+    }
     assert!(
-        (2 * SECOND_MS..=30 * SECOND_MS).contains(&spaced),
-        "the gap is the stagger's, at least 2 s"
+        matches!(made(), (1, 0) | (0, 1)),
+        "one drive makes one circle's self-update"
     );
-    driver.resume(&b, &DriveMode::Full, due + spaced - 1).await;
-    assert_eq!(driver.sent().len(), 1, "not a millisecond inside the gap");
-    driver.resume(&b, &DriveMode::Full, due + spaced).await;
-    assert_eq!(driver.sent().len(), 2, "the second circle's, after the gap");
-    for group in [&first, &second] {
-        assert_eq!(post_join_phases(&b, group).await, vec!["complete"]);
+
+    b.resume(GAP_MS.start() - 1).await;
+    let (one, other) = made();
+    assert_eq!(one + other, 1, "inside the gap");
+    b.makes_one(if one == 0 { &first } else { &second }).await;
+    assert_eq!(made(), (1, 1), "the other circle's, once the gap is over");
+    for group in &groups {
+        settle(&b.at, group).await;
+        assert_eq!(b.post_join(group).await, [MaintenancePhase::Complete]);
     }
 }
 
-/// How often the 30-day test ticks, in simulated hours. Every wake kind
-/// still runs every simulated day.
+/// How often the 30-day test ticks, in hours. Every wake kind still runs
+/// every day.
 const TICK_HOURS: u64 = 4;
 
-/// A-3 (V2-22): no wake and no amount of elapsed time ever authors a
-/// self-update. Founder A and joiner B, 30 simulated days. B's one post-join
-/// self-update is made at day 0; from then on, through peer fixes taken in
-/// by poll and by the live plane, full and finish-only resumes, the live
-/// plane's drive, a foreground catch-up sweep every six hours, a
-/// `KeyPackage` maintenance daily and a flood of envelopes nobody can
-/// decrypt, B's self-update evolutions, its epoch and the kind-445 commits
-/// any transport was handed stay exactly as they were, no obligation but the
-/// joiner's post-join ever exists, and no circle is enrolled in periodic
-/// rotation. A user's repair at day 30, with its gates open, adds exactly
-/// one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(clippy::too_many_lines)]
+/// No wake and no amount of elapsed time ever authors a self-update. Founder
+/// A and joiner B, 30 days. B's one post-join self-update is made at day 0;
+/// from then on, through fixes of both, full and finish-only drives, a
+/// foreground catch-up sweep every six hours or so, a `KeyPackage` tick daily
+/// and a flood of envelopes nobody can open, B's commits and its epoch stay
+/// exactly as they were, no obligation but the joiner's post-join ever
+/// exists, and no circle is enrolled in periodic rotation. A user's repair at
+/// day 30 adds exactly one.
+#[tokio::test(flavor = "multi_thread")]
 async fn no_wake_or_elapsed_time_ever_authors_a_self_update() {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = nostr_relay_builder::MockRelay::run().await.expect("relay");
-    let url = relay.url().await.to_string();
-    let fx = setup_circle(2, &[url.as_str()]).await;
-    let (admin, b) = (fx.admin(), joiner(&fx));
-    let routing = helpers::drive::ngid(b, &fx.group).await;
-    let driver = Driver::answering(&url, &[Answer::Accepted]);
-    let relays = haven_core::relay::RelayManager::new();
-    let live = driver.processor(b);
-    assert!(
-        live.for_test().prove_foreground(),
-        "premise: B's live plane is in the foreground"
-    );
-    let admin_live = Driver::answering(&url, &[Answer::Accepted]);
-    let admin_plane = admin_live.processor(admin);
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    let (admin, b, group) = pair(&relay).await;
+    b.at.circle
+        .add_user_relay(relay.url(), RelayType::KeyPackage)
+        .expect("an own relay");
+    let relays = RelayManager::new();
+    b.caught_up(&group).await;
+    let post_join = b.makes_one(&relay).await;
+    settle(&b.at, &group).await;
+    takes_in(&admin.at, &group, &[post_join]).await;
+    let settled = epoch(&b.at, &group);
+    assert_eq!(epoch(&admin.at, &group), settled, "premise");
+    admin.clock.step(b.clock.passed() - admin.clock.passed());
 
-    let post_join = settle_post_join(&driver, b, &fx.group, 0).await;
-    admin
-        .circle
-        .ingest_for_test(&post_join)
-        .await
-        .expect("ingest");
-    let evolutions = b
-        .session()
-        .group_evolution_count_for_test()
-        .await
-        .expect("read");
-    let settled_epoch = epoch(b, &fx.group).await;
-    let commits = driver.sent().len();
-    assert_eq!(
-        (evolutions, commits),
-        (1, 1),
-        "premise: the one post-join self-update"
-    );
-
-    let started = std::time::Instant::now();
-    let mut kp_slot: Option<String> = None;
-    for tick in 1..=(30 * 24 / TICK_HOURS) {
-        let hour = tick * TICK_HOURS;
-        let at = hour * 60 * MINUTE_MS + PAST_EVERY_WINDOW_MS;
-        admin.session().set_legacy_clock_for_test(T0 + at);
-        b.session().set_legacy_clock_for_test(T0 + at);
+    let per_day = 24 / TICK_HOURS;
+    for tick in 1..=30 * per_day {
+        for member in [&admin, &b] {
+            member.clock.step(TICK_HOURS * HOUR_MS);
+        }
         let latitude = f64::from(u32::try_from(tick).expect("ticks")) * 0.001;
-        // A peer's fix by poll, B's by A's live plane.
-        let (from_admin, _, _) = admin
-            .circle
-            .seal_location_for_test(&fx.group, &LocationMessage::new(latitude, 1.0))
-            .await
-            .expect("the admin seals");
-        b.circle
-            .ingest_for_test(&from_admin)
-            .await
-            .expect("B takes it in");
-        let (from_b, _, _) = b
-            .circle
-            .seal_location_for_test(&fx.group, &LocationMessage::new(latitude, 2.0))
-            .await
-            .expect("B seals");
-        admin_plane.process_group_event(&from_b, &routing).await;
-        // Every wake kind.
-        driver.resume(b, &DriveMode::Full, at).await;
-        driver.resume(b, &DriveMode::FinishOnly, at).await;
-        live.for_test().drive_due().await;
-        // Every six hours: each tick that crosses a six-hour mark.
-        if hour / 6 != (hour - TICK_HOURS) / 6 {
-            let _ =
-                haven_core::relay::catchup::run_catchup_in_foreground(&b.circle, &relays, 20).await;
+        let from_admin = sealed_by(&admin.at, &group, latitude).await;
+        let read =
+            b.at.circle
+                .ingest_for_test(&from_admin)
+                .await
+                .expect("read");
+        assert!(has_fix(&read, &admin.at, latitude), "tick {tick}");
+        sealed_by(&b.at, &group, latitude).await;
+        b.caught_up(&group).await;
+        b.resume(0).await;
+        let _ = finishes(&b.at).await;
+        if tick % 2 == 0 {
+            let _ = run_catchup_in_foreground(&b.at.circle, &relays, 20).await;
         }
-        if hour.is_multiple_of(24) {
-            let package = haven_core::relay::maintenance::build_kp_maintenance_events(
-                b.session(),
-                &b.keys,
-                std::slice::from_ref(&url),
-                kp_slot.as_deref(),
-                None,
-            )
-            .await
-            .expect("the daily KeyPackage maintenance");
-            kp_slot = Some(package.d_tag);
+        if tick % per_day == 0 {
+            b.at.circle
+                .maintain_key_package()
+                .await
+                .expect("the daily KeyPackage tick");
         }
-        // Day 10: an outsider's flood.
-        if hour / 24 == 10 && hour % 24 < TICK_HOURS {
-            for _ in 0..64 {
-                let _ = b.session().process_event(&undecryptable(&routing)).await;
+        if tick == 10 * per_day {
+            for index in 0..64 {
+                let flood = helpers::stranded::unopenable(&from_admin, index);
+                let _ = b.at.circle.ingest_for_test(&flood).await;
             }
         }
     }
-    eprintln!("30-day walk: {:?}", started.elapsed());
 
-    assert_eq!(
-        b.session()
-            .group_evolution_count_for_test()
-            .await
-            .expect("read"),
-        evolutions,
-        "a wake or elapsed time made a self-update"
-    );
-    assert_eq!(
-        epoch(b, &fx.group).await,
-        settled_epoch,
-        "the epoch never moved"
-    );
-    assert_eq!(
-        driver.sent().len(),
-        commits,
-        "no commit was handed to B's transport"
-    );
-    assert!(
-        admin_live.sent().is_empty(),
-        "no commit was handed to the admin's live plane"
-    );
-    assert_eq!(
-        b.session().obligations_for_test(&fx.group).await,
-        vec![("post_join", "complete")],
-        "no obligation but the joiner's post-join ever existed"
-    );
-    for member in [admin, b] {
+    assert_eq!(commits_on(&relay).len(), 1, "a wake or time made a commit");
+    assert_eq!(epoch(&b.at, &group), settled, "the epoch moved");
+    for (member, owed) in [(&admin, 0), (&b, 1)] {
+        let status = member.status(&group).await;
+        assert_eq!(status.obligations.len(), owed);
         assert!(
-            !member
-                .session()
-                .periodic_rotation_enrolled_for_test(&fx.group)
-                .await
-                .expect("read"),
+            status.obligations.iter().all(|owed| {
+                owed.trigger == MaintenanceTrigger::PostJoin
+                    && owed.phase == MaintenancePhase::Complete
+            }),
+            "an obligation other than the joiner's post-join"
+        );
+        assert!(
+            status.state.is_some_and(
+                |state| !state.periodic_enrolled && state.next_periodic_rotation_at.is_none()
+            ),
             "a circle was enrolled in periodic rotation"
         );
     }
 
-    // Non-vacuity: the user's repair, gates open, adds exactly one.
-    let repair_at = repair_clock_offset();
-    driver.clock.set(repair_at);
-    let repaired = through(
-        &driver.transport,
-        &driver.publisher,
-        &driver.clock,
-        &DriveMode::Full,
-    )
-    .repair_rotation(&b.circle, &fx.group)
-    .await
-    .expect("the repair");
-    assert!(matches!(
-        repaired,
-        haven_core::relay::fanout::RepairOutcome::Rotated(_)
-    ));
-    assert_eq!(
-        b.session()
-            .group_evolution_count_for_test()
-            .await
-            .expect("read"),
-        evolutions + 1
+    b.asks_for_a_repair(&group).await;
+    b.makes_one(&relay).await;
+}
+
+// ── The repair ───────────────────────────────────────────────────────────────
+
+/// Two members repair at one epoch and take each other's commit in: both
+/// settle on one epoch and one roster and read each other. Neither repairs
+/// again on its own, and asked again at once both are declined.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_members_repairing_at_once_converge_on_one_branch() {
+    let relay = ScriptedRelay::start();
+    let (admin, b, group) = pair(&relay).await;
+    b.caught_up(&group).await;
+    let post_join = b.makes_one(&relay).await;
+    settle(&b.at, &group).await;
+    takes_in(&admin.at, &group, &[post_join]).await;
+    let start = epoch(&admin.at, &group);
+    assert_eq!(epoch(&b.at, &group), start, "premise");
+
+    let mut repairs = Vec::new();
+    for member in [&admin, &b] {
+        member.caught_up(&group).await;
+        member.asks_for_a_repair(&group).await;
+        repairs.push(member.makes_one(&relay).await);
+    }
+    takes_in(&admin.at, &group, &repairs[1..]).await;
+    takes_in(&b.at, &group, &repairs[..1]).await;
+    for member in [&admin, &b] {
+        settle(&member.at, &group).await;
+    }
+
+    assert_eq!(epoch(&admin.at, &group), start + 1);
+    assert_eq!(epoch(&b.at, &group), start + 1, "one branch, one epoch");
+    assert!(
+        roster(&admin.at, &group) == roster(&b.at, &group),
+        "the two hold different rosters"
     );
-    assert_eq!(driver.sent().len(), commits + 1);
+    read_each_other(&admin, &b, &group).await;
+
+    // Asked again at the device's real time, as the app asks: the epoch
+    // change both just applied holds it.
+    let now = u64::try_from(unix_now_secs()).expect("after 1970");
+    for (who, member) in [("admin", &admin), ("joiner", &b)] {
+        let asked = member
+            .at
+            .circle
+            .repair_epoch_rotation(&group, now)
+            .await
+            .expect("the repair is judged");
+        assert!(
+            matches!(asked, haven_core::circle::RepairOutcome::Skipped(_)),
+            "{who}'s repair is made again at once"
+        );
+    }
+}
+
+impl Member {
+    /// When MDK last saw this device's leaf in the circle rotate.
+    async fn leaf_rotated_at(&self, group: &GroupId) -> Option<cgka_traits::Timestamp> {
+        self.status(group)
+            .await
+            .state
+            .and_then(|state| state.last_own_leaf_rotation_at)
+    }
+
+    /// How many commits of its own the engine keeps as staged and not ended.
+    async fn unfinished_evolutions(&self, group: &GroupId) -> usize {
+        use cgka_traits::maintenance::GroupEvolutionPhase as Phase;
+        self.status(group)
+            .await
+            .evolutions
+            .iter()
+            .filter(|kept| {
+                matches!(
+                    kept.phase,
+                    Phase::Preparing | Phase::Prepared | Phase::Attempting
+                )
+            })
+            .count()
+    }
+
+    fn told(&self, group: &GroupId) -> Vec<ChangeNote> {
+        self.at.circle.change_notice(group).notes
+    }
+
+    /// Drives on until the relay that takes commits again holds the one owed.
+    async fn makes_up_to_one(&self, relay: &ScriptedRelay) -> Event {
+        for _ in 0..DRIVES {
+            if !commits_on(relay).is_empty() {
+                break;
+            }
+            self.resume(A_WAIT_MS).await;
+        }
+        let mut held = commits_on(relay);
+        assert_eq!(held.len(), 1, "one self-update is made");
+        held.pop().expect("the self-update")
+    }
 }

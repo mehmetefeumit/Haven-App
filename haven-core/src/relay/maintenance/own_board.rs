@@ -18,17 +18,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use nostr::{Event, Kind, PublicKey, Timestamp};
+use nostr::prelude::{Event, Kind, PublicKey, Timestamp};
 
-use super::key_package::{kp_event_d_tag, kp_event_is_pre_migration, RelayKpEntry};
-use super::key_package::{RelayKpPerRelay, RelayKpSnapshot};
-use super::kp_lifetime::TrackedKpLifetime;
+use super::key_package::{in_slot, InSlot};
 use super::relay_list::list_relay_healthy;
 use crate::log_alias;
-use crate::nostr::mls::TrackedKeyPackage;
+use crate::nostr::mls::{is_conformant_slot_id, KeyPackageState};
 use crate::relay::clock_skew::DeviceClockComplaint;
 use crate::relay::nip42::Nip42Signer;
 use crate::relay::publishers::dedup_key;
+use crate::relay::runtime_transport::Offering;
 use crate::relay::{InboxRead, RelayFetchOutcome, RelayManager, SendAck};
 
 /// One of the user's own events a relay is expected to serve.
@@ -77,9 +76,11 @@ pub enum OwnCell {
     Missing,
     /// It serves an event of this account that maintenance would replace.
     Outdated,
-    /// It returned `OK false` for what this pass sent it.
+    /// It returned `OK false` for what it was last sent, by this pass or, for
+    /// a `KeyPackage`, by any before it, and does not serve it.
     Refused,
-    /// Proven not to serve it, then sent it, and no `OK` came.
+    /// Proven not to serve it, and no `OK` came for what it was last sent;
+    /// for a `KeyPackage`, that attempt may have ended before it was sent.
     Unconfirmed,
     /// It could not be reached or did not finish its answer, and nothing it
     /// said proves what it holds.
@@ -127,7 +128,7 @@ pub struct Offered {
     /// The targets that returned `OK true`, as they were given.
     pub accepted: Vec<String>,
     /// When none accepted: what the refusals said about this device's clock.
-    pub clock: Option<DeviceClockComplaint>,
+    pub clock_rejected: Option<DeviceClockComplaint>,
 }
 
 /// One relay's cell of one kind, the relay as the user's list names it.
@@ -251,6 +252,10 @@ pub struct OwnRelayBoard {
     inbox_reads: Mutex<InboxReads>,
     running: AtomicUsize,
     clock: BoardClock,
+    /// The relay a pass of any plane is offering the `KeyPackage` to: its
+    /// cell reads [`OwnCell::Publishing`] for as long (tracker
+    /// `T-KP-ANSWERS`).
+    offering: Arc<Offering>,
 }
 
 impl Default for OwnRelayBoard {
@@ -268,6 +273,17 @@ impl OwnRelayBoard {
             inbox_reads: Mutex::new(InboxReads::default()),
             running: AtomicUsize::new(0),
             clock,
+            offering: Arc::default(),
+        }
+    }
+
+    /// The board of a session whose passes name the relay they are offering
+    /// the `KeyPackage` to in `offering`.
+    #[must_use]
+    pub fn of_session(offering: Arc<Offering>) -> Self {
+        Self {
+            offering,
+            ..Self::default()
         }
     }
 
@@ -290,6 +306,7 @@ impl OwnRelayBoard {
     pub fn snapshot(&self) -> OwnBoardSnapshot {
         let now = (self.clock)();
         let kinds = self.kinds();
+        let offered = self.offering.relay().map(|relay| dedup_key(&relay.0));
         let kind = |kind: OwnKind| {
             let board = &kinds[kind.index()];
             OwnKindSnapshot {
@@ -302,7 +319,13 @@ impl OwnRelayBoard {
                     .iter()
                     .map(|entry| OwnRelayCell {
                         relay_url: entry.relay_url.clone(),
-                        status: entry.status,
+                        status: if kind == OwnKind::KeyPackage
+                            && offered.as_ref() == Some(&entry.canonical)
+                        {
+                            OwnCell::Publishing
+                        } else {
+                            entry.status
+                        },
                     })
                     .collect(),
             }
@@ -342,6 +365,39 @@ impl OwnRelayBoard {
                 board.finished = Some(now);
             }
         });
+    }
+
+    /// Whether the last pass of the account's relay lists met a relay that
+    /// refused one as stamped ahead, or without saying which way, and none
+    /// that has either list: the sign that this device's clock is ahead,
+    /// which holds back its first `KeyPackage` (tracker
+    /// `T-KP-FIRST-CLOCK`). Read from what each relay's cell already keeps.
+    ///
+    /// The one place a clock verdict changes what Haven publishes. The
+    /// lists go to relays the package is not offered to, and their answers
+    /// count too: any relay that takes or serves a list lets the package go,
+    /// and a wait lasts no longer than the next pass of the lists unless
+    /// that pass finds the same.
+    #[must_use]
+    pub fn own_lists_refused_as_ahead(&self) -> bool {
+        use DeviceClockComplaint::{Ahead, Unspecified};
+        let kinds = self.kinds();
+        let mut refused = false;
+        for kind in [OwnKind::RelayList, OwnKind::InboxRelayList] {
+            for entry in &kinds[kind.index()].cells {
+                if entry.status == OwnCell::Current {
+                    return false;
+                }
+                refused |= matches!(
+                    entry.sent,
+                    Some(SendAck::Refused {
+                        clock: Some(Ahead | Unspecified)
+                    })
+                );
+            }
+        }
+        drop(kinds);
+        refused
     }
 
     /// Forgets every cell of `kind`: what they said was judged against a list
@@ -477,13 +533,27 @@ impl OwnPass<'_> {
         answers: &[RelayFetchOutcome],
         verdict: impl Fn(&RelayFetchOutcome) -> Probed,
     ) -> Vec<Probed> {
+        self.judge_recorded(answers, verdict, |_| None)
+    }
+
+    /// [`Self::judge`], where `recorded` is what became of the last offer to
+    /// a relay that has not acknowledged it: it settles the cell as an
+    /// offer's own answer does ([`settle`]).
+    pub fn judge_recorded(
+        &mut self,
+        answers: &[RelayFetchOutcome],
+        verdict: impl Fn(&RelayFetchOutcome) -> Probed,
+        recorded: impl Fn(&RelayFetchOutcome) -> Option<SendAck>,
+    ) -> Vec<Probed> {
         let verdicts: Vec<Probed> = answers.iter().map(verdict).collect();
         self.write(|board| {
             for (answer, &probed) in answers.iter().zip(&verdicts) {
                 if let Some(entry) = board.entry(&answer.relay_url) {
                     entry.probed = Some(probed);
-                    entry.status = probed.into();
-                    entry.sent = None;
+                    entry.sent = recorded(answer);
+                    entry.status = entry
+                        .sent
+                        .map_or_else(|| probed.into(), |sent| settle(Some(probed), sent, false));
                 }
             }
         });
@@ -542,7 +612,7 @@ impl OwnPass<'_> {
             });
         }
         if offered.accepted.is_empty() {
-            offered.clock = clocks;
+            offered.clock_rejected = clocks;
         }
         offered
     }
@@ -625,21 +695,21 @@ pub fn probe_verdict(
     }
 }
 
-/// Whether one relay's own kind-30443 events serve `tracked` as maintenance
-/// counts it ([`RelayKpSnapshot::serves_current_package`]).
+/// Whether one relay's own kind-30443 events, `mine`, serve `state`'s
+/// package as one an inviter can use.
+///
+/// In a slot a conformant inviter accepts, the relay keeps the current
+/// publication, or one this device holds that is not older, and this device
+/// still holds the current one's private material. The relay is judged by the
+/// event it keeps, as the maintenance tick judges it
+/// ([`super::key_package::classify_own_slot`]).
 #[must_use]
-pub fn serves_tracked_package(
-    mine: &[&Event],
-    tracked: Option<&TrackedKeyPackage>,
-    lifetime: TrackedKpLifetime,
-) -> bool {
-    RelayKpSnapshot {
-        responders: vec![RelayKpPerRelay {
-            relay_url: String::new(),
-            canonical: mine.iter().copied().map(kp_entry).collect(),
-        }],
-    }
-    .serves_current_package(tracked, lifetime)
+pub fn serves_tracked_package(mine: &[&Event], own: &PublicKey, state: &KeyPackageState) -> bool {
+    state
+        .current
+        .is_some_and(|(current, _)| state.held.contains(&current))
+        && state.slot.as_deref().is_some_and(is_conformant_slot_id)
+        && in_slot(mine, own, state) == Some(InSlot::Current)
 }
 
 /// Whether one relay's newest own relay list names exactly `configured`
@@ -654,15 +724,6 @@ pub fn names_configured_list(mine: &[&Event], configured: &[String]) -> bool {
         };
         list_relay_healthy(&tagged_urls(newest, tag), configured)
     })
-}
-
-fn kp_entry(event: &Event) -> RelayKpEntry {
-    RelayKpEntry {
-        d_tag: kp_event_d_tag(event).unwrap_or_default(),
-        event_id: event.id.to_hex(),
-        created_at: event.created_at.as_secs(),
-        pre_migration: kp_event_is_pre_migration(event),
-    }
 }
 
 /// The relay list an event names, as maintenance reads it: every such tag,
@@ -724,13 +785,13 @@ impl<T: Clone> Coalesced<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relay::maintenance::{KeyPackageLifetime, KIND_MARMOT_KEY_PACKAGE};
+    use crate::relay::maintenance::KIND_MARMOT_KEY_PACKAGE;
     use crate::relay::recording_front::RecordingFront;
     use crate::relay::scripted_relay::{Frame, ScriptedRelay};
-    use nostr::{EventBuilder, Filter, Keys, Tag, Timestamp};
+    use nostr::event::FinalizeEvent;
+    use nostr::prelude::{EventBuilder, Filter, Keys, Tag, Timestamp};
     use OwnCell::{Checking, Current, Missing, NoAnswer, Publishing, Refused};
 
-    const VALID: TrackedKpLifetime = TrackedKpLifetime::Known(KeyPackageLifetime::new(0, u64::MAX));
     const GONE: &str = "wss://gone.example.com";
     /// A slot a conformant inviter accepts.
     const SLOT: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
@@ -870,6 +931,57 @@ mod tests {
             board.snapshot().key_package.cells.is_empty(),
             "each kind is its own"
         );
+    }
+
+    /// The own lists count as refused as ahead only while a relay said so, or
+    /// named no direction, and none has either list.
+    #[test]
+    fn own_lists_are_refused_as_ahead_only_while_no_relay_has_one() {
+        let said = |clock| SendAck::Refused { clock: Some(clock) };
+        let stamp = said(DeviceClockComplaint::Unspecified);
+        let (ahead, behind) = (
+            said(DeviceClockComplaint::Ahead),
+            said(DeviceClockComplaint::Behind),
+        );
+        let other = SendAck::Refused { clock: None };
+        let (yes, silent) = (SendAck::Accepted, SendAck::Unanswered);
+        // What the two relays of the 10002 and the one of the 10050 answered.
+        let cases = [
+            ([stamp, stamp, stamp], true),
+            ([stamp, silent, other], true),
+            ([silent, silent, ahead], true),
+            ([behind, behind, behind], false),
+            ([stamp, yes, stamp], false),
+            ([stamp, stamp, yes], false),
+            ([other, silent, other], false),
+        ];
+        for (at, ([a, b, inbox], expected)) in cases.into_iter().enumerate() {
+            let (board, _) = board_at();
+            assert!(!board.own_lists_refused_as_ahead(), "before any pass");
+            for (kind, sent) in [
+                (OwnKind::RelayList, vec![a, b]),
+                (OwnKind::InboxRelayList, vec![inbox]),
+            ] {
+                let targets: Vec<String> = (0..sent.len())
+                    .map(|relay| format!("wss://{relay}.example.com"))
+                    .collect();
+                let answers: Vec<_> = targets.iter().map(|url| answered(url, true)).collect();
+                board
+                    .begin(kind, board.generation(kind), &targets)
+                    .judge_recorded(
+                        &answers,
+                        |_| Probed::Missing,
+                        |answer| {
+                            let relay = targets.iter().position(|url| *url == answer.relay_url);
+                            relay.map(|relay| sent[relay])
+                        },
+                    );
+            }
+            assert_eq!(board.own_lists_refused_as_ahead(), expected, "case {at}");
+            board.clear(OwnKind::RelayList);
+            board.clear(OwnKind::InboxRelayList);
+            assert!(!board.own_lists_refused_as_ahead(), "case {at}: an edit");
+        }
     }
 
     #[test]
@@ -1290,7 +1402,7 @@ mod tests {
         EventBuilder::new(kind, "")
             .tags(tags)
             .custom_created_at(Timestamp::from_secs(at))
-            .sign_with_keys(keys)
+            .finalize(keys)
             .expect("a locally built event signs")
     }
 
@@ -1329,17 +1441,15 @@ mod tests {
             .collect()
     }
 
-    /// This device's record of `event`, published and still openable.
-    fn tracked_in_slot(event: &Event) -> TrackedKeyPackage {
-        TrackedKeyPackage {
-            slot: kp_event_d_tag(event).expect("a slot"),
-            published: Some(event.clone()),
-            created_at: Some(event.created_at.as_secs()),
-            package: vec![1],
-            pending: None,
-            adopted: false,
-            replacement_owed: false,
-            consumed_but_held: false,
+    /// This device's state with `event` its current publication, holding
+    /// its private material.
+    fn current_in_slot(event: &Event) -> KeyPackageState {
+        KeyPackageState {
+            slot: crate::relay::maintenance::kp_event_d_tag(event),
+            current: Some((event.id, event.created_at.as_secs())),
+            accepted: Vec::new(),
+            unacknowledged: Vec::new(),
+            held: vec![event.id],
         }
     }
 
@@ -1420,85 +1530,76 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn only_this_devices_valid_tracked_package_reads_current() {
+    async fn only_this_devices_current_package_reads_current() {
         let own = Keys::generate();
         let relay = ScriptedRelay::start();
         let kp_list = vec![relay.url().to_owned()];
-        let tracked_event = key_package(&own, SLOT, 1_000);
-        let record = tracked_in_slot(&tracked_event);
-        let tracked = Some(&record);
-        let newer = key_package(&own, SLOT, 2_000);
+        let current = key_package(&own, SLOT, 1_000);
+        let state = current_in_slot(&current);
+        let replacement = key_package(&own, SLOT, 2_000);
+        let holding_the_replacement = KeyPackageState {
+            held: vec![current.id, replacement.id],
+            ..state.clone()
+        };
         let older = key_package(&own, SLOT, 500);
         let other_slot = key_package(&own, &"b2".repeat(32), 2_000);
         let cases = [
+            ("the current event", &current, &state, Probed::Current),
             (
-                "the tracked event",
-                &tracked_event,
-                tracked,
-                VALID,
+                "a newer event this device holds",
+                &replacement,
+                &holding_the_replacement,
                 Probed::Current,
             ),
             (
-                "a newer event in the slot",
-                &newer,
-                tracked,
-                VALID,
-                Probed::Current,
+                "a newer event this device did not make",
+                &replacement,
+                &state,
+                Probed::Outdated,
             ),
             (
                 "an older event in the slot",
                 &older,
-                tracked,
-                VALID,
+                &state,
+                Probed::Outdated,
+            ),
+            ("only another slot", &other_slot, &state, Probed::Outdated),
+            (
+                "nothing published",
+                &current,
+                &KeyPackageState {
+                    current: None,
+                    ..state.clone()
+                },
                 Probed::Outdated,
             ),
             (
-                "only another slot",
-                &other_slot,
-                tracked,
-                VALID,
-                Probed::Outdated,
-            ),
-            (
-                "an adopted slot",
-                &tracked_event,
-                tracked,
-                TrackedKpLifetime::Absent,
-                Probed::Outdated,
-            ),
-            (
-                "an expired package",
-                &tracked_event,
-                tracked,
-                TrackedKpLifetime::NotCurrent,
-                Probed::Outdated,
-            ),
-            (
-                "an unreadable package",
-                &tracked_event,
-                tracked,
-                TrackedKpLifetime::Unreadable,
-                Probed::Outdated,
-            ),
-            (
-                "nothing tracked",
-                &tracked_event,
-                None,
-                VALID,
+                "no slot",
+                &current,
+                &KeyPackageState::default(),
                 Probed::Outdated,
             ),
         ];
-        for (case, event, tracked, lifetime, expected) in cases {
+        for (case, event, state, expected) in cases {
             answer(&relay, KP, served(vec![event.clone()]));
-            let serves = |mine: &[&Event]| serves_tracked_package(mine, tracked, lifetime);
+            let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), state);
             assert_eq!(
                 probed(&own, KP, &kp_list, &serves).await,
                 [expected],
                 "{case}"
             );
         }
+        // The relay keeps the newest: an older event beside the current one
+        // changes nothing, a newer one this device did not make does.
+        answer(&relay, KP, served(vec![older, current.clone()]));
+        let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), &state);
+        assert_eq!(probed(&own, KP, &kp_list, &serves).await, [Probed::Current]);
+        answer(&relay, KP, served(vec![current, replacement]));
+        assert_eq!(
+            probed(&own, KP, &kp_list, &serves).await,
+            [Probed::Outdated]
+        );
         answer(&relay, KP, served(vec![]));
-        let serves = |mine: &[&Event]| serves_tracked_package(mine, tracked, VALID);
         assert_eq!(
             probed(&own, KP, &kp_list, &serves).await,
             [Probed::Missing],
@@ -1506,59 +1607,33 @@ mod tests {
         );
     }
 
-    /// A package maintenance would replace never reads current, however the
-    /// relay serves it: the board and the pass share one rule.
+    /// A package whose private material this device no longer holds opens
+    /// nothing, however the relay serves it: the board and the tick share one
+    /// rule.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_package_maintenance_would_replace_reads_outdated() {
+    async fn a_package_whose_key_is_gone_reads_outdated() {
         let own = Keys::generate();
         let relay = ScriptedRelay::start();
         let kp_list = vec![relay.url().to_owned()];
-        let tracked_event = key_package(&own, SLOT, 1_000);
-        let record = tracked_in_slot(&tracked_event);
-        // Maintenance's own rule: a Welcome consumed the package and its key
-        // is gone, so it is owed a replacement and opens nothing.
-        let consumed_not_held = TrackedKeyPackage {
-            replacement_owed: true,
-            ..record.clone()
+        let current = key_package(&own, SLOT, 1_000);
+        let state = current_in_slot(&current);
+        // Expired, or consumed by a Welcome and released: still the current
+        // publication, no longer held.
+        let not_held = KeyPackageState {
+            held: Vec::new(),
+            ..state.clone()
         };
-        let consumed_but_held = TrackedKeyPackage {
-            replacement_owed: true,
-            consumed_but_held: true,
-            ..record.clone()
-        };
-        let bundle_lost = TrackedKeyPackage {
-            package: Vec::new(),
-            ..record.clone()
-        };
-        let never_acknowledged = TrackedKeyPackage {
-            published: None,
-            ..record
-        };
-        let cases = [
-            (
-                "a consumed package whose key is not held",
-                &consumed_not_held,
-                Probed::Outdated,
-            ),
+        let consumed_but_held = state.clone();
+        answer(&relay, KP, served(vec![current]));
+        for (case, state, expected) in [
+            ("a package whose key is gone", &not_held, Probed::Outdated),
             (
                 "a consumed package whose key is still held",
                 &consumed_but_held,
                 Probed::Current,
             ),
-            (
-                "a package whose bundle is lost",
-                &bundle_lost,
-                Probed::Outdated,
-            ),
-            (
-                "a package no relay acknowledged",
-                &never_acknowledged,
-                Probed::Outdated,
-            ),
-        ];
-        answer(&relay, KP, served(vec![tracked_event]));
-        for (case, tracked, expected) in cases {
-            let serves = |mine: &[&Event]| serves_tracked_package(mine, Some(tracked), VALID);
+        ] {
+            let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), state);
             assert_eq!(
                 probed(&own, KP, &kp_list, &serves).await,
                 [expected],
@@ -1567,8 +1642,8 @@ mod tests {
         }
     }
 
-    /// A slot a conformant inviter rejects is retired by maintenance before
-    /// anything is published into it, so the package there is not current.
+    /// A slot a conformant inviter rejects: the package there is not
+    /// current.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_package_in_a_non_conformant_slot_is_outdated() {
         let own = Keys::generate();
@@ -1577,8 +1652,8 @@ mod tests {
         for (slot, expected) in [("slot", Probed::Outdated), (SLOT, Probed::Current)] {
             let event = key_package(&own, slot, 1_000);
             answer(&relay, KP, served(vec![event.clone()]));
-            let record = tracked_in_slot(&event);
-            let serves = |mine: &[&Event]| serves_tracked_package(mine, Some(&record), VALID);
+            let state = current_in_slot(&event);
+            let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), &state);
             assert_eq!(
                 probed(&own, KP, &kp_list, &serves).await,
                 [expected],
@@ -1592,9 +1667,14 @@ mod tests {
         let (own, other) = (Keys::generate(), Keys::generate());
         let relay = ScriptedRelay::start();
         let lists = vec![relay.url().to_owned()];
-        let record = tracked_in_slot(&key_package(&own, SLOT, 1_000));
+        let state = current_in_slot(&key_package(&own, SLOT, 1_000));
         // Each would read current were its author not checked.
-        answer(&relay, KP, served(vec![key_package(&other, SLOT, 2_000)]));
+        let foreign_copy = key_package(&other, SLOT, 2_000);
+        let state = KeyPackageState {
+            held: vec![state.held[0], foreign_copy.id],
+            ..state
+        };
+        answer(&relay, KP, served(vec![foreign_copy]));
         answer(
             &relay,
             Kind::RelayList,
@@ -1606,7 +1686,7 @@ mod tests {
             served(vec![list(&other, Kind::InboxRelays, &[relay.url()], 2_000)]),
         );
 
-        let serves = |mine: &[&Event]| serves_tracked_package(mine, Some(&record), VALID);
+        let serves = |mine: &[&Event]| serves_tracked_package(mine, &own.public_key(), &state);
         let names = |mine: &[&Event]| names_configured_list(mine, &lists);
         assert_eq!(probed(&own, KP, &lists, &serves).await, [Probed::Missing]);
         assert_eq!(
@@ -1617,6 +1697,17 @@ mod tests {
             probed(&own, Kind::InboxRelays, &lists, &names).await,
             [Probed::Missing]
         );
+        // Handed another author's event directly, the board still refuses it.
+        let other_in_slot = key_package(&other, SLOT, 2_000);
+        let state = KeyPackageState {
+            held: vec![state.held[0], other_in_slot.id],
+            ..state
+        };
+        assert!(!serves_tracked_package(
+            &[&other_in_slot],
+            &own.public_key(),
+            &state
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1642,7 +1733,9 @@ mod tests {
                 closed(),
             ],
         );
-        let serves = |mine: &[&Event]| serves_tracked_package(mine, None, VALID);
+        let serves = |mine: &[&Event]| {
+            serves_tracked_package(mine, &own.public_key(), &KeyPackageState::default())
+        };
         let names = |mine: &[&Event]| names_configured_list(mine, &lists);
         assert_eq!(probed(&own, KP, &lists, &serves).await, [Probed::NoAnswer]);
         assert_eq!(

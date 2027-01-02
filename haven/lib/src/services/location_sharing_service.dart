@@ -190,19 +190,19 @@ final class LocationPublishSent extends LocationPublishOutcome {
 }
 
 /// Nothing reached a relay: the core held the circle's sends, or the sealed
-/// location was not sent (it expired, the circle came to be held after the
-/// seal, or its record ended).
+/// location was not sent (it expired, or its record ended).
 @immutable
 final class LocationPublishDeferred extends LocationPublishOutcome {
   /// Creates a [LocationPublishDeferred].
   const LocationPublishDeferred();
 }
 
-/// Not sent by this call: a send of the same sealed location is under way.
+/// Nothing was sealed: the background sends this call belonged to were ended
+/// meanwhile. Not a failure and not a hold, so nothing is recorded or retried.
 @immutable
-final class LocationPublishInFlight extends LocationPublishOutcome {
-  /// Creates a [LocationPublishInFlight].
-  const LocationPublishInFlight();
+final class LocationPublishStopped extends LocationPublishOutcome {
+  /// Creates a [LocationPublishStopped].
+  const LocationPublishStopped();
 }
 
 /// Service for sharing and receiving locations through circles.
@@ -394,6 +394,8 @@ class LocationSharingService {
   bool _wiped = false;
 
   /// Seals the user's location for a circle and makes its one send.
+  /// [sendsEpoch] is a background caller's token of the process's latch
+  /// ([CircleService.sealLocation]).
   ///
   /// The core seals only for a circle nothing holds — a leave, a change
   /// awaiting its relays and an owed departure each hold it — and sends the
@@ -408,11 +410,13 @@ class LocationSharingService {
     required List<int> nostrGroupId,
     required double latitude,
     required double longitude,
+    BigInt? sendsEpoch,
   }) async {
     final seal = await _circleService.sealLocation(
       mlsGroupId: mlsGroupId,
       latitude: latitude,
       longitude: longitude,
+      sendsEpoch: sendsEpoch,
     );
     await _ingestSealReplay(mlsGroupId, seal.replayed);
     final LocationSealed sealed;
@@ -422,6 +426,9 @@ class LocationSharingService {
         // detector nor the delivery stamp hears of it.
         debugPrint('[LocationService] send held: nothing sealed');
         return const LocationPublishDeferred();
+      case LocationSendStopped():
+        debugPrint('[LocationService] send stopped: nothing sealed');
+        return const LocationPublishStopped();
       case LocationSealed():
         sealed = seal;
     }
@@ -445,14 +452,10 @@ class LocationSharingService {
           LocationPublishFfi.clockBehind ||
           LocationPublishFfi.clockUnspecified:
         return const LocationPublishSent(acked: false);
-      // Not sent: it expired, the circle came to be held after the seal, or
-      // its record ended (a leave ends a circle's location records).
-      case LocationPublishFfi.expired ||
-          LocationPublishFfi.superseded ||
-          LocationPublishFfi.ended:
+      // Not sent: it expired, or its record ended (a leave ends a circle's
+      // location records).
+      case LocationPublishFfi.expired || LocationPublishFfi.ended:
         return const LocationPublishDeferred();
-      case LocationPublishFfi.inFlight:
-        return const LocationPublishInFlight();
     }
   }
 
@@ -468,8 +471,10 @@ class LocationSharingService {
     try {
       circle = await _circleService.getCircle(mlsGroupId);
     } on Object catch (e) {
-      debugPrint('[LocationService] seal replay: circle lookup failed: '
-          '${e.runtimeType}');
+      debugPrint(
+        '[LocationService] seal replay: circle lookup failed: '
+        '${e.runtimeType}',
+      );
     }
     if (circle == null) return;
     await _ingestResults(
@@ -1161,9 +1166,7 @@ class LocationSharingService {
         // peer's `SelfRemove` included — is recorded and driven in Rust. One
         // outer event can still hand back SEVERAL results (the engine may
         // release buffered inbound after it), each routed by its own group.
-        final ingested = await _circleService.ingestEvent(
-          eventJson: eventJson,
-        );
+        final ingested = await _circleService.ingestEvent(eventJson: eventJson);
         if (_pauseGeneration != startGen) {
           debugPrint('[LocationService] fetch aborted — paused mid-ingest');
           return const LocationFetchResult(locations: []);
@@ -1182,9 +1185,7 @@ class LocationSharingService {
         final results = ingested.results;
         if (results.isEmpty) {
           decryptNull++;
-          debugPrint(
-            '[LocationService] evt=${_evtHandle(eventId)} → empty',
-          );
+          debugPrint('[LocationService] evt=${_evtHandle(eventId)} → empty');
           continue;
         }
 

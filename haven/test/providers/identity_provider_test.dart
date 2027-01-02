@@ -27,12 +27,14 @@ import 'package:haven/src/constants/location.dart';
 import 'package:haven/src/constants/tiles.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
-import 'package:haven/src/providers/live_sync_provider.dart' show liveSyncEnabled;
+import 'package:haven/src/providers/live_sync_provider.dart'
+    show liveSyncEnabled;
 import 'package:haven/src/providers/relay_preferences_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/tile_prefetch_provider.dart';
 import 'package:haven/src/rust/api.dart'
     show
+        BackgroundSendsFfi,
         BacklogOutcomeFfi,
         BurstOpenFfi,
         FfiGroupSpec,
@@ -40,6 +42,7 @@ import 'package:haven/src/rust/api.dart'
         FfiRelayEventKind,
         LiveLifecycleFfi,
         RelayManagerFfi;
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/clock_skew_detector.dart';
 import 'package:haven/src/services/identity_service.dart';
@@ -48,7 +51,8 @@ import 'package:haven/src/services/location_sharing_service.dart';
 import 'package:haven/src/services/maintenance_service.dart';
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:haven/src/services/nostr_subscription_service.dart';
-import 'package:haven/src/services/pending_leave_service.dart' show kPendingLeaveKey;
+import 'package:haven/src/services/pending_leave_service.dart'
+    show kPendingLeaveKey;
 import 'package:haven/src/services/pending_mls_wipe_service.dart';
 import 'package:haven/src/services/relay_preferences_service.dart';
 import 'package:haven/src/services/subscription_service.dart'
@@ -545,70 +549,80 @@ void main() {
       );
     });
 
-    test("a logout forgets the clock evidence the identity's peers gave",
-        () async {
-      final at = DateTime.utc(2026, 10, 14, 12);
-      final detector = ClockSkewDetector(now: () => at);
-      final container = ProviderContainer(
-        overrides: [
-          identityServiceProvider.overrideWithValue(
-            _MockIdentityService(
-              initialIdentity: createdIdentity,
-              deleteClears: true,
+    test(
+      "a logout forgets the clock evidence the identity's peers gave",
+      () async {
+        final at = DateTime.utc(2026, 10, 14, 12);
+        final detector = ClockSkewDetector(now: () => at);
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(
+              _MockIdentityService(
+                initialIdentity: createdIdentity,
+                deleteClears: true,
+              ),
             ),
-          ),
-          circleServiceProvider.overrideWithValue(MockCircleService()),
-          clockSkewDetectorProvider.overrideWithValue(detector),
-        ],
-      );
-      addTearDown(container.dispose);
-      detector.recordPeerTimestamp(
-        senderPubkey: 'a-peer-of-the-first-identity',
-        peerTimestamp: at.add(const Duration(minutes: 10)),
-      );
-      expect(detector.status.isSkewed, isTrue, reason: 'premise: a verdict');
+            circleServiceProvider.overrideWithValue(MockCircleService()),
+            clockSkewDetectorProvider.overrideWithValue(detector),
+          ],
+        );
+        addTearDown(container.dispose);
+        detector.recordPeerTimestamp(
+          senderPubkey: 'a-peer-of-the-first-identity',
+          peerTimestamp: at.add(const Duration(minutes: 10)),
+        );
+        expect(detector.status.isSkewed, isTrue, reason: 'premise: a verdict');
 
-      await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
-      expect(
-        detector.status,
-        ClockSkewStatus.healthy,
-        reason: 'the next identity is shown a clock banner raised by the '
-            "deleted one's peers",
-      );
-      expect(detector.trackedSourceCountForTest, 0);
-    });
+        expect(
+          detector.status,
+          ClockSkewStatus.healthy,
+          reason:
+              'the next identity is shown a clock banner raised by the '
+              "deleted one's peers",
+        );
+        expect(detector.trackedSourceCountForTest, 0);
+      },
+    );
 
-    test("a logout forgets the waits the identity's leaves and drives named",
-        () async {
-      final maintenance = _ForgetCountingMaintenance();
-      final container = ProviderContainer(
-        overrides: [
-          identityServiceProvider.overrideWithValue(
-            _MockIdentityService(
-              initialIdentity: createdIdentity,
-              deleteClears: true,
+    test(
+      "a logout forgets the waits the identity's leaves and drives named",
+      () async {
+        final maintenance = _ForgetCountingMaintenance();
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(
+              _MockIdentityService(
+                initialIdentity: createdIdentity,
+                deleteClears: true,
+              ),
             ),
-          ),
-          circleServiceProvider.overrideWithValue(MockCircleService()),
-          maintenanceServiceProvider.overrideWithValue(maintenance),
-        ],
-      );
-      addTearDown(container.dispose);
+            circleServiceProvider.overrideWithValue(MockCircleService()),
+            maintenanceServiceProvider.overrideWithValue(maintenance),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
-      expect(
-        maintenance.forgets,
-        1,
-        reason: "the next identity's first carry-on and drive wait out the "
-            "deleted one's circles",
-      );
-    });
+        expect(
+          maintenance.forgets,
+          1,
+          reason:
+              "the next identity's first carry-on and drive wait out the "
+              "deleted one's circles",
+        );
+      },
+    );
 
     test('a logout closes the publish connection after the stops and the '
         "wipe, so the next identity's first publish opens its own", () async {
-      // Left open, the pool's sockets live 60-70 s past their last send, and
+      // Left open, the pool's sockets live 10-70 s past their last send, and
       // the next identity's publishes inside that window would ride them —
       // one connection carrying both identities links the two at that relay.
       final identity = _MockIdentityService(
@@ -647,14 +661,16 @@ void main() {
       expect(
         relay.poolOpenForTest,
         isFalse,
-        reason: "the next identity's first relay call would reuse the last "
+        reason:
+            "the next identity's first relay call would reuse the last "
             "identity's pool",
       );
       expect(pool.otherCalls, isEmpty);
     });
 
-    /// Logs in through [login] over a pool that records its shutdown.
-    Future<void> loginShutsThePool(
+    /// Logs in through [login], which must shut the pool once: how many
+    /// identities had been provisioned when it did.
+    Future<int?> provisionedAtTheShutdown(
       Future<void> Function(IdentityNotifier notifier) login,
     ) async {
       // Whatever the last identity left on the pool — a publish, a fetch, a
@@ -682,15 +698,19 @@ void main() {
       await login(container.read(identityNotifierProvider.notifier));
 
       expect(pool.shutdownCalls, 1, reason: 'the pool was left open');
-      expect(provisionedAtShutdown, 0, reason: 'shut after provisioning');
       expect(relay.poolOpenForTest, isFalse);
+      return provisionedAtShutdown;
     }
 
     test('createIdentity shuts the publish pool before the identity is '
-        'provisioned', () => loginShutsThePool((n) => n.createIdentity()));
+        'provisioned', () async {
+      expect(await provisionedAtTheShutdown((n) => n.createIdentity()), 0);
+    });
 
     test('importFromNsec shuts the publish pool before the identity is '
-        'provisioned', () => loginShutsThePool((n) => n.importFromNsec('x')));
+        'provisioned', () async {
+      expect(await provisionedAtTheShutdown((n) => n.importFromNsec('x')), 0);
+    });
 
     test('the clock reset comes after the stops: a sample recorded while the '
         'first is out is gone', () {
@@ -706,8 +726,7 @@ void main() {
       fakeAsync((async) {
         final at = DateTime.utc(2026, 10, 15, 12);
         final detector = ClockSkewDetector(now: () => at);
-        final engine = _ParkedFirstStopService()
-          ..firstStop = Completer<void>();
+        final engine = _ParkedFirstStopService()..firstStop = Completer<void>();
         final container = ProviderContainer(
           overrides: [
             identityServiceProvider.overrideWithValue(
@@ -758,7 +777,8 @@ void main() {
         expect(
           detector.trackedSourceCountForTest,
           0,
-          reason: "the next identity inherits a sample of the deleted one's "
+          reason:
+              "the next identity inherits a sample of the deleted one's "
               'peer, recorded after the reset',
         );
         expect(detector.status, ClockSkewStatus.healthy);
@@ -782,13 +802,14 @@ void main() {
         );
         addTearDown(container.dispose);
 
-        await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
         expect(
           mockCircle.methodCalls,
           containsAll(<String>['closeAndInvalidate', 'wipeAllMlsState']),
-          reason:
-              'logout must close the DB handle then wipe MLS state (M10)',
+          reason: 'logout must close the DB handle then wipe MLS state (M10)',
         );
       },
     );
@@ -809,12 +830,18 @@ void main() {
         );
         addTearDown(container.dispose);
 
-        await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
         final closeIdx = mockCircle.methodCalls.indexOf('closeAndInvalidate');
         final wipeIdx = mockCircle.methodCalls.indexOf('wipeAllMlsState');
 
-        expect(closeIdx, isNot(-1), reason: 'closeAndInvalidate must be called');
+        expect(
+          closeIdx,
+          isNot(-1),
+          reason: 'closeAndInvalidate must be called',
+        );
         expect(wipeIdx, isNot(-1), reason: 'wipeAllMlsState must be called');
         expect(
           closeIdx,
@@ -916,7 +943,8 @@ void main() {
           expect(
             engine.stopCalls,
             greaterThanOrEqualTo(1),
-            reason: 'deleteIdentity must stop the live-sync engine when '
+            reason:
+                'deleteIdentity must stop the live-sync engine when '
                 'liveSyncEnabled (identity_provider.dart).',
           );
           final stopIdx = mockCircle.methodCalls.indexOf(
@@ -945,89 +973,98 @@ void main() {
       },
     );
 
-    test('a PAUSED engine is stopped too, not left holding the MLS guard',
-        () async {
-      // A pause drops the REQs and the sockets; it does NOT release the
-      // engine's `Arc<CircleManager>`, and with it the MLS database's Rule-14
-      // single-session guard. So a logout that skipped the stop because the
-      // engine "was not doing anything" would wipe the identity and leave the
-      // guard registered against a database nothing can reopen.
-      final mockCircle = MockCircleService();
-      final engine = _RecordingSubscriptionService(
-        sharedLog: mockCircle.methodCalls,
-      )..paused = true;
-      final container = ProviderContainer(
-        overrides: [
-          identityServiceProvider.overrideWithValue(
-            _MockIdentityService(
-              initialIdentity: createdIdentity,
-              deleteClears: true,
+    test(
+      'a PAUSED engine is stopped too, not left holding the MLS guard',
+      () async {
+        // A pause drops the REQs and the sockets; it does NOT release the
+        // engine's `Arc<CircleManager>`, and with it the MLS database's Rule-14
+        // single-session guard. So a logout that skipped the stop because the
+        // engine "was not doing anything" would wipe the identity and leave the
+        // guard registered against a database nothing can reopen.
+        final mockCircle = MockCircleService();
+        final engine = _RecordingSubscriptionService(
+          sharedLog: mockCircle.methodCalls,
+        )..paused = true;
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(
+              _MockIdentityService(
+                initialIdentity: createdIdentity,
+                deleteClears: true,
+              ),
             ),
-          ),
-          circleServiceProvider.overrideWithValue(mockCircle),
-          subscriptionServiceProvider.overrideWithValue(engine),
-        ],
-      );
-      addTearDown(container.dispose);
+            circleServiceProvider.overrideWithValue(mockCircle),
+            subscriptionServiceProvider.overrideWithValue(engine),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
-      // Once before the wipes, once behind the circle service's latch.
-      expect(engine.stopCalls, liveSyncEnabled ? 2 : 0);
-    });
+        // Once before the wipes, once behind the circle service's latch.
+        expect(engine.stopCalls, liveSyncEnabled ? 2 : 0);
+      },
+    );
 
-    test('the second stop is behind the latch and ahead of the MLS wipe',
-        () async {
-      final mockCircle = MockCircleService();
-      final engine = _RecordingSubscriptionService(
-        sharedLog: mockCircle.methodCalls,
-      );
-      final container = ProviderContainer(
-        overrides: [
-          identityServiceProvider.overrideWithValue(
-            _MockIdentityService(
-              initialIdentity: createdIdentity,
-              deleteClears: true,
+    test(
+      'the second stop is behind the latch and ahead of the MLS wipe',
+      () async {
+        final mockCircle = MockCircleService();
+        final engine = _RecordingSubscriptionService(
+          sharedLog: mockCircle.methodCalls,
+        );
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(
+              _MockIdentityService(
+                initialIdentity: createdIdentity,
+                deleteClears: true,
+              ),
             ),
-          ),
-          circleServiceProvider.overrideWithValue(mockCircle),
-          subscriptionServiceProvider.overrideWithValue(engine),
-        ],
-      );
-      addTearDown(container.dispose);
+            circleServiceProvider.overrideWithValue(mockCircle),
+            subscriptionServiceProvider.overrideWithValue(engine),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
-      final order = [
-        for (final call in mockCircle.methodCalls)
-          if (const {
-            'subscriptionService.stop',
-            'resetAllSyncCursors',
-            'closeAndInvalidate',
-            'wipeAllMlsState',
-          }.contains(call))
-            call,
-      ];
-      expect(
-        order,
-        liveSyncEnabled
-            ? const [
-                'subscriptionService.stop',
-                'resetAllSyncCursors',
-                'closeAndInvalidate',
-                'subscriptionService.stop',
-                'wipeAllMlsState',
-              ]
-            : const [
-                'resetAllSyncCursors',
-                'closeAndInvalidate',
-                'wipeAllMlsState',
-              ],
-        reason: 'ahead of the latch a queued leg can still build an engine '
-            'behind the stop; behind the wipe that engine has already been '
-            'left holding the files',
-      );
-    });
+        final order = [
+          for (final call in mockCircle.methodCalls)
+            if (const {
+              'subscriptionService.stop',
+              'resetAllSyncCursors',
+              'closeAndInvalidate',
+              'wipeAllMlsState',
+            }.contains(call))
+              call,
+        ];
+        expect(
+          order,
+          liveSyncEnabled
+              ? const [
+                  'subscriptionService.stop',
+                  'resetAllSyncCursors',
+                  'closeAndInvalidate',
+                  'subscriptionService.stop',
+                  'wipeAllMlsState',
+                ]
+              : const [
+                  'resetAllSyncCursors',
+                  'closeAndInvalidate',
+                  'wipeAllMlsState',
+                ],
+          reason:
+              'ahead of the latch a queued leg can still build an engine '
+              'behind the stop; behind the wipe that engine has already been '
+              'left holding the files',
+        );
+      },
+    );
   });
 
   // A logout stops the engine and then wipes. It has no deadline of its own,
@@ -1073,15 +1110,15 @@ void main() {
       expect(engine.calls, ['start'], reason: 'premise: still connecting');
 
       // The start's gate is never opened.
-      final loggingOut =
-          container.read(identityNotifierProvider.notifier).deleteIdentity();
+      final loggingOut = container
+          .read(identityNotifierProvider.notifier)
+          .deleteIdentity();
       await pumpEventQueue();
       if (liveSyncEnabled) {
-        expect(
-          engine.calls,
-          ['start', 'stop'],
-          reason: 'the logout is waiting for a start nothing else can end',
-        );
+        expect(engine.calls, [
+          'start',
+          'stop',
+        ], reason: 'the logout is waiting for a start nothing else can end');
       }
       await loggingOut;
 
@@ -1091,23 +1128,23 @@ void main() {
         expect(
           engine.calls,
           ['start', 'stop'],
-          reason: 'a logout that waited for the start would never have '
+          reason:
+              'a logout that waited for the start would never have '
               'returned',
         );
         expect(
           mockCircle.methodCalls.indexOf('engine.stopSession'),
           lessThan(wiped),
-          reason: 'the session must be down before the state it reads is '
+          reason:
+              'the session must be down before the state it reads is '
               'deleted',
         );
         expect(await starting, isA<SubscriptionServiceException>());
         expect(service.isRunning, isFalse);
       } else {
-        expect(
-          engine.calls,
-          ['start'],
-          reason: 'the rollback build never touches the engine at logout',
-        );
+        expect(engine.calls, [
+          'start',
+        ], reason: 'the rollback build never touches the engine at logout');
         await service.stop();
       }
     });
@@ -1133,155 +1170,162 @@ void main() {
       onStatus: (_) {},
     );
 
-    test('no engine survives the wipe, and none is built behind the latch',
-        () async {
-      final circle = _GatedCursorsCircle()..cursorGate = Completer<void>();
-      final engines = <_LoggingEngine>[];
-      var refusedBuilds = 0;
-      final service = NostrSubscriptionService(
-        router: router(circle),
-        // What the provider's factory does: once the circle service has
-        // latched it hands out no manager (`NostrCircleService.initialize`).
-        engineFactory: () async {
-          if (circle.methodCalls.contains('closeAndInvalidate')) {
-            refusedBuilds++;
-            throw const CircleServiceException('circle service was wiped');
-          }
-          final engine = _LoggingEngine(circle.methodCalls);
-          if (engines.isEmpty) engine.startGate = Completer<void>();
-          engines.add(engine);
-          return engine;
-        },
-      );
-      final resubscriber = LiveSyncResubscriber(
-        engine: service,
-        inboxRelays: () async => const ['wss://inbox.test'],
-        initialCircles: const [],
-        sessionWanted: () => true,
-      );
-      addTearDown(resubscriber.dispose);
-      final container = ProviderContainer(
-        overrides: [
-          identityServiceProvider.overrideWithValue(
-            _MockIdentityService(
-              initialIdentity: createdIdentity,
-              deleteClears: true,
+    test(
+      'no engine survives the wipe, and none is built behind the latch',
+      () async {
+        final circle = _GatedCursorsCircle()..cursorGate = Completer<void>();
+        final engines = <_LoggingEngine>[];
+        var refusedBuilds = 0;
+        final service = NostrSubscriptionService(
+          router: router(circle),
+          // What the provider's factory does: once the circle service has
+          // latched it hands out no manager (`NostrCircleService.initialize`).
+          engineFactory: () async {
+            if (circle.methodCalls.contains('closeAndInvalidate')) {
+              refusedBuilds++;
+              throw const CircleServiceException('circle service was wiped');
+            }
+            final engine = _LoggingEngine(circle.methodCalls);
+            if (engines.isEmpty) engine.startGate = Completer<void>();
+            engines.add(engine);
+            return engine;
+          },
+        );
+        final resubscriber = LiveSyncResubscriber(
+          engine: service,
+          inboxRelays: () async => const ['wss://inbox.test'],
+          initialCircles: const [],
+          sessionWanted: () => true,
+        );
+        addTearDown(resubscriber.dispose);
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(
+              _MockIdentityService(
+                initialIdentity: createdIdentity,
+                deleteClears: true,
+              ),
             ),
-          ),
-          circleServiceProvider.overrideWithValue(circle),
-          subscriptionServiceProvider.overrideWithValue(service),
-        ],
-      );
-      addTearDown(container.dispose);
+            circleServiceProvider.overrideWithValue(circle),
+            subscriptionServiceProvider.overrideWithValue(service),
+          ],
+        );
+        addTearDown(container.dispose);
 
-      // The resume's heal, still connecting, and two more legs behind it.
-      final legs = [
-        resubscriber.ensureRunning(),
-        resubscriber.ensureRunning(),
-        resubscriber.ensureRunning(),
-      ];
-      await pumpEventQueue();
-      expect(engines.single.calls, ['start'], reason: 'premise: connecting');
+        // The resume's heal, still connecting, and two more legs behind it.
+        final legs = [
+          resubscriber.ensureRunning(),
+          resubscriber.ensureRunning(),
+          resubscriber.ensureRunning(),
+        ];
+        await pumpEventQueue();
+        expect(engines.single.calls, ['start'], reason: 'premise: connecting');
 
-      final loggingOut =
-          container.read(identityNotifierProvider.notifier).deleteIdentity();
-      await pumpEventQueue();
-      expect(
-        circle.methodCalls,
-        isNot(contains('closeAndInvalidate')),
-        reason: 'premise: the logout is still in its awaited wipes',
-      );
+        final loggingOut = container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
+        await pumpEventQueue();
+        expect(
+          circle.methodCalls,
+          isNot(contains('closeAndInvalidate')),
+          reason: 'premise: the logout is still in its awaited wipes',
+        );
 
-      if (!liveSyncEnabled) {
-        // The rollback build never touches the engine at logout.
+        if (!liveSyncEnabled) {
+          // The rollback build never touches the engine at logout.
+          circle.cursorGate!.complete();
+          await loggingOut;
+          expect(engines.single.calls, ['start']);
+          await service.stop();
+          await Future.wait(legs);
+          return;
+        }
+
+        expect(
+          engines,
+          hasLength(2),
+          reason:
+              'premise: a leg queued behind the start the logout ended '
+              'built a new engine, with the identity still present',
+        );
+        expect(service.isRunning, isTrue, reason: 'premise: and it is up');
+
         circle.cursorGate!.complete();
         await loggingOut;
-        expect(engines.single.calls, ['start']);
-        await service.stop();
-        await Future.wait(legs);
-        return;
-      }
+        await pumpEventQueue();
 
-      expect(
-        engines,
-        hasLength(2),
-        reason: 'premise: a leg queued behind the start the logout ended '
-            'built a new engine, with the identity still present',
-      );
-      expect(service.isRunning, isTrue, reason: 'premise: and it is up');
+        expect(await Future.wait(legs), [
+          LiveSyncHealOutcome.stoodDown,
+          LiveSyncHealOutcome.running,
+          LiveSyncHealOutcome.running,
+        ]);
+        expect(
+          [for (final engine in engines) engine.stopCalls],
+          [1, 1],
+          reason:
+              'an engine built during the wipes outlived the logout: its '
+              'REQs stand on the deleted identity until the app is restarted',
+        );
+        expect(service.isRunning, isFalse);
+        final stops = [
+          for (final (i, call) in circle.methodCalls.indexed)
+            if (call == 'engine.stopSession') i,
+        ];
+        expect(
+          stops.last,
+          allOf(
+            greaterThan(circle.methodCalls.indexOf('closeAndInvalidate')),
+            lessThan(circle.methodCalls.indexOf('wipeAllMlsState')),
+          ),
+          reason:
+              'behind the latch, so nothing can start behind it; ahead of '
+              'the wipe, so the files are not deleted under an open session',
+        );
+        expect(refusedBuilds, 0, reason: 'no start was left in flight');
 
-      circle.cursorGate!.complete();
-      await loggingOut;
-      await pumpEventQueue();
+        // And the latch really is final: a heal tick after the logout.
+        expect(await resubscriber.ensureRunning(), LiveSyncHealOutcome.failed);
+        expect(refusedBuilds, 1);
+        expect(engines, hasLength(2));
+        expect(service.isRunning, isFalse);
+      },
+    );
 
-      expect(await Future.wait(legs), [
-        LiveSyncHealOutcome.stoodDown,
-        LiveSyncHealOutcome.running,
-        LiveSyncHealOutcome.running,
-      ]);
-      expect(
-        [for (final engine in engines) engine.stopCalls],
-        [1, 1],
-        reason: 'an engine built during the wipes outlived the logout: its '
-            'REQs stand on the deleted identity until the app is restarted',
-      );
-      expect(service.isRunning, isFalse);
-      final stops = [
-        for (final (i, call) in circle.methodCalls.indexed)
-          if (call == 'engine.stopSession') i,
-      ];
-      expect(
-        stops.last,
-        allOf(
-          greaterThan(circle.methodCalls.indexOf('closeAndInvalidate')),
-          lessThan(circle.methodCalls.indexOf('wipeAllMlsState')),
-        ),
-        reason: 'behind the latch, so nothing can start behind it; ahead of '
-            'the wipe, so the files are not deleted under an open session',
-      );
-      expect(refusedBuilds, 0, reason: 'no start was left in flight');
+    test(
+      'a session the engine would not let go does not hold the wipe back',
+      () async {
+        // The key's deletion is the primary objective. What the logout must
+        // not do is report that session gone: the service goes on answering
+        // `stillHolding` for it.
+        final circle = MockCircleService();
+        final engine = _LoggingEngine(circle.methodCalls)..failStopCalls = 2;
+        final service = NostrSubscriptionService(
+          router: router(circle),
+          engineFactory: () async => engine,
+        );
+        final identity = _MockIdentityService(
+          initialIdentity: createdIdentity,
+          deleteClears: true,
+        );
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(identity),
+            circleServiceProvider.overrideWithValue(circle),
+            subscriptionServiceProvider.overrideWithValue(service),
+          ],
+        );
+        addTearDown(container.dispose);
+        await service.start(groups: const [], inboxRelays: const []);
 
-      // And the latch really is final: a heal tick after the logout.
-      expect(
-        await resubscriber.ensureRunning(),
-        LiveSyncHealOutcome.failed,
-      );
-      expect(refusedBuilds, 1);
-      expect(engines, hasLength(2));
-      expect(service.isRunning, isFalse);
-    });
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
-    test('a session the engine would not let go does not hold the wipe back',
-        () async {
-      // The key's deletion is the primary objective. What the logout must
-      // not do is report that session gone: the service goes on answering
-      // `stillHolding` for it.
-      final circle = MockCircleService();
-      final engine = _LoggingEngine(circle.methodCalls)..failStopCalls = 2;
-      final service = NostrSubscriptionService(
-        router: router(circle),
-        engineFactory: () async => engine,
-      );
-      final identity = _MockIdentityService(
-        initialIdentity: createdIdentity,
-        deleteClears: true,
-      );
-      final container = ProviderContainer(
-        overrides: [
-          identityServiceProvider.overrideWithValue(identity),
-          circleServiceProvider.overrideWithValue(circle),
-          subscriptionServiceProvider.overrideWithValue(service),
-        ],
-      );
-      addTearDown(container.dispose);
-      await service.start(groups: const [], inboxRelays: const []);
-
-      await container.read(identityNotifierProvider.notifier).deleteIdentity();
-
-      expect(circle.methodCalls, contains('wipeAllMlsState'));
-      expect(identity.deleteCallCount, 1);
-      expect(await service.stop(), LiveSyncStopOutcome.stillHolding);
-    });
+        expect(circle.methodCalls, contains('wipeAllMlsState'));
+        expect(identity.deleteCallCount, 1);
+        expect(await service.stop(), LiveSyncStopOutcome.stillHolding);
+      },
+    );
   });
 
   // The secret key's removal is the logout's last step, behind two engine
@@ -1338,7 +1382,8 @@ void main() {
         expect(
           done,
           isTrue,
-          reason: 'the key waited a second budget for a stop that had already '
+          reason:
+              'the key waited a second budget for a stop that had already '
               'had one — a user who kills the app meanwhile keeps it',
         );
         expect(
@@ -1430,6 +1475,7 @@ void main() {
               nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
               senderPubkey: 'a-peer-of-the-first-identity',
               content: '{}',
+              changeNewlyAccepted: false,
             ),
           );
         async.flushMicrotasks();
@@ -1453,6 +1499,7 @@ void main() {
               nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
               senderPubkey: 'another-peer-of-the-first-identity',
               content: '{}',
+              changeNewlyAccepted: false,
             ),
           );
         }
@@ -1466,7 +1513,8 @@ void main() {
                 .read(locationSharingServiceProvider)
                 .debugCachedLocationCount,
             0,
-            reason: "a coordinate of the deleted identity's peer was merged "
+            reason:
+                "a coordinate of the deleted identity's peer was merged "
                 "into the next identity's cache",
           );
           expect(
@@ -1595,90 +1643,103 @@ void main() {
       error: (_, _) => null,
     );
 
-    test("the second identity's inbox REQ is issued on its own relay list",
-        () async {
-      final (:container, :circleServices, identity: _) = scope();
-      final notifier = container.read(identityNotifierProvider.notifier);
-      expect(
-        await container.read(inboxRelaysProvider.future),
-        firstInbox,
-        reason: 'premise: the first identity customised its inbox list',
-      );
+    test(
+      "the second identity's inbox REQ is issued on its own relay list",
+      () async {
+        final (:container, :circleServices, identity: _) = scope();
+        final notifier = container.read(identityNotifierProvider.notifier);
+        expect(
+          await container.read(inboxRelaysProvider.future),
+          firstInbox,
+          reason: 'premise: the first identity customised its inbox list',
+        );
 
-      await notifier.deleteIdentity();
-      // Logged out, the shell is still mounted and a heal tick still reads
-      // the list.
-      await container.read(inboxRelaysProvider.future);
-      await notifier.createIdentity();
+        await notifier.deleteIdentity();
+        // Logged out, the shell is still mounted and a heal tick still reads
+        // the list.
+        await container.read(inboxRelaysProvider.future);
+        await notifier.createIdentity();
 
-      expect(
-        await container.read(inboxRelaysProvider.future),
-        secondInbox,
-        reason: "the new npub's gift-wrap REQ went to the previous "
-            "identity's private inbox relay: the two are linked there, and "
-            'it listens where nobody sends its Welcomes',
-      );
-      expect(circleServices, hasLength(2), reason: 'on a fresh circle service');
-    });
+        expect(
+          await container.read(inboxRelaysProvider.future),
+          secondInbox,
+          reason:
+              "the new npub's gift-wrap REQ went to the previous "
+              "identity's private inbox relay: the two are linked there, and "
+              'it listens where nobody sends its Welcomes',
+        );
+        expect(
+          circleServices,
+          hasLength(2),
+          reason: 'on a fresh circle service',
+        );
+      },
+    );
 
-    test('a logout drops what was built from the identity, before any login',
-        () async {
-      final held = TestCircleFactory.createCircle(
-        nostrGroupId: const [4, 5, 6],
-        mlsGroupId: const [7, 7, 7],
-      );
-      final (:container, :circleServices, identity: _) = scope(
-        circleService: () => _WipedCircleService(held),
-      );
-      await container.read(inboxRelaysProvider.future);
-      expect(
-        await container.read(circlesProvider.future),
-        [held],
-        reason: "premise: the identity's circle list was read",
-      );
-      final sharing = container.read(locationSharingServiceProvider);
+    test(
+      'a logout drops what was built from the identity, before any login',
+      () async {
+        final held = TestCircleFactory.createCircle(
+          nostrGroupId: const [4, 5, 6],
+          mlsGroupId: const [7, 7, 7],
+        );
+        final (:container, :circleServices, identity: _) = scope(
+          circleService: () => _WipedCircleService(held),
+        );
+        await container.read(inboxRelaysProvider.future);
+        expect(await container.read(circlesProvider.future), [
+          held,
+        ], reason: "premise: the identity's circle list was read");
+        final sharing = container.read(locationSharingServiceProvider);
 
-      await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
-      expect(
-        container.read(locationSharingServiceProvider),
-        isNot(same(sharing)),
-        reason: 'the service that cached the deleted pubkey is still the one '
-            'in use',
-      );
-      // Everything a reader can take from the provider once the logout has
-      // returned, whichever way it reads: nothing was listening, so nothing
-      // but the logout itself can have re-read the list.
-      final yielded = <List<Circle>?>[
-        container.read(circlesProvider).valueOrNull,
-        shownBy(container.read(circlesProvider)),
-      ];
-      container.listen<AsyncValue<List<Circle>>>(circlesProvider, (_, next) {
-        yielded
-          ..add(next.valueOrNull)
-          ..add(shownBy(next));
-      }, fireImmediately: true);
-      yielded.add(await container.read(circlesProvider.future));
-      expect(
-        yielded.where((circles) => circles?.contains(held) ?? false),
-        isEmpty,
-        reason: "the deleted identity's circle list was served after the "
-            'logout',
-      );
-      expect(container.read(circlesProvider).valueOrNull, isEmpty);
-      expect(
-        (circleServices.single as _WipedCircleService).readsAfterWipe,
-        isPositive,
-        reason: 'the circle list after the logout was not read from the '
-            'wiped service',
-      );
-      expect(
-        circleServices,
-        hasLength(1),
-        reason: 'the circle service itself is NOT retired by a logout: it '
-            'stays as the wiped, latched instance until a login',
-      );
-    });
+        expect(
+          container.read(locationSharingServiceProvider),
+          isNot(same(sharing)),
+          reason:
+              'the service that cached the deleted pubkey is still the one '
+              'in use',
+        );
+        // Everything a reader can take from the provider once the logout has
+        // returned, whichever way it reads: nothing was listening, so nothing
+        // but the logout itself can have re-read the list.
+        final yielded = <List<Circle>?>[
+          container.read(circlesProvider).valueOrNull,
+          shownBy(container.read(circlesProvider)),
+        ];
+        container.listen<AsyncValue<List<Circle>>>(circlesProvider, (_, next) {
+          yielded
+            ..add(next.valueOrNull)
+            ..add(shownBy(next));
+        }, fireImmediately: true);
+        yielded.add(await container.read(circlesProvider.future));
+        expect(
+          yielded.where((circles) => circles?.contains(held) ?? false),
+          isEmpty,
+          reason:
+              "the deleted identity's circle list was served after the "
+              'logout',
+        );
+        expect(container.read(circlesProvider).valueOrNull, isEmpty);
+        expect(
+          (circleServices.single as _WipedCircleService).readsAfterWipe,
+          isPositive,
+          reason:
+              'the circle list after the logout was not read from the '
+              'wiped service',
+        );
+        expect(
+          circleServices,
+          hasLength(1),
+          reason:
+              'the circle service itself is NOT retired by a logout: it '
+              'stays as the wiped, latched instance until a login',
+        );
+      },
+    );
 
     // A failed read keeps the last list read beside its error, and only a
     // read that answers replaces it: the next identity's first read failing
@@ -1713,11 +1774,9 @@ void main() {
               ..add(shownBy(next));
           });
         }
-        expect(
-          await container.read(circlesProvider.future),
-          [held],
-          reason: "premise: the identity's circle list was read",
-        );
+        expect(await container.read(circlesProvider.future), [
+          held,
+        ], reason: "premise: the identity's circle list was read");
 
         await notifier.deleteIdentity();
         loggedOut = true;
@@ -1736,7 +1795,8 @@ void main() {
         expect(
           yielded.where((circles) => circles?.contains(held) ?? false),
           isEmpty,
-          reason: "the deleted identity's circles were shown under the next "
+          reason:
+              "the deleted identity's circles were shown under the next "
               'identity',
         );
       });
@@ -1794,6 +1854,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
           senderPubkey: 'a-peer-of-the-first-identity',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       await pumpEventQueue();
@@ -1808,7 +1869,8 @@ void main() {
       expect(
         container.read(locationSharingServiceProvider).debugCachedLocationCount,
         0,
-        reason: "a coordinate of the deleted identity's peer was merged into "
+        reason:
+            "a coordinate of the deleted identity's peer was merged into "
             "the next identity's cache",
       );
       expect(
@@ -1869,6 +1931,7 @@ void main() {
           nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
           senderPubkey: 'a-peer-of-the-first-identity',
           content: '{}',
+          changeNewlyAccepted: false,
         ),
       );
       await pumpEventQueue();
@@ -1886,7 +1949,8 @@ void main() {
       expect(
         used.debugCachedLocationCount,
         0,
-        reason: "a coordinate of the deleted identity's peer went back into "
+        reason:
+            "a coordinate of the deleted identity's peer went back into "
             'the cache the logout had just wiped',
       );
       expect(
@@ -1895,68 +1959,73 @@ void main() {
       );
     });
 
-    test('a location mid-write at the logout is not merged behind the wipe',
-        () async {
-      // The other half: a handler already inside the ingest when the wipe
-      // clears the cache. It belongs to a session that was still live when
-      // it entered.
-      final (:container, circleServices: _, identity: _) = scope();
-      final store = _ParkedUpsertCircle()..park = Completer<void>();
-      final sharing = LocationSharingService(
-        circleService: store,
-        relayService: MockRelayService(),
-      );
-      final circle = TestCircleFactory.createCircle(
-        nostrGroupId: const [1, 2, 3],
-        mlsGroupId: const [9, 9, 9],
-      );
-      final t0 = DateTime.now();
-      final ingesting = sharing.ingestStreamedLocation(
-        circle: circle,
-        decrypted: DecryptedLocation(
-          senderPubkey: 'a-peer-of-the-first-identity',
-          latitude: 1,
-          longitude: 2,
-          geohash: 'g',
-          timestamp: t0,
-          expiresAt: t0.add(const Duration(hours: 1)),
-        ),
-      );
-      await pumpEventQueue();
-      expect(store.upserts, 1, reason: 'premise: parked inside the write');
+    test(
+      'a location mid-write at the logout is not merged behind the wipe',
+      () async {
+        // The other half: a handler already inside the ingest when the wipe
+        // clears the cache. It belongs to a session that was still live when
+        // it entered.
+        final (:container, circleServices: _, identity: _) = scope();
+        final store = _ParkedUpsertCircle()..park = Completer<void>();
+        final sharing = LocationSharingService(
+          circleService: store,
+          relayService: MockRelayService(),
+        );
+        final circle = TestCircleFactory.createCircle(
+          nostrGroupId: const [1, 2, 3],
+          mlsGroupId: const [9, 9, 9],
+        );
+        final t0 = DateTime.now();
+        final ingesting = sharing.ingestStreamedLocation(
+          circle: circle,
+          decrypted: DecryptedLocation(
+            senderPubkey: 'a-peer-of-the-first-identity',
+            latitude: 1,
+            longitude: 2,
+            geohash: 'g',
+            timestamp: t0,
+            expiresAt: t0.add(const Duration(hours: 1)),
+          ),
+        );
+        await pumpEventQueue();
+        expect(store.upserts, 1, reason: 'premise: parked inside the write');
 
-      await sharing.wipeAll();
-      store.park!.complete();
-      await ingesting;
+        await sharing.wipeAll();
+        store.park!.complete();
+        await ingesting;
 
-      expect(
-        sharing.debugCachedLocationCount,
-        0,
-        reason: "a coordinate of the deleted identity's peer went back into "
-            'the cache the wipe had just cleared',
-      );
-      expect(await sharing.cachedLocations(circle), isEmpty);
-      // And a logout does call that wipe, on the service in use.
-      final used = container.read(locationSharingServiceProvider);
-      await container.read(identityNotifierProvider.notifier).deleteIdentity();
-      expect(
-        await used.cachedLocations(circle),
-        isEmpty,
-        reason: 'the service a logout wiped still takes writes',
-      );
-      await used.ingestStreamedLocation(
-        circle: circle,
-        decrypted: DecryptedLocation(
-          senderPubkey: 'a-peer-of-the-first-identity',
-          latitude: 1,
-          longitude: 2,
-          geohash: 'g',
-          timestamp: t0,
-          expiresAt: t0.add(const Duration(hours: 1)),
-        ),
-      );
-      expect(used.debugCachedLocationCount, 0);
-    });
+        expect(
+          sharing.debugCachedLocationCount,
+          0,
+          reason:
+              "a coordinate of the deleted identity's peer went back into "
+              'the cache the wipe had just cleared',
+        );
+        expect(await sharing.cachedLocations(circle), isEmpty);
+        // And a logout does call that wipe, on the service in use.
+        final used = container.read(locationSharingServiceProvider);
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
+        expect(
+          await used.cachedLocations(circle),
+          isEmpty,
+          reason: 'the service a logout wiped still takes writes',
+        );
+        await used.ingestStreamedLocation(
+          circle: circle,
+          decrypted: DecryptedLocation(
+            senderPubkey: 'a-peer-of-the-first-identity',
+            latitude: 1,
+            longitude: 2,
+            geohash: 'g',
+            timestamp: t0,
+            expiresAt: t0.add(const Duration(hours: 1)),
+          ),
+        );
+        expect(used.debugCachedLocationCount, 0);
+      },
+    );
 
     test('a resume dispatched during the logout does not reopen the cache '
         'the wipe closed', () async {
@@ -1996,7 +2065,8 @@ void main() {
       expect(
         sharing.debugCachedLocationCount,
         0,
-        reason: "a coordinate of the deleted identity's peer was merged into "
+        reason:
+            "a coordinate of the deleted identity's peer was merged into "
             'a cache the wipe had closed and a resume reopened',
       );
       expect(await sharing.cachedLocations(circle), isEmpty);
@@ -2053,32 +2123,36 @@ void main() {
       expect(sharing.debugCachedLocationCount, 0);
     });
 
-    test("a streamed Welcome reaches the second identity's circle service",
-        () async {
-      final (:container, :circleServices, identity: _) = scope();
-      final notifier = container.read(identityNotifierProvider.notifier);
-      final router = container.read(liveEventRouterProvider);
+    test(
+      "a streamed Welcome reaches the second identity's circle service",
+      () async {
+        final (:container, :circleServices, identity: _) = scope();
+        final notifier = container.read(identityNotifierProvider.notifier);
+        final router = container.read(liveEventRouterProvider);
 
-      await notifier.deleteIdentity();
-      await notifier.createIdentity();
-      await router.handleEvent(
-        const FfiRelayEvent(
-          kind: FfiRelayEventKind.welcome,
-          giftWrapJson: '{}',
-        ),
-      );
+        await notifier.deleteIdentity();
+        await notifier.createIdentity();
+        await router.handleEvent(
+          const FfiRelayEvent(
+            kind: FfiRelayEventKind.welcome,
+            giftWrapJson: '{}',
+            changeNewlyAccepted: false,
+          ),
+        );
 
-      expect(
-        circleServices.last.methodCalls,
-        contains('processGiftWrappedInvitation'),
-        reason: 'the Welcome was handed to the wiped service of the '
-            'previous identity, which refuses it',
-      );
-      expect(
-        circleServices.first.methodCalls,
-        isNot(contains('processGiftWrappedInvitation')),
-      );
-    });
+        expect(
+          circleServices.last.methodCalls,
+          contains('processGiftWrappedInvitation'),
+          reason:
+              'the Welcome was handed to the wiped service of the '
+              'previous identity, which refuses it',
+        );
+        expect(
+          circleServices.first.methodCalls,
+          isNot(contains('processGiftWrappedInvitation')),
+        );
+      },
+    );
 
     test("the location pipeline is the second identity's: its store, and "
         'its own pubkey for the self-echo', () async {
@@ -2115,7 +2189,8 @@ void main() {
       expect(
         sharing.debugCachedLocationCount,
         0,
-        reason: "the second identity's own location was shown as a peer's: "
+        reason:
+            "the second identity's own location was shown as a peer's: "
             'the self-echo filter still holds the first pubkey',
       );
       await sharing.ingestStreamedLocation(
@@ -2226,7 +2301,9 @@ void main() {
         );
         addTearDown(container.dispose);
 
-        await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
         expect(
           markerAtWipeTime,
@@ -2238,32 +2315,29 @@ void main() {
       },
     );
 
-    test(
-      '(b) pending-wipe marker is false after a successful wipe',
-      () async {
-        final mockService = _MockIdentityService(
-          initialIdentity: createdIdentity,
-          deleteClears: true,
-        );
-        final container = ProviderContainer(
-          overrides: [
-            identityServiceProvider.overrideWithValue(mockService),
-            circleServiceProvider.overrideWithValue(MockCircleService()),
-          ],
-        );
-        addTearDown(container.dispose);
+    test('(b) pending-wipe marker is false after a successful wipe', () async {
+      final mockService = _MockIdentityService(
+        initialIdentity: createdIdentity,
+        deleteClears: true,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(mockService),
+          circleServiceProvider.overrideWithValue(MockCircleService()),
+        ],
+      );
+      addTearDown(container.dispose);
 
-        await container.read(identityNotifierProvider.notifier).deleteIdentity();
+      await container.read(identityNotifierProvider.notifier).deleteIdentity();
 
-        final prefs = await SharedPreferences.getInstance();
-        expect(
-          prefs.getBool(kPendingMlsWipeKey),
-          isFalse,
-          reason:
-              '(b) pending-wipe marker must be CLEARED after a successful wipe',
-        );
-      },
-    );
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getBool(kPendingMlsWipeKey),
+        isFalse,
+        reason:
+            '(b) pending-wipe marker must be CLEARED after a successful wipe',
+      );
+    });
 
     test(
       '(c) pending-wipe marker stays true when wipeAllMlsState throws',
@@ -2283,7 +2357,9 @@ void main() {
 
         // deleteIdentity is best-effort: it must complete even if the wipe
         // throws.
-        await container.read(identityNotifierProvider.notifier).deleteIdentity();
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
 
         final prefs = await SharedPreferences.getInstance();
         expect(
@@ -2463,105 +2539,108 @@ void main() {
             .deleteIdentity();
 
         final prefs = await SharedPreferences.getInstance();
-        expect(
-          prefs.containsKey(kBackgroundSessionReclaimAtMsKey),
-          isFalse,
+        expect(prefs.containsKey(kBackgroundSessionReclaimAtMsKey), isFalse);
+      });
+
+      test('clears kChangeTakenKey', () async {
+        SharedPreferences.setMockInitialValues({kChangeTakenKey: true});
+        final mockService = _MockIdentityService(
+          initialIdentity: createdIdentity,
+          deleteClears: true,
         );
+        final container = ProviderContainer(
+          overrides: [
+            identityServiceProvider.overrideWithValue(mockService),
+            circleServiceProvider.overrideWithValue(MockCircleService()),
+          ],
+        );
+        addTearDown(container.dispose);
+
+        await container
+            .read(identityNotifierProvider.notifier)
+            .deleteIdentity();
+
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.containsKey(kChangeTakenKey), isFalse);
       });
     },
   );
 
-  group(
-    'IdentityNotifier.deleteIdentity — background scheduling coordination '
-    'keys (M7-A, full container)',
-    () {
-      test(
-        'clears kBackgroundIdleKey and kForegroundActiveAtMsKey via '
-        'disableBackgroundScheduling',
-        () async {
-          SharedPreferences.setMockInitialValues({
-            kBackgroundIdleKey: false,
-            kForegroundActiveAtMsKey: DateTime.now().millisecondsSinceEpoch,
-          });
-          final mockService = _MockIdentityService(
-            initialIdentity: createdIdentity,
-            deleteClears: true,
-          );
-          final container = ProviderContainer(
-            overrides: [
-              identityServiceProvider.overrideWithValue(mockService),
-              circleServiceProvider.overrideWithValue(MockCircleService()),
-            ],
-          );
-          addTearDown(container.dispose);
-
-          await container
-              .read(identityNotifierProvider.notifier)
-              .deleteIdentity();
-
-          final prefs = await SharedPreferences.getInstance();
-          expect(
-            prefs.containsKey(kBackgroundIdleKey),
-            isFalse,
-            reason:
-                'deleteIdentity must call disableBackgroundScheduling, which '
-                'removes kBackgroundIdleKey',
-          );
-          expect(
-            prefs.containsKey(kForegroundActiveAtMsKey),
-            isFalse,
-            reason:
-                'deleteIdentity must call disableBackgroundScheduling, which '
-                'removes kForegroundActiveAtMsKey',
-          );
-        },
+  group('IdentityNotifier.deleteIdentity — background scheduling coordination '
+      'keys (M7-A, full container)', () {
+    test('clears kBackgroundIdleKey and kForegroundActiveAtMsKey via '
+        'disableBackgroundScheduling', () async {
+      SharedPreferences.setMockInitialValues({
+        kBackgroundIdleKey: false,
+        kForegroundActiveAtMsKey: DateTime.now().millisecondsSinceEpoch,
+      });
+      final mockService = _MockIdentityService(
+        initialIdentity: createdIdentity,
+        deleteClears: true,
       );
-    },
-  );
-
-  group(
-    'IdentityNotifier.deleteIdentity — locationSharingService.wipeAll() '
-    'wiring',
-    () {
-      test(
-        'wipeAll() reaches the circle service (wipeAllLastKnownLocations is '
-        'called)',
-        () async {
-          // locationSharingServiceProvider is not overridden in this test —
-          // it composes the SAME circleServiceProvider override, so an
-          // observed wipeAllLastKnownLocations() call proves deleteIdentity
-          // actually invoked locationSharingServiceProvider.wipeAll()
-          // end-to-end, not merely that the provider exists.
-          final mockService = _MockIdentityService(
-            initialIdentity: createdIdentity,
-            deleteClears: true,
-          );
-          final mockCircle = MockCircleService();
-          final container = ProviderContainer(
-            overrides: [
-              identityServiceProvider.overrideWithValue(mockService),
-              circleServiceProvider.overrideWithValue(mockCircle),
-            ],
-          );
-          addTearDown(container.dispose);
-
-          await container
-              .read(identityNotifierProvider.notifier)
-              .deleteIdentity();
-
-          expect(
-            mockCircle.methodCalls,
-            contains('wipeAllLastKnownLocations'),
-            reason:
-                'deleteIdentity must call '
-                'locationSharingServiceProvider.wipeAll(), which wipes '
-                'every persisted last-known-location row via the circle '
-                'service',
-          );
-        },
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(mockService),
+          circleServiceProvider.overrideWithValue(MockCircleService()),
+        ],
       );
-    },
-  );
+      addTearDown(container.dispose);
+
+      await container.read(identityNotifierProvider.notifier).deleteIdentity();
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.containsKey(kBackgroundIdleKey),
+        isFalse,
+        reason:
+            'deleteIdentity must call disableBackgroundScheduling, which '
+            'removes kBackgroundIdleKey',
+      );
+      expect(
+        prefs.containsKey(kForegroundActiveAtMsKey),
+        isFalse,
+        reason:
+            'deleteIdentity must call disableBackgroundScheduling, which '
+            'removes kForegroundActiveAtMsKey',
+      );
+    });
+  });
+
+  group('IdentityNotifier.deleteIdentity — locationSharingService.wipeAll() '
+      'wiring', () {
+    test('wipeAll() reaches the circle service (wipeAllLastKnownLocations is '
+        'called)', () async {
+      // locationSharingServiceProvider is not overridden in this test —
+      // it composes the SAME circleServiceProvider override, so an
+      // observed wipeAllLastKnownLocations() call proves deleteIdentity
+      // actually invoked locationSharingServiceProvider.wipeAll()
+      // end-to-end, not merely that the provider exists.
+      final mockService = _MockIdentityService(
+        initialIdentity: createdIdentity,
+        deleteClears: true,
+      );
+      final mockCircle = MockCircleService();
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(mockService),
+          circleServiceProvider.overrideWithValue(mockCircle),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      await container.read(identityNotifierProvider.notifier).deleteIdentity();
+
+      expect(
+        mockCircle.methodCalls,
+        contains('wipeAllLastKnownLocations'),
+        reason:
+            'deleteIdentity must call '
+            'locationSharingServiceProvider.wipeAll(), which wipes '
+            'every persisted last-known-location row via the circle '
+            'service',
+      );
+    });
+  });
 
   // ---------------------------------------------------------------------------
   // M10.1 — reconcile a pending wipe BEFORE a new identity writes circle state
@@ -2573,68 +2652,64 @@ void main() {
   // ---------------------------------------------------------------------------
 
   group('IdentityNotifier — M10.1 reconcile pending wipe on new identity', () {
-    test(
-      'createIdentity completes a pending wipe and clears the marker before '
-      'provisioning the new identity',
-      () async {
-        SharedPreferences.setMockInitialValues({kPendingMlsWipeKey: true});
-        final wipeCircle = MockCircleService();
-        final mockService = _MockIdentityService(
-          initialIdentity: null,
-          createResult: createdIdentity,
-        );
-        final container = ProviderContainer(
-          overrides: [
-            identityServiceProvider.overrideWithValue(mockService),
-            circleServiceProvider.overrideWithValue(wipeCircle),
-          ],
-        );
-        addTearDown(container.dispose);
+    test('createIdentity completes a pending wipe and clears the marker before '
+        'provisioning the new identity', () async {
+      SharedPreferences.setMockInitialValues({kPendingMlsWipeKey: true});
+      final wipeCircle = MockCircleService();
+      final mockService = _MockIdentityService(
+        initialIdentity: null,
+        createResult: createdIdentity,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(mockService),
+          circleServiceProvider.overrideWithValue(wipeCircle),
+        ],
+      );
+      addTearDown(container.dispose);
 
-        await container.read(identityNotifierProvider.notifier).createIdentity();
+      await container.read(identityNotifierProvider.notifier).createIdentity();
 
-        expect(
-          wipeCircle.methodCalls,
-          contains('wipeAllMlsState'),
-          reason: 'a pending wipe must be completed before the new identity '
-              'writes any circle state',
-        );
-        final prefs = await SharedPreferences.getInstance();
-        expect(
-          prefs.getBool(kPendingMlsWipeKey),
-          isFalse,
-          reason: 'the marker must be cleared so a later launch cannot wipe the '
-              "new identity's data",
-        );
-      },
-    );
+      expect(
+        wipeCircle.methodCalls,
+        contains('wipeAllMlsState'),
+        reason:
+            'a pending wipe must be completed before the new identity '
+            'writes any circle state',
+      );
+      final prefs = await SharedPreferences.getInstance();
+      expect(
+        prefs.getBool(kPendingMlsWipeKey),
+        isFalse,
+        reason:
+            'the marker must be cleared so a later launch cannot wipe the '
+            "new identity's data",
+      );
+    });
 
-    test(
-      'createIdentity does NOT wipe when no wipe is pending',
-      () async {
-        SharedPreferences.setMockInitialValues(<String, Object>{});
-        final wipeCircle = MockCircleService();
-        final mockService = _MockIdentityService(
-          initialIdentity: null,
-          createResult: createdIdentity,
-        );
-        final container = ProviderContainer(
-          overrides: [
-            identityServiceProvider.overrideWithValue(mockService),
-            circleServiceProvider.overrideWithValue(wipeCircle),
-          ],
-        );
-        addTearDown(container.dispose);
+    test('createIdentity does NOT wipe when no wipe is pending', () async {
+      SharedPreferences.setMockInitialValues(<String, Object>{});
+      final wipeCircle = MockCircleService();
+      final mockService = _MockIdentityService(
+        initialIdentity: null,
+        createResult: createdIdentity,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          identityServiceProvider.overrideWithValue(mockService),
+          circleServiceProvider.overrideWithValue(wipeCircle),
+        ],
+      );
+      addTearDown(container.dispose);
 
-        await container.read(identityNotifierProvider.notifier).createIdentity();
+      await container.read(identityNotifierProvider.notifier).createIdentity();
 
-        expect(
-          wipeCircle.methodCalls,
-          isNot(contains('wipeAllMlsState')),
-          reason: 'no pending marker → normal identity creation must not wipe',
-        );
-      },
-    );
+      expect(
+        wipeCircle.methodCalls,
+        isNot(contains('wipeAllMlsState')),
+        reason: 'no pending marker → normal identity creation must not wipe',
+      );
+    });
 
     test(
       'importFromNsec also reconciles a pending wipe before importing',
@@ -3167,6 +3242,15 @@ class _LoggingEngine extends FakeLiveSyncEngine {
 /// no-ops (never exercised by `deleteIdentity`); `isRunning` reports whatever
 /// `stop()` last left it as.
 class _RecordingSubscriptionService implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
   _RecordingSubscriptionService({required this.sharedLog});
 
   @override
@@ -3232,7 +3316,13 @@ class _RecordingSubscriptionService implements SubscriptionService {
   // no-op'ing means a future change that routes teardown through a burst fails
   // here instead of silently passing on a fake that did nothing.
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) =>
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends}) =>
       throw UnimplementedError();
 
   @override
@@ -3240,14 +3330,17 @@ class _RecordingSubscriptionService implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) => throw UnimplementedError();
 
   @override
   Future<BacklogOutcomeFfi> waitBacklogSettled() => throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 
   @override
-  Future<void> pauseSubscriptions() => throw UnimplementedError();
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 }

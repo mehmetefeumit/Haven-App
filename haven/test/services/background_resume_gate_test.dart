@@ -428,7 +428,7 @@ void main() {
       expect(
         logs.joined,
         isNot(contains('onStart FAILED')),
-        reason: 'a refused start must never reach the Rust bridge',
+        reason: 'a refused start must never reach the bring-up',
       );
     });
 

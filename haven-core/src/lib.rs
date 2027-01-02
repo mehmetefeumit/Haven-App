@@ -27,6 +27,8 @@ pub mod sqlcipher_init;
 pub mod storage_reset;
 #[cfg(test)]
 mod test_log;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_seams;
 pub mod tiles;
 pub mod util;
 pub mod validation;

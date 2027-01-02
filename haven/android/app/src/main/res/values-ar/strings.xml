@@ -6,7 +6,7 @@
      test/l10n/android_notice_strings_test.dart holds every entry equal to its
      ARB value. Edit the ARB first, then copy the text here. -->
 <resources>
-    <string name="fgs_notification_sharing">يُرسل Haven معلومات الموقع ويستقبلها</string>
+    <string name="fgs_notification_sharing">يُرسل Haven تحديثات الموقع والدوائر ويستقبلها</string>
     <string name="android_resume_notice_title">توقّفت مشاركة الموقع</string>
     <string name="android_resume_notice_body">يمكنك النقر لفتح Haven واستئناف مشاركة موقعك مع دوائرك.</string>
     <string name="android_resume_notice_channel_name">تذكيرات المشاركة</string>

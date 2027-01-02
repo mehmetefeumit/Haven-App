@@ -1,5 +1,5 @@
 //! Integration tests for the public-profile fetch/publish network layer over a
-//! real in-process Nostr relay (`nostr-relay-builder`).
+//! real in-process Nostr relay (`nostr_sdk::local_relay`).
 //!
 //! Proves the full kind-0 round trip: `build_metadata_event` →
 //! `publish_metadata` over a real socket → `fetch_profiles_assigned` reads it
@@ -18,16 +18,16 @@
 //! `unattempted.is_empty()` is the standing proof that the request really was
 //! issued and answered.
 
-use std::time::Duration;
-
 use haven_core::profile::{
     build_metadata_event, fetch_profiles_assigned, merge_edits, publish_metadata, AssignedFetch,
     ProfileEdits, ProfileMetadata, ProfileRelaySalt, ProfileState,
 };
 use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
-use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Metadata, PublicKey, Timestamp};
-use nostr_relay_builder::MockRelay;
-use nostr_sdk::Client;
+use nostr::prelude::{
+    Event, EventBuilder, FinalizeEvent, Keys, Kind, Metadata, PublicKey, Timestamp,
+};
+use nostr_sdk::local_relay::MockRelay;
+use nostr_sdk::prelude::Client;
 
 const NOW: i64 = 1_700_000_000;
 
@@ -45,12 +45,21 @@ const fn salt() -> ProfileRelaySalt {
 
 /// Builds + publishes a kind-0 for `keys` to `url` via the production
 /// `publish_metadata` path.
-/// Returns once the one relay acknowledged the event, which it stores first.
-async fn publish_profile(relay: &RelayManager, keys: &Keys, meta: &ProfileMetadata, url: &str) {
-    let event = build_metadata_event(keys, meta, None).expect("build kind-0");
+/// Returns once the one relay acknowledged the event, which it stores first,
+/// with its `created_at`. `replaces` is the `created_at` of the event this one
+/// supersedes: the builder stamps it strictly later.
+async fn publish_profile(
+    relay: &RelayManager,
+    keys: &Keys,
+    meta: &ProfileMetadata,
+    replaces: Option<u64>,
+    url: &str,
+) -> u64 {
+    let event = build_metadata_event(keys, meta, replaces).expect("build kind-0");
     publish_metadata(relay, &event, &[url.to_string()])
         .await
         .expect("publish kind-0");
+    event.created_at.as_secs()
 }
 
 /// Requests every author in `authors` at attempt 0 from a one-relay pool.
@@ -77,6 +86,7 @@ async fn publish_fetch_parse_round_trip() {
         &manager,
         &keys,
         &metadata(r#"{"display_name":"Alice","about":"hi"}"#),
+        None,
         &url,
     )
     .await;
@@ -109,22 +119,23 @@ async fn two_publishes_newest_wins() {
     let manager = RelayManager::new();
     let keys = Keys::generate();
 
-    publish_profile(
+    let first = publish_profile(
         &manager,
         &keys,
         &metadata(r#"{"display_name":"Old"}"#),
+        None,
         &url,
     )
     .await;
-    // Ensure a strictly later created_at (replaceable supersession).
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    publish_profile(
+    let second = publish_profile(
         &manager,
         &keys,
         &metadata(r#"{"display_name":"New"}"#),
+        Some(first),
         &url,
     )
     .await;
+    assert!(second > first, "premise: the second kind-0 is the newer");
 
     let fetched = fetch_from(&manager, &[keys.public_key()], &url).await;
     assert!(fetched.unattempted.is_empty(), "the author was queried");
@@ -148,10 +159,11 @@ async fn edit_preserves_field_written_by_another_client() {
     // includes a lightning address Haven does not model in its editor.
     let client_a = Keys::generate();
     let client_b = Keys::new(client_a.secret_key().clone());
-    publish_profile(
+    let theirs = publish_profile(
         &manager,
         &client_b,
         &metadata(r#"{"display_name":"Alice","lud16":"alice@wallet","bot":true}"#),
+        None,
         &url,
     )
     .await;
@@ -168,9 +180,7 @@ async fn edit_preserves_field_written_by_another_client() {
             ..ProfileEdits::default()
         },
     );
-    // Later created_at so the edit supersedes.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    publish_profile(&manager, &client_a, &merged, &url).await;
+    publish_profile(&manager, &client_a, &merged, Some(theirs), &url).await;
 
     let after = fetch_from(&manager, &[client_a.public_key()], &url).await;
     assert!(after.unattempted.is_empty(), "the author was queried");
@@ -204,6 +214,7 @@ async fn forged_signature_kind0_rejected() {
         &manager,
         &alice,
         &metadata(r#"{"display_name":"Alice"}"#),
+        None,
         &url,
     )
     .await;
@@ -212,7 +223,7 @@ async fn forged_signature_kind0_rejected() {
     // no longer commits to it — signature/id verification must fail.
     let valid: Event = EventBuilder::new(Kind::Metadata, r#"{"display_name":"Real"}"#)
         .custom_created_at(Timestamp::from(u64::try_from(NOW).unwrap()))
-        .sign_with_keys(&mallory)
+        .finalize(&mallory)
         .expect("sign");
     let mut forged = valid.clone();
     forged.content = r#"{"display_name":"Tampered"}"#.to_string();

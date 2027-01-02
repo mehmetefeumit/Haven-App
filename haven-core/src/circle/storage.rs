@@ -19,7 +19,7 @@ use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use nostr::EventId;
+use nostr::prelude::EventId;
 
 use super::error::{CircleError, Result};
 use super::types::{
@@ -291,7 +291,8 @@ impl CircleStorage {
     /// # Errors
     ///
     /// Returns the store's error.
-    pub fn keep_prior_routing(
+    #[cfg(test)]
+    pub(crate) fn keep_prior_routing(
         &self,
         mls_group_id: &GroupId,
         prior: &PriorRouting<'_>,
@@ -408,9 +409,9 @@ impl CircleStorage {
         Ok(holders)
     }
 
-    /// The circles whose row names `nostr_group_id` as its routing id, two at
-    /// most — enough to tell one from several: an index seek, read on every
-    /// health stamp and last-known write, whatever the number of circles.
+    /// The circles whose row names `nostr_group_id` as its routing id: an
+    /// index seek, read on every health stamp and last-known write, whatever
+    /// the number of circles.
     ///
     /// # Errors
     ///
@@ -421,7 +422,7 @@ impl CircleStorage {
             .lock()
             .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
         let mut statement =
-            conn.prepare("SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1 LIMIT 2")?;
+            conn.prepare("SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1")?;
         let named = statement
             .query_map(params![&nostr_group_id[..]], |row| {
                 row.get::<_, Vec<u8>>(0)
@@ -468,7 +469,7 @@ impl CircleStorage {
     /// # Errors
     ///
     /// Returns the store's error; nothing has moved.
-    pub fn follow_routing(
+    pub(crate) fn follow_routing(
         &self,
         moved: &Circle,
         prior: &PriorRouting<'_>,
@@ -638,9 +639,9 @@ impl CircleStorage {
     /// touching the staged-commit / last-known-location tables) it stops
     /// `circles.db` writers from spuriously failing-closed under contention. It
     /// does **NOT** fix any MLS-store fork hazard: under the Dark Matter stack the
-    /// MLS DB is owned by the single process-global `SessionManager`
-    /// (`tokio::sync::Mutex<AccountDeviceSession>`, Rule 14), which is the sole
-    /// thing that serializes concurrent MLS writes across isolates.
+    /// MLS DB is owned by the single process-global `SessionHost`
+    /// (one `tokio::sync::Mutex` over the engine runtime, Rule 14), which is
+    /// the sole thing that serializes concurrent MLS writes across isolates.
     ///
     /// A failure to apply them is surfaced so the caller fails closed rather
     /// than running with weaker guarantees.
@@ -1178,8 +1179,11 @@ impl CircleStorage {
 
             -- A removal the user asked for that branch selection withdrew and
             -- that was dropped with its members held, by its commit's id:
-            -- what a later re-adoption of that commit takes back. Dropped
-            -- with the circle and when the re-adoption is told.
+            -- what a later re-adoption of that commit takes back; or one the
+            -- engine refused from its queue while whom it named could not be
+            -- read, by the queued change's id. While such a removal is still
+            -- in asked_changes, it was not made. Dropped with the circle and
+            -- when the re-adoption is told.
             CREATE TABLE IF NOT EXISTS dropped_removals (
                 mls_group_id BLOB NOT NULL,
                 commit_id BLOB NOT NULL,
@@ -1195,15 +1199,19 @@ impl CircleStorage {
                 mls_group_id BLOB PRIMARY KEY
             ) WITHOUT ROWID;
 
-            -- How long a circle waits before the engine's own commit is
-            -- staged again after the fanout driver rolled one back: how many
-            -- rollbacks in a row, and the instant the wait ends. A row only
-            -- while a wait stands. Dropped with the circle.
-            CREATE TABLE IF NOT EXISTS restage_waits (
+            -- The maintenance obligation MDK holds for a circle's user-asked
+            -- repair, from its scheduling until MDK ends it: whichever
+            -- process sees it complete charges the repair its 24 hours.
+            -- Dropped with the circle.
+            CREATE TABLE IF NOT EXISTS asked_repairs (
                 mls_group_id BLOB PRIMARY KEY,
-                rollbacks INTEGER NOT NULL,
-                not_before_ms INTEGER NOT NULL
+                obligation_id BLOB NOT NULL
             ) WITHOUT ROWID;
+
+            -- Upgrade-only (`T-UPGRADE-ONLY`): how long an earlier version
+            -- waited before it staged a circle's commit again. MDK schedules
+            -- its own, so nothing reads a row.
+            DROP TABLE IF EXISTS restage_waits;
 
             -- Who a removal the user asked for named, when it was taken out
             -- of the engine's queue unmade by a call that could never have
@@ -1245,13 +1253,9 @@ impl CircleStorage {
             CREATE INDEX IF NOT EXISTS idx_routing_history_nostr_group_id
                 ON routing_history(nostr_group_id);
 
-            -- Where an invitee's Welcome to a circle goes — their inbox
-            -- relays, as the invite was asked with — and the `not_after` of
-            -- the KeyPackage it is made for, from before the invite is
-            -- staged until the Welcome's own delivery record (MDK's
-            -- `cgka_transport_fanout`, in the MLS store) carries them, or the
-            -- invite is undone. A pubkey and relay URLs at rest, here only;
-            -- dropped with the circle.
+            -- Upgrade-only (T-UPGRADE-ONLY): the invitees and relays an
+            -- earlier version kept. Nothing writes or reads it; the purge at
+            -- open and a circle's deletion need it to exist.
             CREATE TABLE IF NOT EXISTS welcome_routes (
                 mls_group_id BLOB NOT NULL,
                 recipient TEXT NOT NULL,
@@ -1260,14 +1264,34 @@ impl CircleStorage {
                 PRIMARY KEY (mls_group_id, recipient)
             ) WITHOUT ROWID;
 
-            -- What Haven has taken over of a circle's input that the engine
-            -- left parked unopened and would not read again by itself: the
-            -- signed event exactly as a relay served it (ciphertext under
-            -- the circle's epoch key), in the order it was taken over, until
-            -- the engine has been handed it back and answered. No count of
-            -- epochs ends one: what the engine could not take may be from an
-            -- epoch the device has not reached. `asked` marks one the engine
-            -- was handed and erred on. Dropped with the circle.
+            -- A change the user asked for that is not yet made: the id of
+            -- the commit that carries it, or of the queued change it will be
+            -- made from, and the members it removes (each id behind its
+            -- two-byte length; none for any other change), until it is made,
+            -- undone or dropped. Dropped with the circle.
+            CREATE TABLE IF NOT EXISTS asked_changes (
+                mls_group_id BLOB NOT NULL,
+                asked BLOB NOT NULL,
+                removes BLOB NOT NULL,
+                PRIMARY KEY (mls_group_id, asked)
+            ) WITHOUT ROWID;
+
+            -- A Welcome whose end its circle was already told, by its id:
+            -- every inbox relay refused it as too large, or its time to be
+            -- sent passed. Dropped with the circle.
+            CREATE TABLE IF NOT EXISTS welcomes_told (
+                mls_group_id BLOB NOT NULL,
+                message_id BLOB NOT NULL,
+                PRIMARY KEY (mls_group_id, message_id)
+            ) WITHOUT ROWID;
+
+            -- Upgrade-only (`T-UPGRADE-ONLY`): what an earlier version kept
+            -- of a circle's input, each the signed event exactly as a relay
+            -- served it (ciphertext under the circle's epoch key), until the
+            -- engine has answered for it. No row is added any more; the table
+            -- is made in every store so no reader has to ask whether it is
+            -- there. `asked` = 2 marks one the engine last had no room for,
+            -- which holds no send. Dropped with the circle.
             CREATE TABLE IF NOT EXISTS kept_input (
                 event_id BLOB PRIMARY KEY,
                 mls_group_id BLOB NOT NULL,
@@ -2118,13 +2142,17 @@ impl CircleStorage {
             params![mls_group_id.as_slice()],
         )?;
         // The leave markers outlive nothing: a circle that is gone has no
-        // leave to be in progress, and a stale intent would make a LATER
-        // eviction from a re-joined group read as voluntary.
+        // leave to be in progress, a stale intent would make a LATER
+        // eviction from a re-joined group read as voluntary, and a kept
+        // successor would carry on there a leave nobody asked of it.
         tx.execute(
-            "DELETE FROM user_settings WHERE key IN (?1, ?2)",
+            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3, ?4, ?5)",
             params![
+                Self::leave_press_key(mls_group_id),
                 Self::leave_intent_key(mls_group_id),
-                Self::leave_recorded_key(mls_group_id)
+                Self::leave_recorded_key(mls_group_id),
+                Self::leave_successor_key(mls_group_id),
+                Self::directory_sever_key(mls_group_id)
             ],
         )?;
         tx.execute(
@@ -2157,21 +2185,21 @@ impl CircleStorage {
             params![mls_group_id.as_slice()],
         )?;
         tx.execute(
-            "DELETE FROM restage_waits WHERE mls_group_id = ?1",
-            params![mls_group_id.as_slice()],
-        )?;
-        tx.execute(
             "DELETE FROM removal_targets WHERE mls_group_id = ?1",
             params![mls_group_id.as_slice()],
         )?;
         // The table names are constants, never input.
         for table in [
+            // Upgrade-only (`T-UPGRADE-ONLY`): rows a failed purge left.
             "welcome_routes",
             "routing_history",
             "kept_input",
             "repair_marks",
+            "asked_repairs",
             "epoch_stall_evidence",
             "dropped_removals",
+            "asked_changes",
+            "welcomes_told",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE mls_group_id = ?1"),
@@ -2199,67 +2227,318 @@ impl CircleStorage {
         format!("leave_intent_v1:{}", hex::encode(mls_group_id.as_slice()))
     }
 
+    /// Upgrade-only (`T-UPGRADE-ONLY`): nothing writes this key now; an
+    /// earlier version's still goes with its circle or its ended leave.
     fn leave_recorded_key(mls_group_id: &GroupId) -> String {
         format!("leave_recorded_v1:{}", hex::encode(mls_group_id.as_slice()))
     }
 
-    /// Records that this device's leave proposal of `mls_group_id` minted at
-    /// `epoch` was recorded for its relays. A relay's acknowledgement ends
-    /// the record, and the engine mints no second proposal in that epoch:
-    /// this is what still says it was sent.
+    fn leave_successor_key(mls_group_id: &GroupId) -> String {
+        format!("leave_handover_v1:{}", hex::encode(mls_group_id.as_slice()))
+    }
+
+    /// A press of Leave no session has taken yet: its instant in unix
+    /// seconds, then the gift wrap id (hex) of each accept that stood when it
+    /// was made, which are the earlier choices.
+    fn leave_press_key(mls_group_id: &GroupId) -> String {
+        format!("leave_pressed_v1:{}", hex::encode(mls_group_id.as_slice()))
+    }
+
+    /// The `user_settings` key a removal of this device from the circle is
+    /// marked under while it stands: `1` while its co-members' directory
+    /// rows are owed their delete, `0` once that is made.
+    fn directory_sever_key(mls_group_id: &GroupId) -> String {
+        format!(
+            "{}{}",
+            Self::DIRECTORY_SEVER_PREFIX,
+            hex::encode(mls_group_id.as_slice())
+        )
+    }
+
+    const DIRECTORY_SEVER_PREFIX: &'static str = "directory_sever_v1:";
+
+    /// Deletes every last-known location kept under a routing id the circle
+    /// names or named: what its other members shared with this device.
+    fn drop_peer_locations(tx: &rusqlite::Transaction<'_>, mls_group_id: &GroupId) -> Result<()> {
+        tx.execute(
+            "DELETE FROM last_known_locations WHERE nostr_group_id IN (
+                 SELECT nostr_group_id FROM circles WHERE mls_group_id = ?1
+                 UNION
+                 SELECT nostr_group_id FROM routing_history WHERE mls_group_id = ?1)",
+            params![mls_group_id.as_slice()],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes what the other members of `mls_group_id` shared with this
+    /// device under every routing id the circle has named: the circle ended
+    /// for everyone in it. Idempotent.
     ///
     /// # Errors
     ///
-    /// As [`Self::mark_leave_intent`].
-    pub fn mark_leave_recorded(&self, mls_group_id: &GroupId, epoch: u64) -> Result<()> {
+    /// Returns an error if the database operation fails: nothing is deleted.
+    pub fn delete_peer_locations(&self, mls_group_id: &GroupId) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let tx = conn.transaction()?;
+        Self::drop_peer_locations(&tx, mls_group_id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What this device keeps of a circle another member removed it from, in
+    /// one transaction: the positions the other members shared under every
+    /// routing id the circle has named are deleted, and their directory rows
+    /// are owed a delete ([`Self::directory_sever_owed`]). Idempotent: a
+    /// removal folded again owes no second one, which would delete a row
+    /// learnt since.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails: nothing is written.
+    pub fn fold_removal(&self, mls_group_id: &GroupId) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let tx = conn.transaction()?;
+        Self::drop_peer_locations(&tx, mls_group_id)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO user_settings (key, value) VALUES (?1, '1')",
+            params![Self::directory_sever_key(mls_group_id)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The circles whose co-members' directory rows are owed a delete: each
+    /// was ended on this device by another member's commit, and no directory
+    /// pass has completed since.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn directory_sever_owed(&self) -> Result<Vec<GroupId>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let mut stmt =
+            conn.prepare("SELECT key FROM user_settings WHERE key LIKE ?1 AND value = '1'")?;
+        let keys: Vec<String> = stmt
+            .query_map(
+                params![format!("{}%", Self::DIRECTORY_SEVER_PREFIX)],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(keys
+            .iter()
+            .filter_map(|key| key.strip_prefix(Self::DIRECTORY_SEVER_PREFIX))
+            .filter_map(|group| hex::decode(group).ok())
+            .map(|group| GroupId::from_slice(&group))
+            .collect())
+    }
+
+    /// Ends the debt [`Self::directory_sever_owed`] lists for `groups`: the
+    /// delete is made, and not owed again while the removal stands.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn settle_directory_sever(&self, groups: &[GroupId]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        for group in groups {
+            conn.execute(
+                "UPDATE user_settings SET value = '0' WHERE key = ?1",
+                params![Self::directory_sever_key(group)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Forgets that this device was removed from the circle, whose copy
+    /// stands: a later removal owes its own delete.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn clear_directory_sever(&self, mls_group_id: &GroupId) -> Result<()> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         conn.execute(
-            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
-            params![Self::leave_recorded_key(mls_group_id), epoch.to_string()],
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::directory_sever_key(mls_group_id)],
         )?;
         Ok(())
     }
 
-    /// The epoch of the last leave proposal of `mls_group_id` recorded
-    /// ([`Self::mark_leave_recorded`]).
+    /// The member the leave of `mls_group_id` hands the circle to before it
+    /// is asked (a pubkey, hex), kept by [`Self::mark_leave_intent`].
     ///
     /// # Errors
     ///
     /// As [`Self::mark_leave_intent`].
-    pub fn leave_recorded_epoch(&self, mls_group_id: &GroupId) -> Result<Option<u64>> {
+    pub fn leave_successor(&self, mls_group_id: &GroupId) -> Result<Option<String>> {
         let conn = self
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        let found: Option<String> = conn
+        Ok(conn
             .query_row(
                 "SELECT value FROM user_settings WHERE key = ?1",
-                params![Self::leave_recorded_key(mls_group_id)],
+                params![Self::leave_successor_key(mls_group_id)],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Records a press of Leave for a circle this device holds, at `at_secs`,
+    /// before anything waits for the session: from here on the circle reads as
+    /// being left ([`Self::leave_intent_at`]). Whether it was recorded; a
+    /// circle with no row has nothing to leave.
+    ///
+    /// Kept apart from the mark the leave itself makes
+    /// ([`Self::mark_leave_intent`]), which takes its place: a press that is
+    /// refused leaves none, and a press is the later choice than each accept
+    /// that stood when it was made, where a mark is the earlier one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn record_leave_press(&self, mls_group_id: &GroupId, at_secs: i64) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let recorded = conn.execute(
+            "INSERT OR REPLACE INTO user_settings (key, value)
+             SELECT ?1, ?2 || ' ' || COALESCE(
+                 (SELECT group_concat(lower(hex(gift_wrap_id)), ' ') FROM accept_intents), '')
+             FROM circles WHERE mls_group_id = ?3",
+            params![
+                Self::leave_press_key(mls_group_id),
+                at_secs.to_string(),
+                mls_group_id.as_slice()
+            ],
+        )?;
+        Ok(recorded == 1)
+    }
+
+    /// Whether a press of Leave no session has taken stands for
+    /// `mls_group_id` and was made after the accept of the gift wrap `accept`;
+    /// with none named, whether one stands.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn leave_pressed_after(
+        &self,
+        mls_group_id: &GroupId,
+        accept: Option<&[u8]>,
+    ) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let press: Option<String> = conn
+            .query_row(
+                "SELECT value FROM user_settings WHERE key = ?1",
+                params![Self::leave_press_key(mls_group_id)],
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(found.and_then(|value| value.parse().ok()))
+        Ok(press.is_some_and(|press| accept.is_none_or(|id| press.contains(&hex::encode(id)))))
+    }
+
+    /// Makes a press of Leave that stands for `mls_group_id` the mark of its
+    /// leave, one already marked keeping its instant.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn take_leave_press(&self, mls_group_id: &GroupId) -> Result<()> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let press = Self::leave_press_key(mls_group_id);
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO user_settings (key, value)
+             SELECT ?1, substr(value, 1, instr(value, ' ') - 1)
+             FROM user_settings WHERE key = ?2",
+            params![Self::leave_intent_key(mls_group_id), press],
+        )?;
+        tx.execute("DELETE FROM user_settings WHERE key = ?1", params![press])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Ends a press of Leave that was refused; a leave marked stays marked.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn drop_leave_press(&self, mls_group_id: &GroupId) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::leave_press_key(mls_group_id)],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the leave of `mls_group_id` itself is marked, beyond a press of
+    /// it no session has taken.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::mark_leave_intent`].
+    pub fn leave_is_marked(&self, mls_group_id: &GroupId) -> Result<bool> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM user_settings WHERE key = ?1",
+                params![Self::leave_intent_key(mls_group_id)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Records that THIS device asked to leave `mls_group_id`, and when:
-    /// `at_secs`, unix seconds, on the caller's clock. A second press keeps
-    /// the first instant — the leave's bound is measured from it.
+    /// `at_secs`, unix seconds, on the caller's clock. One already marked
+    /// keeps its instant — the leave's bound is measured from it, and only
+    /// [`Self::renew_leave_intent`] moves it.
+    ///
+    /// `successor` (a pubkey, hex) is the member the leave hands the circle
+    /// to first, kept in the same transaction, so that a leave carried on by
+    /// another process asks the same hand-over; `None` drops one kept.
     ///
     /// The engine cannot answer the question this marker exists for. A peer's
     /// commit of our own `SelfRemove` and an admin evicting us produce the
-    /// identical `Group.removed` flag — it is set from a pure roster diff
-    /// (`cgka-engine/src/message_processor/ingest.rs:928-934`), and the
-    /// `self_removed` set the same function computes is used only to attribute
-    /// the notification, never to gate the flag. Without a local record of the
+    /// identical `Group.removed` flag, which says only that this device's
+    /// leaf is gone (`cgka-engine/src/message_processor/mod.rs:125-142`), not
+    /// whose commit removed it. Without a local record of the
     /// intent, "I left" is indistinguishable from "they removed me", and the
     /// member directory would delete the co-members of the circle the user just
     /// walked out of — the exact relationship requirement R5 exists to keep.
     ///
     /// It is also what stops every location of the circle from the instant
-    /// it is written (`SessionManager::leaving`), so it is written before the
+    /// it is written (`SendHeld::Leaving`), so it is written before the
     /// engine is asked for anything. Durable, because the leave is two-phase:
     /// the proposal is published and the local teardown happens later, and a
     /// process death in between must not lose the intent. Cleared by
@@ -2270,20 +2549,41 @@ impl CircleStorage {
     ///
     /// Returns [`CircleError::Storage`] on lock poisoning and
     /// [`CircleError::Database`] on `SQLite` failure.
-    pub fn mark_leave_intent(&self, mls_group_id: &GroupId, at_secs: i64) -> Result<()> {
-        let conn = self
+    pub fn mark_leave_intent(
+        &self,
+        mls_group_id: &GroupId,
+        at_secs: i64,
+        successor: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR IGNORE INTO user_settings (key, value) VALUES (?1, ?2)",
             params![Self::leave_intent_key(mls_group_id), at_secs.to_string()],
         )?;
+        let key = Self::leave_successor_key(mls_group_id);
+        if let Some(successor) = successor {
+            tx.execute(
+                "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
+                params![key, successor],
+            )?;
+        } else {
+            tx.execute("DELETE FROM user_settings WHERE key = ?1", params![key])?;
+        }
+        tx.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::leave_press_key(mls_group_id)],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// [`Self::mark_leave_intent`] at `at_secs` whatever instant stood: a
-    /// press that finds no proposal ever minted renews the request.
+    /// Moves the instant of a marked leave of `mls_group_id` to `at_secs`:
+    /// the user asked again for one that has not left the device. Writes
+    /// nothing for a circle not being left.
     ///
     /// # Errors
     ///
@@ -2294,14 +2594,15 @@ impl CircleStorage {
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         conn.execute(
-            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, ?2)",
+            "UPDATE user_settings SET value = ?2 WHERE key = ?1",
             params![Self::leave_intent_key(mls_group_id), at_secs.to_string()],
         )?;
         Ok(())
     }
 
-    /// Ends the leave intent of `mls_group_id`: the leave was refused for
-    /// good, and the circle shares again.
+    /// Ends the leave intent of `mls_group_id`, with the successor kept for
+    /// it: the leave was refused, or a later choice took its place, and the
+    /// circle shares again.
     ///
     /// # Errors
     ///
@@ -2312,18 +2613,22 @@ impl CircleStorage {
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         conn.execute(
-            "DELETE FROM user_settings WHERE key IN (?1, ?2)",
+            "DELETE FROM user_settings WHERE key IN (?1, ?2, ?3, ?4)",
             params![
+                Self::leave_press_key(mls_group_id),
                 Self::leave_intent_key(mls_group_id),
-                Self::leave_recorded_key(mls_group_id)
+                Self::leave_recorded_key(mls_group_id),
+                Self::leave_successor_key(mls_group_id)
             ],
         )?;
         Ok(())
     }
 
     /// When this device asked to leave `mls_group_id`, unix seconds — see
-    /// [`Self::mark_leave_intent`]. A marker an older build wrote holds no
-    /// instant and reads as the epoch, whose bound is long past.
+    /// [`Self::mark_leave_intent`] — or, with no leave marked, when it
+    /// recorded the press of one ([`Self::record_leave_press`]). A marker an
+    /// older build wrote holds no instant and reads as the epoch, whose bound
+    /// is long past.
     ///
     /// # Errors
     ///
@@ -2335,12 +2640,19 @@ impl CircleStorage {
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
         let found: Option<String> = conn
             .query_row(
-                "SELECT value FROM user_settings WHERE key = ?1",
-                params![Self::leave_intent_key(mls_group_id)],
+                "SELECT value FROM user_settings WHERE key IN (?1, ?2)
+                 ORDER BY key = ?1 DESC LIMIT 1",
+                params![
+                    Self::leave_intent_key(mls_group_id),
+                    Self::leave_press_key(mls_group_id)
+                ],
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(found.map(|value| value.parse().unwrap_or(0)))
+        Ok(found.map(|value| {
+            let at = value.split(' ').next().unwrap_or_default();
+            at.parse().unwrap_or(0)
+        }))
     }
 
     /// Whether this device asked to leave `mls_group_id` — see
@@ -3153,13 +3465,13 @@ impl CircleStorage {
         Ok(())
     }
 
-    /// Records that the engine surfaced an MLS-authenticated inbound group event
-    /// for this circle.
+    /// Records that another member's traffic arrived for this circle.
     ///
     /// # What may and may not stamp this
     ///
-    /// Only an event the ENGINE produced from a receive funnel — i.e. something
-    /// MLS authenticated. Deliberately NOT "every kind-445 that arrived":
+    /// Only what `CircleManager::note_inbound_group_events` counts: another
+    /// member's message the engine authenticated, or a commit that lost branch
+    /// selection. Deliberately NOT "every kind-445 that arrived":
     ///
     /// * A 445 Haven's pre-auth screen rejected, and a 445 the engine merely
     ///   FAILED on, are both mintable by any observer of the circle's public
@@ -3231,6 +3543,65 @@ impl CircleStorage {
             params![&nostr_group_id[..], at_ms],
         )?;
 
+        Ok(())
+    }
+
+    /// Records `obligation_id`, the maintenance obligation MDK holds for the
+    /// user's repair of `mls_group_id`, in place of one recorded before: the
+    /// repair is charged ([`Self::note_rotation_confirmed`]) when MDK reports
+    /// that obligation complete, in this process or a later one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn note_repair_asked(&self, mls_group_id: &GroupId, obligation_id: &[u8]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "INSERT OR REPLACE INTO asked_repairs (mls_group_id, obligation_id) VALUES (?1, ?2)",
+            params![mls_group_id.as_slice(), obligation_id],
+        )?;
+        Ok(())
+    }
+
+    /// Every repair recorded and not yet settled: its circle and its
+    /// obligation's id ([`Self::note_repair_asked`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn asked_repairs(&self) -> Result<Vec<(GroupId, Vec<u8>)>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        let mut stmt = conn.prepare("SELECT mls_group_id, obligation_id FROM asked_repairs")?;
+        let rows = stmt
+            .query_map([], |row| {
+                let group: Vec<u8> = row.get(0)?;
+                Ok((GroupId::from_slice(&group), row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Settles the repair recorded for `mls_group_id` while it still is
+    /// `obligation_id`: one recorded since is another repair's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database operation fails.
+    pub fn forget_asked_repair(&self, mls_group_id: &GroupId, obligation_id: &[u8]) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+        conn.execute(
+            "DELETE FROM asked_repairs WHERE mls_group_id = ?1 AND obligation_id = ?2",
+            params![mls_group_id.as_slice(), obligation_id],
+        )?;
         Ok(())
     }
 
@@ -3423,7 +3794,7 @@ impl CircleStorage {
     /// Removes ALL sync-cursor rows — and every catch-up sweep state derived
     /// from one — for the wipe-on-logout path.
     ///
-    /// Idempotent. Complements the per-stream [`reset_sync_cursor`] so a full
+    /// Idempotent. Complements the per-stream [`Self::reset_sync_cursor`] so a full
     /// account wipe leaves no stale cursor that would resume a returning (or a
     /// different) identity at a stale floor.
     ///
@@ -3742,20 +4113,29 @@ impl CircleStorage {
     }
 
     /// Records that the user accepted the invitation `gift_wrap_id` from
-    /// `inviter` (its raw key), before the engine ingests its Welcome.
+    /// `inviter` (its raw key), before the engine ingests its Welcome. It is
+    /// the later choice than every press of Leave recorded so far, one made
+    /// after an earlier accept of the same invitation included.
     ///
     /// # Errors
     ///
     /// Returns a database error on failure; the accept must not proceed.
     pub fn record_accept_intent(&self, gift_wrap_id: &EventId, inviter: &[u8]) -> Result<()> {
-        let conn = self
+        let mut conn = self
             .conn
             .lock()
             .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
-        conn.execute(
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR IGNORE INTO accept_intents (gift_wrap_id, inviter) VALUES (?1, ?2)",
             params![gift_wrap_id.as_bytes().as_slice(), inviter],
         )?;
+        tx.execute(
+            "UPDATE user_settings SET value = replace(value, ?1, '')
+             WHERE key LIKE 'leave_pressed_v1:%'",
+            params![gift_wrap_id.to_hex()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3846,6 +4226,11 @@ impl CircleStorage {
                 membership.invited_at,
                 membership.responded_at,
             ],
+        )?;
+        // The copy joined is a member's: a later removal owes its own delete.
+        tx.execute(
+            "DELETE FROM user_settings WHERE key = ?1",
+            params![Self::directory_sever_key(&circle.mls_group_id)],
         )?;
 
         Ok(())
@@ -4016,29 +4401,52 @@ impl CircleStorage {
         )?;
         Ok(())
     }
+}
 
-    /// Deletes the dedup row for a gift-wrap wrapper event ID.
-    ///
-    /// Only available in tests. Used to simulate the crash-recovery scenario
-    /// where the `processed_gift_wraps` row is absent but the membership
-    /// (written in the same transaction) survived — e.g., because an external
-    /// tool or migration deleted only the dedup row.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database lock cannot be acquired or the
-    /// `DELETE` statement fails.
-    #[cfg(test)]
-    pub fn delete_gift_wrap_dedup_row(&self, wrapper_event_id: &EventId) -> Result<()> {
+/// The `user_settings` key under which the session store's one-time upgrade
+/// pass is recorded as finished.
+const SESSION_UPGRADED_KEY: &str = "mdk_v024_upgraded";
+
+impl CircleStorage {
+    fn read_session_upgraded(&self) -> Result<bool> {
         let conn = self
             .conn
             .lock()
-            .map_err(|e| CircleError::Storage(format!("Failed to acquire database lock: {e}")))?;
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM user_settings WHERE key = ?1",
+                params![SESSION_UPGRADED_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.as_deref() == Some("1"))
+    }
+
+    fn write_session_upgraded(&self) -> Result<()> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| CircleError::Storage("Failed to acquire database lock".into()))?;
         conn.execute(
-            "DELETE FROM processed_gift_wraps WHERE wrapper_event_id = ?1",
-            params![wrapper_event_id.as_bytes()],
+            "INSERT OR REPLACE INTO user_settings (key, value) VALUES (?1, '1')",
+            params![SESSION_UPGRADED_KEY],
         )?;
         Ok(())
+    }
+}
+
+impl crate::nostr::mls::UpgradeMarker for CircleStorage {
+    fn upgraded(&self) -> Option<bool> {
+        self.read_session_upgraded()
+            .inspect_err(|e| log::warn!("the session's upgrade mark was not read: {}", e.code()))
+            .ok()
+    }
+
+    fn mark_upgraded(&self) -> bool {
+        self.write_session_upgraded()
+            .inspect_err(|e| log::warn!("the session's upgrade mark was not written: {}", e.code()))
+            .is_ok()
     }
 }
 
@@ -4110,7 +4518,7 @@ mod tests {
         let conn = storage.conn().lock().unwrap();
         for (sql, index) in [
             (
-                "SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1 LIMIT 2",
+                "SELECT mls_group_id FROM circles WHERE nostr_group_id = ?1",
                 "idx_circles_nostr_group_id",
             ),
             (
@@ -4533,7 +4941,12 @@ mod tests {
             ..create_test_membership(7)
         };
         storage
-            .record_processed_invitation(&EventId::all_zeros(), &circle, &membership, 1_700)
+            .record_processed_invitation(
+                &EventId::from_byte_array([0; 32]),
+                &circle,
+                &membership,
+                1_700,
+            )
             .unwrap();
         assert_eq!(
             raw_circle_name(&storage, &circle.mls_group_id),
@@ -5028,8 +5441,8 @@ mod tests {
     ///
     /// This assertion covers `circles.db` only. The Dark Matter MLS store
     /// (`storage-sqlite`'s `session.sqlite`) is a SEPARATE database owned by the
-    /// single process-global `SessionManager`; its concurrent-writer safety comes
-    /// from the one `tokio::sync::Mutex<AccountDeviceSession>` (Rule 14), not from
+    /// single process-global `SessionHost`; its concurrent-writer safety comes
+    /// from its one `tokio::sync::Mutex` (Rule 14), not from
     /// this crate's PRAGMAs — the sweep's own connection shares those options and lock.
     #[test]
     fn m7b_m4_circles_db_is_rollback_journal_not_wal() {
@@ -5533,27 +5946,26 @@ mod tests {
     }
 
     #[test]
-    fn delete_circle_cascades_to_commit_notes_and_the_restage_wait() {
-        use crate::nostr::mls::{ChangeNote, CommitNotes, RestageWait};
+    fn delete_circle_cascades_to_what_became_of_its_changes() {
+        use crate::nostr::mls::{ChangeNote, CommitNotes};
 
         let storage = CircleStorage::in_memory().unwrap();
         let circle = create_test_circle(1);
         let kept = create_test_circle(2);
-        let wait = RestageWait {
-            rollbacks: 1,
-            not_before_ms: 60_000,
-        };
         for row in [&circle, &kept] {
             storage.save_circle(row).unwrap();
             assert!(storage.set_removes_nobody(&row.mls_group_id, true));
             assert!(storage.note(&row.mls_group_id, ChangeNote::ChangeUndone));
-            storage.set_restage_wait(&row.mls_group_id, Some(wait));
+            storage
+                .note_repair_asked(&row.mls_group_id, &[9; 32])
+                .unwrap();
             assert!(storage.keep_removal_targets(
                 &row.mls_group_id,
                 &[crate::nostr::mls::types::MemberId::new(vec![7; 32])],
                 1,
                 0,
             ));
+            storage.plant_old_welcome_route(&row.mls_group_id);
         }
 
         storage.delete_circle(&circle.mls_group_id).unwrap();
@@ -5571,16 +5983,60 @@ mod tests {
             "a deleted circle left behind who its set-aside removals named, or took another's",
         );
         assert_eq!(
-            storage.restage_wait(&circle.mls_group_id),
-            None,
-            "a deleted circle left its re-staging wait behind",
+            (
+                storage.old_welcome_routes(&circle.mls_group_id),
+                storage.old_welcome_routes(&kept.mls_group_id),
+            ),
+            (0, 1),
+            "a deleted circle left an earlier version's Welcome route behind, or took another's",
+        );
+        assert!(
+            storage.asked_repairs().unwrap() == [(kept.mls_group_id.clone(), vec![9; 32])],
+            "a deleted circle left its asked repair behind, or took another's",
         );
         assert!(
             storage.removes_nobody(&kept.mls_group_id)
-                && storage.peek(&kept.mls_group_id) == [ChangeNote::ChangeUndone]
-                && storage.restage_wait(&kept.mls_group_id) == Some(wait),
-            "deleting one circle took another's notes or wait",
+                && storage.peek(&kept.mls_group_id) == [ChangeNote::ChangeUndone],
+            "deleting one circle took another's notes",
         );
+    }
+
+    /// Opening a store an earlier version wrote drops the waits it kept.
+    #[test]
+    fn the_waits_an_earlier_version_kept_are_dropped_at_open() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("circles.db");
+        let open = || CircleStorage::new(&path, Some(&test_hex_key())).unwrap();
+        let kept = |storage: &CircleStorage| {
+            storage
+                .conn()
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name = 'restage_waits'",
+                    [],
+                    |row| row.get::<_, u32>(0),
+                )
+                .unwrap()
+        };
+        let storage = open();
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE restage_waits (
+                     mls_group_id BLOB PRIMARY KEY,
+                     rollbacks INTEGER NOT NULL,
+                     not_before_ms INTEGER NOT NULL
+                 ) WITHOUT ROWID;
+                 INSERT INTO restage_waits VALUES (x'01', 1, 60000);",
+            )
+            .unwrap();
+        assert_eq!(kept(&storage), 1, "premise");
+        drop(storage);
+
+        assert_eq!(kept(&open()), 0);
     }
 
     /// A leave's markers end with its circle, and with an intent refused for
@@ -5594,12 +6050,41 @@ mod tests {
             create_test_circle(2),
             create_test_circle(3),
         );
+        // As an earlier version wrote it.
+        let recorded_key = |row: &Circle| {
+            format!(
+                "leave_recorded_v1:{}",
+                hex::encode(row.mls_group_id.as_slice())
+            )
+        };
+        let recorded = |row: &Circle| -> i64 {
+            storage
+                .conn()
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM user_settings WHERE key = ?1",
+                    params![recorded_key(row)],
+                    |found| found.get(0),
+                )
+                .unwrap()
+        };
         for row in [&gone, &refused, &kept] {
             storage.save_circle(row).unwrap();
-            storage.mark_leave_intent(&row.mls_group_id, 100).unwrap();
-            storage.mark_leave_recorded(&row.mls_group_id, 7).unwrap();
+            storage
+                .mark_leave_intent(&row.mls_group_id, 100, None)
+                .unwrap();
+            storage
+                .conn()
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO user_settings (key, value) VALUES (?1, '7')",
+                    params![recorded_key(row)],
+                )
+                .unwrap();
+            assert_eq!(recorded(row), 1, "premise: an earlier version's mark");
         }
-        storage.mark_leave_recorded(&kept.mls_group_id, 8).unwrap();
 
         storage.delete_circle(&gone.mls_group_id).unwrap();
         storage.clear_leave_intent(&refused.mls_group_id).unwrap();
@@ -5610,50 +6095,133 @@ mod tests {
                     .leave_intent_at(&row.mls_group_id)
                     .unwrap()
                     .is_none()
-                    && storage
-                        .leave_recorded_epoch(&row.mls_group_id)
-                        .unwrap()
-                        .is_none(),
+                    && recorded(row) == 0,
                 "a leave's marker outlived its circle or its refused intent",
             );
         }
         assert!(
             storage.leave_intent_at(&kept.mls_group_id).unwrap() == Some(100)
-                && storage.leave_recorded_epoch(&kept.mls_group_id).unwrap() == Some(8),
-            "ending one circle's leave took another's markers, or a later mark did not replace \
-             an earlier",
+                && recorded(&kept) == 1,
+            "ending one circle's leave took another's markers",
         );
+    }
+
+    /// A press of Leave reads as a leave until the leave is marked in its
+    /// place, the first mark's instant standing, or the press is refused; and
+    /// goes with its circle. One is recorded only for a circle with a row.
+    #[test]
+    fn a_leave_press_stands_until_its_leave_is_marked_or_refused() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = create_test_circle(1);
+        let group = &circle.mls_group_id;
+        let stands = || {
+            let at = storage.leave_intent_at(group).unwrap();
+            let marked = storage.leave_is_marked(group).unwrap();
+            let pressed = storage.leave_pressed_after(group, None).unwrap();
+            (at, marked, pressed)
+        };
+        assert!(!storage.record_leave_press(group, 100).unwrap());
+        assert_eq!(stands(), (None, false, false), "no circle");
+
+        storage.save_circle(&circle).unwrap();
+        for ends in [
+            CircleStorage::drop_leave_press,
+            CircleStorage::clear_leave_intent,
+            |storage: &CircleStorage, group: &GroupId| storage.delete_circle(group).map(|_| ()),
+        ] {
+            storage.save_circle(&circle).unwrap();
+            assert!(storage.record_leave_press(group, 100).unwrap());
+            assert_eq!(stands(), (Some(100), false, true));
+            ends(&storage, group).unwrap();
+            assert_eq!(stands(), (None, false, false));
+        }
+
+        storage.save_circle(&circle).unwrap();
+        storage.take_leave_press(group).unwrap();
+        assert_eq!(stands(), (None, false, false), "nothing was pressed");
+        assert!(storage.record_leave_press(group, 100).unwrap());
+        storage.take_leave_press(group).unwrap();
+        assert_eq!(stands(), (Some(100), true, false));
+        assert!(storage.record_leave_press(group, 200).unwrap());
+        assert_eq!(stands(), (Some(100), true, true));
+        storage.mark_leave_intent(group, 300, None).unwrap();
+        assert_eq!(stands(), (Some(100), true, false));
+        assert!(storage.record_leave_press(group, 400).unwrap());
+        storage.drop_leave_press(group).unwrap();
+        assert_eq!(stands(), (Some(100), true, false), "still marked");
+    }
+
+    /// A press of Leave is the later choice than each accept that stood when
+    /// it was made and than no other: one made since, the same invitation's
+    /// again included, comes after it.
+    #[test]
+    fn a_leave_press_comes_after_the_accepts_that_stood_and_before_the_rest() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = create_test_circle(1);
+        let group = &circle.mls_group_id;
+        storage.save_circle(&circle).unwrap();
+        let [first, again, since] = [1_u8, 2, 3].map(|id| EventId::from_byte_array([id; 32]));
+        let after = |accept: &EventId| {
+            storage
+                .leave_pressed_after(group, Some(accept.as_bytes()))
+                .unwrap()
+        };
+        storage.record_accept_intent(&first, &[9; 32]).unwrap();
+        storage.record_accept_intent(&again, &[9; 32]).unwrap();
+        assert!(storage.record_leave_press(group, 100).unwrap());
+        assert!(after(&first) && after(&again) && !after(&since));
+
+        storage.record_accept_intent(&since, &[9; 32]).unwrap();
+        storage.record_accept_intent(&again, &[9; 32]).unwrap();
+        assert!(after(&first) && !after(&again) && !after(&since));
+        assert!(storage.record_leave_press(group, 200).unwrap());
+        assert!(after(&first) && after(&again) && after(&since));
+    }
+
+    /// A leave is marked with its successor or not at all: a mark alone would
+    /// have a later process choose another member to hand the circle to.
+    #[test]
+    fn a_leave_whose_successor_cannot_be_kept_is_not_marked() {
+        let storage = CircleStorage::in_memory().unwrap();
+        let circle = create_test_circle(1);
+        storage.save_circle(&circle).unwrap();
+        storage
+            .conn()
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse_successor BEFORE INSERT ON user_settings \
+                 WHEN NEW.key LIKE 'leave_handover_v1:%' \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+            )
+            .unwrap();
+
+        let marked = storage.mark_leave_intent(&circle.mls_group_id, 100, Some("aa"));
+
+        assert!(marked.is_err(), "premise: the successor was refused");
+        assert!(!storage.has_leave_intent(&circle.mls_group_id).unwrap());
     }
 
     /// Leaving a circle destroys what Haven kept of its input: the events
     /// are that circle's traffic (Security Rule 5).
     #[test]
     fn delete_circle_cascades_to_the_input_kept_for_it() {
-        use crate::nostr::mls::types::MessageId;
-        use crate::nostr::mls::KeptInput;
-
         let storage = CircleStorage::in_memory().unwrap();
         let circle = create_test_circle(1);
         let other = create_test_circle(2);
         for (row, id) in [(&circle, 7), (&other, 9)] {
             storage.save_circle(row).unwrap();
-            assert!(storage.keep(
-                &row.mls_group_id,
-                &MessageId::new(vec![id; 32]),
-                true,
-                "event"
-            ));
+            storage.plant_kept_input(&row.mls_group_id, &[id; 32], true, "event");
         }
 
         storage.delete_circle(&circle.mls_group_id).unwrap();
 
         assert!(
-            storage.kept(&circle.mls_group_id).expect("read").is_empty(),
+            !storage.stands_kept_input(&circle.mls_group_id).unwrap(),
             "a deleted circle left the input kept for it behind",
         );
-        assert_eq!(
-            storage.kept(&other.mls_group_id).expect("read").len(),
-            1,
+        assert!(
+            storage.stands_kept_input(&other.mls_group_id).unwrap(),
             "deleting one circle destroyed what was kept for another",
         );
     }
@@ -5665,7 +6233,7 @@ mod tests {
         storage.save_circle(&circle).unwrap();
 
         // Per-group dedup row bound to this circle's mls_group_id.
-        let ours = nostr::EventId::from_byte_array([0x11; 32]);
+        let ours = nostr::prelude::EventId::from_byte_array([0x11; 32]);
         storage
             .record_gift_wrap_dedup_for_test(&ours, circle.mls_group_id.as_slice(), 1_000_000)
             .unwrap();
@@ -5719,12 +6287,12 @@ mod tests {
         let circle = create_test_circle(1);
         storage.save_circle(&circle).unwrap();
 
-        let failed = nostr::EventId::from_byte_array([0x33; 32]);
+        let failed = nostr::prelude::EventId::from_byte_array([0x33; 32]);
         storage
             .record_gift_wrap_failure(&failed, 1_000_000)
             .unwrap();
 
-        let theirs = nostr::EventId::from_byte_array([0x22; 32]);
+        let theirs = nostr::prelude::EventId::from_byte_array([0x22; 32]);
         storage
             .record_gift_wrap_dedup_for_test(&theirs, &[0x99u8; 32], 1_000_000)
             .unwrap();
@@ -5766,7 +6334,7 @@ mod tests {
     #[test]
     fn is_gift_wrap_processed_returns_none_for_unknown_id() {
         let storage = CircleStorage::in_memory().unwrap();
-        let wrapper_id = nostr::EventId::all_zeros();
+        let wrapper_id = EventId::from_byte_array([0; 32]);
 
         let result = storage.is_gift_wrap_processed(&wrapper_id).unwrap();
 
@@ -5782,7 +6350,7 @@ mod tests {
 
         // Use a distinct byte pattern so the test doesn't collide with all-zero IDs.
         let wrapper_bytes = [0xCA; 32];
-        let wrapper_id = nostr::EventId::from_byte_array(wrapper_bytes);
+        let wrapper_id = nostr::prelude::EventId::from_byte_array(wrapper_bytes);
 
         let circle = create_test_circle(1);
         let membership = create_test_membership(1);
@@ -5817,7 +6385,7 @@ mod tests {
     #[test]
     fn record_processed_invitation_also_persists_circle_and_membership() {
         let storage = CircleStorage::in_memory().unwrap();
-        let wrapper_id = nostr::EventId::from_byte_array([0xBB; 32]);
+        let wrapper_id = nostr::prelude::EventId::from_byte_array([0xBB; 32]);
         let circle = create_test_circle(2);
         let membership = create_test_membership(2);
         let now = 1_700_000_001_i64;
@@ -5844,7 +6412,7 @@ mod tests {
     #[test]
     fn record_processed_invitation_duplicate_wrapper_id_is_rejected() {
         let storage = CircleStorage::in_memory().unwrap();
-        let wrapper_id = nostr::EventId::from_byte_array([0xDD; 32]);
+        let wrapper_id = nostr::prelude::EventId::from_byte_array([0xDD; 32]);
 
         // First call with circle-1 succeeds.
         let circle1 = create_test_circle(1);
@@ -5899,7 +6467,7 @@ mod tests {
     #[test]
     fn record_gift_wrap_failure_stores_empty_group_id_sentinel() {
         let storage = CircleStorage::in_memory().unwrap();
-        let wrapper_id = nostr::EventId::from_byte_array([0xEE; 32]);
+        let wrapper_id = nostr::prelude::EventId::from_byte_array([0xEE; 32]);
 
         storage
             .record_gift_wrap_failure(&wrapper_id, 1_700_000_000)
@@ -5927,7 +6495,7 @@ mod tests {
     #[test]
     fn record_gift_wrap_failure_does_not_overwrite_success_row() {
         let storage = CircleStorage::in_memory().unwrap();
-        let wrapper_id = nostr::EventId::from_byte_array([0xAB; 32]);
+        let wrapper_id = nostr::prelude::EventId::from_byte_array([0xAB; 32]);
         let circle = create_test_circle(7);
         let membership = create_test_membership(7);
 
@@ -5958,7 +6526,7 @@ mod tests {
     #[test]
     fn record_gift_wrap_failure_is_idempotent() {
         let storage = CircleStorage::in_memory().unwrap();
-        let wrapper_id = nostr::EventId::from_byte_array([0x77; 32]);
+        let wrapper_id = nostr::prelude::EventId::from_byte_array([0x77; 32]);
 
         // Two consecutive failure sentinels for the same wrapper must both
         // succeed (INSERT OR IGNORE) — e.g., poller may retry across sessions
@@ -6008,13 +6576,13 @@ mod tests {
         let retention = CircleStorage::PROCESSED_GIFT_WRAP_RETENTION_SECS;
 
         // Fresh row (1 day old) — must survive.
-        let fresh_id = nostr::EventId::from_byte_array([0x01; 32]);
+        let fresh_id = nostr::prelude::EventId::from_byte_array([0x01; 32]);
         storage
             .record_gift_wrap_failure(&fresh_id, now - 24 * 3600)
             .unwrap();
 
         // Expired row (retention + 1 day old) — must be pruned.
-        let stale_id = nostr::EventId::from_byte_array([0x02; 32]);
+        let stale_id = nostr::prelude::EventId::from_byte_array([0x02; 32]);
         storage
             .record_gift_wrap_failure(&stale_id, now - retention - 24 * 3600)
             .unwrap();
@@ -6046,7 +6614,7 @@ mod tests {
             // 32-byte big-endian counter → distinct wrapper ids.
             let mut bytes = [0u8; 32];
             bytes[24..].copy_from_slice(&i.to_be_bytes());
-            let id = nostr::EventId::from_byte_array(bytes);
+            let id = nostr::prelude::EventId::from_byte_array(bytes);
             // processed_at increases with i so higher i = newer.
             storage
                 .record_gift_wrap_failure(&id, now - total + i)
@@ -6067,14 +6635,14 @@ mod tests {
         newest[24..].copy_from_slice(&(total - 1).to_be_bytes());
         assert!(
             storage
-                .is_gift_wrap_processed(&nostr::EventId::from_byte_array(oldest))
+                .is_gift_wrap_processed(&nostr::prelude::EventId::from_byte_array(oldest))
                 .unwrap()
                 .is_none(),
             "oldest over-cap row must be evicted"
         );
         assert!(
             storage
-                .is_gift_wrap_processed(&nostr::EventId::from_byte_array(newest))
+                .is_gift_wrap_processed(&nostr::prelude::EventId::from_byte_array(newest))
                 .unwrap()
                 .is_some(),
             "newest row must be retained under the cap"
@@ -6086,7 +6654,7 @@ mod tests {
         let storage = CircleStorage::in_memory().unwrap();
         let now = 1_700_000_000_i64;
 
-        let id = nostr::EventId::from_byte_array([0x33; 32]);
+        let id = nostr::prelude::EventId::from_byte_array([0x33; 32]);
         storage.record_gift_wrap_failure(&id, now - 60).unwrap();
 
         let removed = storage.prune_processed_gift_wraps(now).unwrap();
@@ -6099,7 +6667,7 @@ mod tests {
         let storage = CircleStorage::in_memory().unwrap();
 
         for i in 0..3u8 {
-            let id = nostr::EventId::from_byte_array([0xA0 + i; 32]);
+            let id = nostr::prelude::EventId::from_byte_array([0xA0 + i; 32]);
             storage
                 .record_gift_wrap_failure(&id, 1_700_000_000)
                 .unwrap();
@@ -6108,7 +6676,7 @@ mod tests {
         storage.wipe_all_processed_gift_wraps().unwrap();
 
         for i in 0..3u8 {
-            let id = nostr::EventId::from_byte_array([0xA0 + i; 32]);
+            let id = nostr::prelude::EventId::from_byte_array([0xA0 + i; 32]);
             assert!(
                 storage.is_gift_wrap_processed(&id).unwrap().is_none(),
                 "wipe must remove every dedup row"
@@ -6816,7 +7384,7 @@ mod proptest_gift_wrap {
             group_id_bytes in prop::array::uniform32(0u8..),
         ) {
             let storage = CircleStorage::in_memory().unwrap();
-            let wrapper_id = nostr::EventId::from_byte_array(wrapper_bytes);
+            let wrapper_id = nostr::prelude::EventId::from_byte_array(wrapper_bytes);
 
             // Build a circle whose mls_group_id is exactly `group_id_bytes`.
             let circle = Circle {

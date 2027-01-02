@@ -44,6 +44,7 @@ import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
@@ -55,6 +56,7 @@ import 'package:haven/src/utils/log_alias.dart' show magnitudeBucket;
 import 'package:haven/src/widgets/circles/circles_bottom_sheet.dart';
 import 'package:integration_test/integration_test.dart';
 
+import '../test/helpers/fake_background_sends.dart';
 import 'e2e/_lib/app_lifecycle.dart';
 import 'e2e/_lib/circle_creation.dart'
     show createCircleDelivered, joinDeliveredWelcome;
@@ -84,24 +86,27 @@ class _FixedDataDirectoryProvider implements DataDirectoryProvider {
 ///
 /// Read-side methods throw [UnimplementedError] — `removeMember` should
 /// not exercise them.
-class _RecordingRelayService implements RelayService {
+class _RecordingRelayService with FakeSendsLatch implements RelayService {
   @override
   Future<CatchupResult> runCatchup({
     required CircleManagerFfi circle,
     required String ownPubkeyHex,
+    required BackgroundSendsFfi sends,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<CatchupResult> runRefusedRefetch({
     required CircleManagerFfi circle,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
     int maxDurationSecs = 20,
   }) async => const CatchupResult.empty();
 
   @override
   Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
     required CircleManagerFfi circle,
-    required List<int> identitySecretBytes,
+    required bool foreground,
   }) async => const KeyPackageMaintenanceHealthy(
     canonicalOnRelays: 1,
     respondersProbed: 1,
@@ -111,7 +116,8 @@ class _RecordingRelayService implements RelayService {
   Future<RelayListMaintenanceResult> maintainRelayList({
     required CircleManagerFfi circle,
     required List<int> identitySecretBytes,
-    required bool foreground,
+    required bool Function() inFront,
+    required BackgroundSendsRead background,
   }) async => const RelayListMaintenanceResult.failed();
 
   @override
@@ -382,7 +388,7 @@ void main() {
         final bobRelayManager = await RelayManagerFfi.newInstance();
         await bobRelayManager.maintainKeyPackage(
           circle: bobManager,
-          identitySecretBytes: bobSecretBytes,
+          foreground: true,
         );
         final bobKpJson = (await bobRelayManager.fetchMemberKeypackage(
           pubkey: bobPubkeyHex,
@@ -404,7 +410,6 @@ void main() {
         final creation = await createCircleDelivered(
           manager: aliceManager,
           relayManager: bobRelayManager,
-          identitySecretBytes: aliceSecretBytes,
           members: [
             MemberKeyPackageFfi(
               keyPackageJson: bobKpJson!,
@@ -509,7 +514,8 @@ void main() {
         expect(
           removal.status,
           PublishStatusFfi.confirmed,
-          reason: 'the removal must be acknowledged and applied before its '
+          reason:
+              'the removal must be acknowledged and applied before its '
               'forward secrecy is tested',
         );
 
@@ -699,7 +705,6 @@ void main() {
       try {
         final aliceIdManager = await NostrIdentityManager.newInstance();
         await aliceIdManager.createIdentity();
-        final aliceSecretBytes = await aliceIdManager.getSecretBytes();
         final alicePubkeyHex = aliceIdManager.pubkeyHex();
 
         final bobIdManager = await NostrIdentityManager.newInstance();
@@ -717,9 +722,8 @@ void main() {
           relayService: relayRecorder,
           changeDriver: NostrRelayService(),
           dataDirectoryProvider: _FixedDataDirectoryProvider(aliceDir.path),
-          // The FFI getter, not a closure over `aliceSecretBytes`: the service
-          // scrubs the buffer the provider hands it, and this test reuses
-          // `aliceSecretBytes` for `createCircle` below.
+          // The FFI getter, not a closure over one buffer: the service scrubs
+          // the buffer the provider hands it.
           identitySecretBytesProvider: aliceIdManager.getSecretBytes,
         );
         await service.initialize();
@@ -736,7 +740,7 @@ void main() {
         final bobRelayManager = await RelayManagerFfi.newInstance();
         await bobRelayManager.maintainKeyPackage(
           circle: bobManager,
-          identitySecretBytes: bobSecretBytes,
+          foreground: true,
         );
         final bobKpJson = (await bobRelayManager.fetchMemberKeypackage(
           pubkey: bobPubkeyHex,
@@ -747,7 +751,6 @@ void main() {
         await createCircleDelivered(
           manager: aliceManager,
           relayManager: bobRelayManager,
-          identitySecretBytes: aliceSecretBytes,
           members: [
             MemberKeyPackageFfi(
               keyPackageJson: bobKpJson!,
@@ -782,7 +785,8 @@ void main() {
               )
               .isAdmin,
           isTrue,
-          reason: 'the admin gate the sheet applies reads this exact flag off '
+          reason:
+              'the admin gate the sheet applies reads this exact flag off '
               'the engine — if the creator is not marked admin here, the '
               'remove affordance is never offered to anyone',
         );
@@ -843,7 +847,8 @@ void main() {
         expect(
           removeButton.evaluate().length,
           equals(1),
-          reason: 'an admin looking at a co-member must be offered the '
+          reason:
+              'an admin looking at a co-member must be offered the '
               'removal — this is the wiring that did not exist before',
         );
 
@@ -875,7 +880,8 @@ void main() {
             (m) => m.pubkey.toLowerCase() == bobPubkeyHex.toLowerCase(),
           ),
           isFalse,
-          reason: 'a tap on the row must have staged, published, acked and '
+          reason:
+              'a tap on the row must have staged, published, acked and '
               'applied a real Remove commit',
         );
 

@@ -18,9 +18,9 @@
 // guard would pass on a file that simply deleted the explanation, which is how
 // the claim came back the last time — the reader is then free to re-derive it.
 //
-// Since the MDK v0.10.4 migration no plane claiming no foreground makes such a
-// commit at all: its drive runs in `DriveMode::FinishOnly`, and the departure
-// stays due until a foreground makes the removal under its fanout record. The
+// A hold that may not send makes no such commit at all: its drive runs in
+// `DriveMode::FinishOnly`, and the departure stays due until one that may makes
+// the removal under its fanout record. The
 // pin follows the mechanism, and the symbol it names must still exist in the
 // core — the previous pin named a function the migration deleted, and went on
 // passing.
@@ -55,7 +55,7 @@ const _requiredCorrections = <String, String>{
   // `background_deferred_send.dart`) are gone: a seal's commits are driven in
   // Rust.
   'lib/src/services/background_location_task.dart':
-      'makes its removal under its fanout record',
+      "commit: a peer's departure stays due until one that may",
 };
 
 /// Every site must point at the Rust symbol that decides no such commit is
@@ -63,7 +63,7 @@ const _requiredCorrections = <String, String>{
 const _obligationSymbol = 'DriveMode::FinishOnly';
 
 /// Where [_obligationSymbol] is defined.
-const _obligationSource = '../haven-core/src/relay/fanout.rs';
+const _obligationSource = '../haven-core/src/relay/runtime_transport.rs';
 
 /// The scan itself: every pinned claim [source] contains, labelled by [path].
 ///
@@ -107,9 +107,9 @@ void main() {
             'these files claim an unacked receive-side auto-commit is retried '
             'by a later tick: $offenders. A probe against the engine at the '
             'pinned MDK rev disproved it — the eviction is never re-derived '
-            'once the schedule is dropped. What keeps it is that a plane '
-            'claiming no foreground makes no such commit: the departure '
-            'stays due until a foreground makes the removal.',
+            'once the schedule is dropped. What keeps it is that a hold that '
+            'may not send makes no such commit: the departure stays due '
+            'until one that may.',
       );
     });
 
@@ -180,7 +180,8 @@ void main() {
       expect(
         source.readAsStringSync(),
         allOf(contains('pub enum DriveMode'), contains('    $variant,')),
-        reason: '`$_obligationSymbol` is gone from $_obligationSource; '
+        reason:
+            '`$_obligationSymbol` is gone from $_obligationSource; '
             'the correction it backs must be re-checked against what now '
             'keeps the removal, and the pin moved with it',
       );

@@ -3,14 +3,20 @@
 //! - [`KIND_LOCATION_UPDATE`]: the inner (MLS-tunnelled) location rumor's kind
 //! - [`SignedLocationEvent`]: Outer event (kind 445) ready for relay transmission
 
+use std::sync::LazyLock;
+
+use secp256k1::{schnorr::Signature, Secp256k1, VerifyOnly, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::log_alias::bucket;
 use crate::nostr::error::{NostrError, Result};
-use crate::nostr::keys::{EphemeralKeypair, SECP};
-use crate::nostr::tags::TagBuilder;
+#[cfg(test)]
+use crate::nostr::{keys::EphemeralKeypair, tags::TagBuilder};
+
+/// Shared verification context, built once.
+static SECP: LazyLock<Secp256k1<VerifyOnly>> = LazyLock::new(Secp256k1::verification_only);
 
 /// Event kind for Marmot group messages (outer event).
 pub const KIND_GROUP_MESSAGE: u16 = 445;
@@ -114,21 +120,13 @@ impl SignedLocationEvent {
     /// * `keypair` - Ephemeral keypair for signing
     /// * `geohash` - Optional geohash for relay filtering (truncated to max 5 chars internally)
     ///
-    /// # Warning
-    ///
-    /// This creates events WITHOUT MLS encryption. Relay transmission goes
-    /// through `SessionManager::send_location`, which hands the rumor to the
-    /// engine; nothing on that path calls this.
-    ///
     /// # Errors
     ///
     /// Returns an error if signing fails.
-    // Test-only, and no longer waiting on a caller: the builder this comment
-    // once promised (`LocationEventBuilder::encrypt`) never called it and has
-    // been deleted. It stays reachable from tests alone — and the `g`/`alt`
-    // tags it stamps below are exactly what the C5.4 wire oracle exists to
-    // catch should any of it ever reach a relay.
-    #[allow(dead_code)]
+    // Test-only: it encrypts nothing, and the `g`/`alt` tags it stamps below
+    // are exactly what the C5.4 wire oracle exists to catch should any of it
+    // ever reach a relay.
+    #[cfg(test)]
     pub(crate) fn new(
         nostr_group_id: &str,
         encrypted_content: String,
@@ -268,21 +266,18 @@ impl SignedLocationEvent {
     ///
     /// Returns an error if the signature is invalid.
     pub fn verify_signature(&self) -> Result<()> {
-        use nostr::secp256k1::{schnorr::Signature, Message, XOnlyPublicKey};
-
         // Parse the public key
         let pubkey_bytes: [u8; 32] = hex::decode(&self.pubkey)?
             .try_into()
             .map_err(|_| NostrError::InvalidEvent("Invalid pubkey length".to_string()))?;
-        let pubkey = XOnlyPublicKey::from_slice(&pubkey_bytes)
+        let pubkey = XOnlyPublicKey::from_byte_array(&pubkey_bytes)
             .map_err(|e| NostrError::InvalidEvent(format!("Invalid pubkey: {e}")))?;
 
         // Parse the signature
         let sig_bytes: [u8; 64] = hex::decode(&self.sig)?
             .try_into()
             .map_err(|_| NostrError::InvalidEvent("Invalid signature length".to_string()))?;
-        let signature = Signature::from_slice(&sig_bytes)
-            .map_err(|e| NostrError::InvalidEvent(format!("Invalid signature: {e}")))?;
+        let signature = Signature::from_byte_array(sig_bytes);
 
         // Verify the ID matches using constant-time comparison to prevent timing attacks
         let calculated_id = Self::calculate_id(
@@ -303,9 +298,8 @@ impl SignedLocationEvent {
         let id_bytes: [u8; 32] = hex::decode(&self.id)?
             .try_into()
             .map_err(|_| NostrError::InvalidEvent("Invalid ID length".to_string()))?;
-        let message = Message::from_digest(id_bytes);
 
-        SECP.verify_schnorr(&signature, &message, &pubkey)
+        SECP.verify_schnorr(&signature, &id_bytes, &pubkey)
             .map_err(|_| NostrError::InvalidSignature)
     }
 }
@@ -650,6 +644,41 @@ mod tests {
 
         let result = event.verify_signature();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_signature_by_another_key_over_the_same_id_is_refused() {
+        let keypair = EphemeralKeypair::generate();
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
+        let mut event =
+            SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
+                .unwrap();
+
+        let id: [u8; 32] = hex::decode(&event.id).unwrap().try_into().unwrap();
+        event.sig = EphemeralKeypair::generate().sign(&id).unwrap();
+
+        assert!(matches!(
+            event.verify_signature(),
+            Err(NostrError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn a_signature_with_one_bit_flipped_is_refused() {
+        let keypair = EphemeralKeypair::generate();
+        let expires = crate::util::unix_now_secs() + 24 * 60 * 60;
+        let mut event =
+            SignedLocationEvent::new("group", "content".to_string(), expires, &keypair, None)
+                .unwrap();
+
+        let mut sig = hex::decode(&event.sig).unwrap();
+        sig[63] ^= 1;
+        event.sig = hex::encode(sig);
+
+        assert!(matches!(
+            event.verify_signature(),
+            Err(NostrError::InvalidSignature)
+        ));
     }
 
     // ====================================================================

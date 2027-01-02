@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/rust/api.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart';
 import 'package:haven/src/services/subscription_service.dart';
@@ -28,6 +29,15 @@ class _StartCall {
 /// abstract members are implemented — the engine internals are never exercised
 /// here.
 class _RecordingEngine implements SubscriptionService {
+  @override
+  void leaveFront() {}
+
+  @override
+  bool get needsForegroundOpen => isPaused;
+
+  @override
+  Future<void>? get endsInFlight => null;
+
   _RecordingEngine({
     this.stopGate,
     this.startGate,
@@ -206,7 +216,13 @@ class _RecordingEngine implements SubscriptionService {
   // silently instead of failing loudly, and every "does this path respect a
   // paused engine" question answered itself in the negative.
   @override
-  Future<BurstOpenFfi> openBackgroundBurstWithin(Duration budget) =>
+  Future<BurstOpenFfi> openBackgroundBurstWithin(
+    Duration budget, {
+    required BackgroundSendsFfi? sends,
+  }) => throw UnimplementedError();
+
+  @override
+  Future<void> runBurstMaintenance({required BackgroundSendsFfi? sends}) =>
       throw UnimplementedError();
 
   @override
@@ -214,16 +230,19 @@ class _RecordingEngine implements SubscriptionService {
     required List<FfiGroupSpec> groups,
     required List<String> inboxRelays,
     required Duration budget,
+    required BackgroundSendsFfi? sends,
   }) => throw UnimplementedError();
 
   @override
   Future<BacklogOutcomeFfi> waitBacklogSettled() => throw UnimplementedError();
 
   @override
-  Future<void> settleBeforePause() => throw UnimplementedError();
+  Future<void> settleBeforePause({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 
   @override
-  Future<void> pauseSubscriptions() => throw UnimplementedError();
+  Future<void> pauseSubscriptions({BackgroundSendsRead? burst}) =>
+      throw UnimplementedError();
 }
 
 CircleMember _member(String pubkey) => CircleMember(
@@ -368,7 +387,9 @@ void main() {
         _circle(tag: 1, relays: const ['wss://old']),
       ]);
       final d = LiveSyncResubscriber.decide(
-        circles: [_circle(tag: 1, relays: const ['wss://new'])],
+        circles: [
+          _circle(tag: 1, relays: const ['wss://new']),
+        ],
         runningSignature: running,
       );
       expect(d.changed, isTrue);
@@ -403,10 +424,7 @@ void main() {
     test('an added circle appears only in added', () {
       final delta = LiveSyncResubscriber.computeDelta(
         _runningMap([_circle(tag: 1)]),
-        _runningMap([
-          _circle(tag: 1),
-          _circle(tag: 2),
-        ]),
+        _runningMap([_circle(tag: 1), _circle(tag: 2)]),
       );
       expect(_tagsOf(delta.added), [2]);
       expect(delta.removed, isEmpty);
@@ -432,7 +450,9 @@ void main() {
     test('a circle on new relays or a new routing id is no op, and the next '
         'running set carries its new spec', () {
       final delta = LiveSyncResubscriber.computeDelta(
-        _runningMap([_circle(tag: 1, relays: const ['wss://old'])]),
+        _runningMap([
+          _circle(tag: 1, relays: const ['wss://old']),
+        ]),
         _runningMap([
           _circle(tag: 1, routedAs: 9, relays: const ['wss://new']),
         ]),
@@ -444,12 +464,14 @@ void main() {
       expect(next.relays, const ['wss://new']);
     });
 
-    test('a removed circle is unsubscribed under the id it was last known by',
-        () {
-      final running = _runningMap([_circle(tag: 1, routedAs: 9)]);
-      final delta = LiveSyncResubscriber.computeDelta(running, const {});
-      expect(delta.removed.single.first, 9);
-    });
+    test(
+      'a removed circle is unsubscribed under the id it was last known by',
+      () {
+        final running = _runningMap([_circle(tag: 1, routedAs: 9)]);
+        final delta = LiveSyncResubscriber.computeDelta(running, const {});
+        expect(delta.removed.single.first, 9);
+      },
+    );
 
     test('a roster/member change to an existing circle is NOT a delta op', () {
       // Same nostrGroupId + relays, only the member roster differs — matches
@@ -477,10 +499,7 @@ void main() {
     test('nextRunning always reflects the full next set', () {
       final delta = LiveSyncResubscriber.computeDelta(
         _runningMap([_circle(tag: 1)]),
-        _runningMap([
-          _circle(tag: 1),
-          _circle(tag: 2),
-        ]),
+        _runningMap([_circle(tag: 1), _circle(tag: 2)]),
       );
       expect(delta.nextRunning.keys, hasLength(2));
     });
@@ -507,11 +526,7 @@ void main() {
 
         logs
           ..assertContains('[LiveSyncResubscriber] delta')
-          ..assertNoNeedles([
-            'ab' * 32,
-            'ababab',
-            'wss://planted.example',
-          ]);
+          ..assertNoNeedles(['ab' * 32, 'ababab', 'wss://planted.example']);
         resub.dispose();
         logs.restore();
       });
@@ -529,7 +544,8 @@ void main() {
         expect(
           engine.stopCalls,
           0,
-          reason: 'an added circle is an incremental subscribeCircle, no '
+          reason:
+              'an added circle is an incremental subscribeCircle, no '
               'stop/start',
         );
         expect(engine.startCalls, isEmpty);
@@ -569,10 +585,11 @@ void main() {
       FakeAsync().run((async) {
         final engine = _RecordingEngine();
         final resub =
-            _resub(engine, [_circle(tag: 1, relays: const ['wss://old'])])
-              ..onCirclesChanged([
-                _circle(tag: 1, routedAs: 9, relays: const ['wss://new']),
-              ]);
+            _resub(engine, [
+              _circle(tag: 1, relays: const ['wss://old']),
+            ])..onCirclesChanged([
+              _circle(tag: 1, routedAs: 9, relays: const ['wss://new']),
+            ]);
         async
           ..elapse(const Duration(milliseconds: 500))
           ..flushMicrotasks();
@@ -623,11 +640,9 @@ void main() {
           reason: 'the delta failure fell back to a full restart',
         );
         expect(engine.startCalls, hasLength(1));
-        expect(
-          _tagsOf(engine.startCalls.single.groups),
-          [1],
-          reason: 'the full restart targets the full desired set',
-        );
+        expect(_tagsOf(engine.startCalls.single.groups), [
+          1,
+        ], reason: 'the full restart targets the full desired set');
         resub.dispose();
       });
     });
@@ -663,23 +678,25 @@ void main() {
       });
     });
 
-    test('the same delta failure DOES restart once the engine is not paused',
-        () {
-      // Anti-vacuity for the test above: the deferral is about the pause, not
-      // about this delta being unrecoverable.
-      FakeAsync().run((async) {
-        final engine = _RecordingEngine(throwOnSubscribe: true);
-        final resub = _resub(engine, [_circle(tag: 1)])
-          ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
-        async
-          ..elapse(const Duration(milliseconds: 500))
-          ..flushMicrotasks();
+    test(
+      'the same delta failure DOES restart once the engine is not paused',
+      () {
+        // Anti-vacuity for the test above: the deferral is about the pause, not
+        // about this delta being unrecoverable.
+        FakeAsync().run((async) {
+          final engine = _RecordingEngine(throwOnSubscribe: true);
+          final resub = _resub(engine, [_circle(tag: 1)])
+            ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
+          async
+            ..elapse(const Duration(milliseconds: 500))
+            ..flushMicrotasks();
 
-        expect(engine.startCalls, hasLength(1));
-        expect(engine.stopCalls, 1);
-        resub.dispose();
-      });
-    });
+          expect(engine.startCalls, hasLength(1));
+          expect(engine.stopCalls, 1);
+          resub.dispose();
+        });
+      },
+    );
 
     test('a deferred delta is retried on the next snapshot, not lost', () {
       // The running set is deliberately NOT adopted when the restart is
@@ -704,11 +721,10 @@ void main() {
           ..elapse(const Duration(milliseconds: 500))
           ..flushMicrotasks();
 
-        expect(
-          engine.subscribeCalls.map((g) => g.nostrGroupId.first),
-          [2, 2],
-          reason: 'the added circle is re-attempted, incrementally',
-        );
+        expect(engine.subscribeCalls.map((g) => g.nostrGroupId.first), [
+          2,
+          2,
+        ], reason: 'the added circle is re-attempted, incrementally');
         expect(engine.startCalls, isEmpty, reason: 'and it succeeded');
         resub.dispose();
       });
@@ -756,66 +772,62 @@ void main() {
           hasLength(2),
           reason: 'the burst coalesced to ONE delta apply (no storm)',
         );
-        expect(
-          _tagsOf(engine.subscribeCalls),
-          [2, 3],
-          reason: 'the single delta subscribes the final superset only',
-        );
+        expect(_tagsOf(engine.subscribeCalls), [
+          2,
+          3,
+        ], reason: 'the single delta subscribes the final superset only');
         expect(engine.stopCalls, 0);
         expect(engine.startCalls, isEmpty);
         resub.dispose();
       });
     });
 
-    test(
-      '_chain serializes two separately-debounced applies without '
-      'interleaving',
-      () {
-        FakeAsync().run((async) {
-          final gate = Completer<void>();
-          final engine = _RecordingEngine(subscribeGate: gate.future);
-          final resub = _resub(engine, [_circle(tag: 1)])
-            ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
-          // The first delta's timer fires, reaches subscribeCircle(2), and
-          // suspends on the gate — its `_applyDelta` has not resolved yet.
-          async
-            ..elapse(const Duration(milliseconds: 500))
-            ..flushMicrotasks();
-          expect(engine.subscribeCalls, hasLength(1));
+    test('_chain serializes two separately-debounced applies without '
+        'interleaving', () {
+      FakeAsync().run((async) {
+        final gate = Completer<void>();
+        final engine = _RecordingEngine(subscribeGate: gate.future);
+        final resub = _resub(engine, [_circle(tag: 1)])
+          ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
+        // The first delta's timer fires, reaches subscribeCircle(2), and
+        // suspends on the gate — its `_applyDelta` has not resolved yet.
+        async
+          ..elapse(const Duration(milliseconds: 500))
+          ..flushMicrotasks();
+        expect(engine.subscribeCalls, hasLength(1));
 
-          // A second, LATER change (its own debounce window — not a coalesced
-          // burst) arrives while the first apply is still in flight.
-          resub.onCirclesChanged([
-            _circle(tag: 1),
-            _circle(tag: 2),
-            _circle(tag: 3),
-          ]);
-          async
-            ..elapse(const Duration(milliseconds: 500))
-            ..flushMicrotasks();
-          expect(
-            engine.subscribeCalls,
-            hasLength(1),
-            reason:
-                'the second apply is chained behind the still-gated first '
-                'one — no interleaved engine call yet',
-          );
+        // A second, LATER change (its own debounce window — not a coalesced
+        // burst) arrives while the first apply is still in flight.
+        resub.onCirclesChanged([
+          _circle(tag: 1),
+          _circle(tag: 2),
+          _circle(tag: 3),
+        ]);
+        async
+          ..elapse(const Duration(milliseconds: 500))
+          ..flushMicrotasks();
+        expect(
+          engine.subscribeCalls,
+          hasLength(1),
+          reason:
+              'the second apply is chained behind the still-gated first '
+              'one — no interleaved engine call yet',
+        );
 
-          gate.complete();
-          async.flushMicrotasks();
+        gate.complete();
+        async.flushMicrotasks();
 
-          // Both applies have now run, strictly in order: the first
-          // completes (subscribing circle 2), then the second (computed
-          // before the first resolved, so it re-applies circle 2 too — a
-          // harmless, idempotent redundancy — before subscribing circle 3).
-          expect(
-            engine.subscribeCalls.map((s) => s.nostrGroupId.first).toList(),
-            [2, 2, 3],
-          );
-          resub.dispose();
-        });
-      },
-    );
+        // Both applies have now run, strictly in order: the first
+        // completes (subscribing circle 2), then the second (computed
+        // before the first resolved, so it re-applies circle 2 too — a
+        // harmless, idempotent redundancy — before subscribing circle 3).
+        expect(
+          engine.subscribeCalls.map((s) => s.nostrGroupId.first).toList(),
+          [2, 2, 3],
+        );
+        resub.dispose();
+      });
+    });
 
     test('dispose mid-delta does not subscribe further circles after '
         'dispose', () {
@@ -852,44 +864,40 @@ void main() {
       });
     });
 
-    test(
-      'dispose mid-delta does not unsubscribe further circles after '
-      'dispose',
-      () {
-        FakeAsync().run((async) {
-          final gate = Completer<void>();
-          final engine = _RecordingEngine(unsubscribeGate: gate.future);
-          // circles 2 and 3 both left → only circle 1 remains.
-          final resub =
-              _resub(engine, [
-                _circle(tag: 1),
-                _circle(tag: 2),
-                _circle(tag: 3),
-              ])..onCirclesChanged([_circle(tag: 1)]);
-          // Fire the debounce → the delta reaches unsubscribeCircle for the
-          // first removed circle and suspends on the gate before the second.
-          async
-            ..elapse(const Duration(milliseconds: 500))
-            ..flushMicrotasks();
-          expect(engine.unsubscribeCalls, hasLength(1));
+    test('dispose mid-delta does not unsubscribe further circles after '
+        'dispose', () {
+      FakeAsync().run((async) {
+        final gate = Completer<void>();
+        final engine = _RecordingEngine(unsubscribeGate: gate.future);
+        // circles 2 and 3 both left → only circle 1 remains.
+        final resub = _resub(engine, [
+          _circle(tag: 1),
+          _circle(tag: 2),
+          _circle(tag: 3),
+        ])..onCirclesChanged([_circle(tag: 1)]);
+        // Fire the debounce → the delta reaches unsubscribeCircle for the
+        // first removed circle and suspends on the gate before the second.
+        async
+          ..elapse(const Duration(milliseconds: 500))
+          ..flushMicrotasks();
+        expect(engine.unsubscribeCalls, hasLength(1));
 
-          // Widget disposes mid-delta, THEN the gated call resolves.
-          resub.dispose();
-          gate.complete();
-          async.flushMicrotasks();
+        // Widget disposes mid-delta, THEN the gated call resolves.
+        resub.dispose();
+        gate.complete();
+        async.flushMicrotasks();
 
-          expect(
-            engine.unsubscribeCalls,
-            hasLength(1),
-            reason:
-                'no unsubscribe-after-dispose: the second removed circle '
-                'is skipped',
-          );
-          expect(engine.stopCalls, 0);
-          expect(engine.startCalls, isEmpty);
-        });
-      },
-    );
+        expect(
+          engine.unsubscribeCalls,
+          hasLength(1),
+          reason:
+              'no unsubscribe-after-dispose: the second removed circle '
+              'is skipped',
+        );
+        expect(engine.stopCalls, 0);
+        expect(engine.startCalls, isEmpty);
+      });
+    });
 
     test('dispose cancels a pending apply that has not fired yet', () {
       FakeAsync().run((async) {
@@ -940,7 +948,8 @@ void main() {
         expect(
           engine.subscribeCalls,
           hasLength(1),
-          reason: 'the delta attempted subscribeCircle for the new circle '
+          reason:
+              'the delta attempted subscribeCircle for the new circle '
               'first',
         );
         expect(
@@ -949,11 +958,10 @@ void main() {
           reason: 'the delta failure fell back to a full restart',
         );
         expect(engine.startCalls, hasLength(1));
-        expect(
-          _tagsOf(engine.startCalls.single.groups),
-          [1, 2],
-          reason: 'the full restart targets the full desired set',
-        );
+        expect(_tagsOf(engine.startCalls.single.groups), [
+          1,
+          2,
+        ], reason: 'the full restart targets the full desired set');
         expect(engine.startCalls.single.inboxRelays, const ['wss://inbox']);
 
         // A later snapshot identical to the just-applied set is a no-op —
@@ -991,7 +999,8 @@ void main() {
           expect(
             engine.subscribeCalls,
             isEmpty,
-            reason: 'isRunning==false must skip the doomed subscribeCircle '
+            reason:
+                'isRunning==false must skip the doomed subscribeCircle '
                 'attempt entirely',
           );
           expect(engine.unsubscribeCalls, isEmpty);
@@ -1000,11 +1009,10 @@ void main() {
             hasLength(1),
             reason: 'falls straight through to a full restart',
           );
-          expect(
-            _tagsOf(engine.startCalls.single.groups),
-            [1, 2],
-            reason: 'the full restart targets the full desired set',
-          );
+          expect(_tagsOf(engine.startCalls.single.groups), [
+            1,
+            2,
+          ], reason: 'the full restart targets the full desired set');
           resub.dispose();
         });
       },
@@ -1038,92 +1046,84 @@ void main() {
       },
     );
 
-    test(
-      'dispose mid-full-restart does not start after dispose',
-      () {
-        FakeAsync().run((async) {
-          final stopGate = Completer<void>();
-          final engine = _RecordingEngine(
-            throwOnSubscribe: true,
-            stopGate: stopGate.future,
-          );
-          final resub = _resub(engine, [_circle(tag: 1)])
-            ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
-          // Fire the debounced delta: subscribeCircle throws, the full
-          // restart begins and suspends on stop()'s gate.
-          async
-            ..elapse(const Duration(milliseconds: 500))
-            ..flushMicrotasks();
-          expect(
-            engine.stopCalls,
-            1,
-            reason: 'the delta failure reached the full-restart stop()',
-          );
-          expect(
-            engine.startCalls,
-            isEmpty,
-            reason: 'still awaiting the stop gate',
-          );
+    test('dispose mid-full-restart does not start after dispose', () {
+      FakeAsync().run((async) {
+        final stopGate = Completer<void>();
+        final engine = _RecordingEngine(
+          throwOnSubscribe: true,
+          stopGate: stopGate.future,
+        );
+        final resub = _resub(engine, [_circle(tag: 1)])
+          ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
+        // Fire the debounced delta: subscribeCircle throws, the full
+        // restart begins and suspends on stop()'s gate.
+        async
+          ..elapse(const Duration(milliseconds: 500))
+          ..flushMicrotasks();
+        expect(
+          engine.stopCalls,
+          1,
+          reason: 'the delta failure reached the full-restart stop()',
+        );
+        expect(
+          engine.startCalls,
+          isEmpty,
+          reason: 'still awaiting the stop gate',
+        );
 
-          // Widget disposes mid-full-restart, THEN the stop resolves.
-          resub.dispose();
-          stopGate.complete();
-          async.flushMicrotasks();
+        // Widget disposes mid-full-restart, THEN the stop resolves.
+        resub.dispose();
+        stopGate.complete();
+        async.flushMicrotasks();
 
-          expect(
-            engine.startCalls,
-            isEmpty,
-            reason:
-                'no start-after-dispose: the post-stop guard short-circuits',
-          );
-        });
-      },
-    );
+        expect(
+          engine.startCalls,
+          isEmpty,
+          reason: 'no start-after-dispose: the post-stop guard short-circuits',
+        );
+      });
+    });
 
-    test(
-      'dispose during a full-restart start() tears down the freshly started '
-      'session',
-      () {
-        // A dispose that lands while the full restart's own start() is in
-        // flight must stop that session so it is not orphaned past teardown.
-        FakeAsync().run((async) {
-          final startGate = Completer<void>();
-          final engine = _RecordingEngine(
-            throwOnSubscribe: true,
-            startGate: startGate.future,
-          );
-          final resub = _resub(engine, [_circle(tag: 1)])
-            ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
-          // The delta fails, the full restart stops, then suspends inside
-          // start().
-          async
-            ..elapse(const Duration(milliseconds: 500))
-            ..flushMicrotasks();
-          expect(
-            engine.startCalls.length,
-            1,
-            reason: 'the full restart reached start()',
-          );
-          expect(
-            engine.stopCalls,
-            1,
-            reason: 'stop() ran before the new start()',
-          );
+    test('dispose during a full-restart start() tears down the freshly started '
+        'session', () {
+      // A dispose that lands while the full restart's own start() is in
+      // flight must stop that session so it is not orphaned past teardown.
+      FakeAsync().run((async) {
+        final startGate = Completer<void>();
+        final engine = _RecordingEngine(
+          throwOnSubscribe: true,
+          startGate: startGate.future,
+        );
+        final resub = _resub(engine, [_circle(tag: 1)])
+          ..onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
+        // The delta fails, the full restart stops, then suspends inside
+        // start().
+        async
+          ..elapse(const Duration(milliseconds: 500))
+          ..flushMicrotasks();
+        expect(
+          engine.startCalls.length,
+          1,
+          reason: 'the full restart reached start()',
+        );
+        expect(
+          engine.stopCalls,
+          1,
+          reason: 'stop() ran before the new start()',
+        );
 
-          // Dispose while start() is still suspended, then let it finish.
-          resub.dispose();
-          startGate.complete();
-          async.flushMicrotasks();
+        // Dispose while start() is still suspended, then let it finish.
+        resub.dispose();
+        startGate.complete();
+        async.flushMicrotasks();
 
-          expect(
-            engine.stopCalls,
-            2,
-            reason:
-                'the session started after dispose is stopped, not orphaned',
-          );
-        });
-      },
-    );
+        expect(
+          engine.stopCalls,
+          2,
+          reason: 'the session started after dispose is stopped, not orphaned',
+        );
+      });
+    });
 
     test('a throwing full-restart start() is caught and never leaks the '
         'group id', () {
@@ -1173,9 +1173,12 @@ void main() {
         reason: 'a stopped engine with a wanted session must be restarted',
       );
       expect(
-        engine.startCalls.single.groups.map((g) => _hexOf(g.nostrGroupId)).toSet(),
+        engine.startCalls.single.groups
+            .map((g) => _hexOf(g.nostrGroupId))
+            .toSet(),
         _idsOf(circles),
-        reason: 'it must come back with the SAME groups, or the heal silently '
+        reason:
+            'it must come back with the SAME groups, or the heal silently '
             'drops circles from receive',
       );
       resub.dispose();
@@ -1190,7 +1193,8 @@ void main() {
       expect(
         engine.startCalls,
         isEmpty,
-        reason: 'this runs on a timer; restarting a healthy engine would tear '
+        reason:
+            'this runs on a timer; restarting a healthy engine would tear '
             'down a working session on every tick',
       );
       resub.dispose();
@@ -1213,35 +1217,39 @@ void main() {
       expect(
         engine.claimsWhileRunning,
         [true],
-        reason: 'a session started before the app was resumed would wait for '
+        reason:
+            'a session started before the app was resumed would wait for '
             'the next subscription-health tick — 11 to 19 minutes out, and '
             're-armed by every resume — to stage and drive its commits',
       );
       resub.dispose();
     });
 
-    test('the claim is made behind the start the heal itself had to make',
-        () async {
-      final startGate = Completer<void>();
-      final engine = _RecordingEngine(startGate: startGate.future);
-      final resub = _resub(engine, [_circle(tag: 1)]);
-      await engine.stop();
+    test(
+      'the claim is made behind the start the heal itself had to make',
+      () async {
+        final startGate = Completer<void>();
+        final engine = _RecordingEngine(startGate: startGate.future);
+        final resub = _resub(engine, [_circle(tag: 1)]);
+        await engine.stop();
 
-      final healing = resub.ensureRunning();
-      await pumpEventQueue();
-      expect(
-        engine.claimsWhileRunning,
-        isEmpty,
-        reason: 'a claim made while the start is still in flight finds no '
-            'session, and is lost',
-      );
+        final healing = resub.ensureRunning();
+        await pumpEventQueue();
+        expect(
+          engine.claimsWhileRunning,
+          isEmpty,
+          reason:
+              'a claim made while the start is still in flight finds no '
+              'session, and is lost',
+        );
 
-      startGate.complete();
-      expect(await healing, LiveSyncHealOutcome.running);
-      await pumpEventQueue();
-      expect(engine.claimsWhileRunning, [true]);
-      resub.dispose();
-    });
+        startGate.complete();
+        expect(await healing, LiveSyncHealOutcome.running);
+        await pumpEventQueue();
+        expect(engine.claimsWhileRunning, [true]);
+        resub.dispose();
+      },
+    );
 
     test('a claim the engine is slow to take holds up no later heal', () async {
       // The engine takes its lifecycle lock for a claim, and a pause holds
@@ -1266,7 +1274,8 @@ void main() {
       expect(
         answered,
         isTrue,
-        reason: 'a heal queued behind a claim the engine has not taken yet '
+        reason:
+            'a heal queued behind a claim the engine has not taken yet '
             'got no answer',
       );
       expect(await second, LiveSyncHealOutcome.running);
@@ -1276,21 +1285,23 @@ void main() {
       resub.dispose();
     });
 
-    test('a claim that throws is absorbed, and the next heal claims again',
-        () async {
-      // The real service's claim never throws; a double's must not become
-      // the unhandled error of a future nobody awaits.
-      final engine = _RecordingEngine()..throwOnClaim = true;
-      final resub = _resub(engine, [_circle(tag: 1)]);
+    test(
+      'a claim that throws is absorbed, and the next heal claims again',
+      () async {
+        // The real service's claim never throws; a double's must not become
+        // the unhandled error of a future nobody awaits.
+        final engine = _RecordingEngine()..throwOnClaim = true;
+        final resub = _resub(engine, [_circle(tag: 1)]);
 
-      expect(await resub.ensureRunning(), LiveSyncHealOutcome.running);
-      await pumpEventQueue();
-      expect(await resub.ensureRunning(), LiveSyncHealOutcome.running);
-      await pumpEventQueue();
+        expect(await resub.ensureRunning(), LiveSyncHealOutcome.running);
+        await pumpEventQueue();
+        expect(await resub.ensureRunning(), LiveSyncHealOutcome.running);
+        await pumpEventQueue();
 
-      expect(engine.claimsWhileRunning, [true, true]);
-      resub.dispose();
-    });
+        expect(engine.claimsWhileRunning, [true, true]);
+        resub.dispose();
+      },
+    );
 
     test('an engine that would not start is claimed nothing for', () async {
       final engine = _RecordingEngine(throwOnStart: true);
@@ -1321,35 +1332,39 @@ void main() {
       resub.dispose();
     });
 
-    test('a circle-less account is still started — the inbox REQ lives there',
-        () async {
-      // This used to assert the opposite ("an empty running set means nothing
-      // was subscribed"), and that reading was wrong: the engine's inbox REQ
-      // (kind 1059 gift wraps) is how INVITATIONS arrive and exists
-      // independently of any circle. Refusing to start an empty set therefore
-      // left the one account guaranteed to have no circles — a brand-new one —
-      // with no live invitation delivery and no way back from a failed start.
-      // It is also what made this the entry point for `MapShell`'s FIRST start,
-      // so that every start in the app goes through one serialized chain.
-      final engine = _RecordingEngine();
-      final resub = _resub(engine, const []);
-      await engine.stop();
-      engine.startCalls.clear();
+    test(
+      'a circle-less account is still started — the inbox REQ lives there',
+      () async {
+        // This used to assert the opposite ("an empty running set means nothing
+        // was subscribed"), and that reading was wrong: the engine's inbox REQ
+        // (kind 1059 gift wraps) is how INVITATIONS arrive and exists
+        // independently of any circle. Refusing to start an empty set therefore
+        // left the one account guaranteed to have no circles — a brand-new one
+        // — with no live invitation delivery and no way back from a failed
+        // start. It is also what made this the entry point for `MapShell`'s
+        // FIRST start, so that every start in the app goes through one
+        // serialized chain.
+        final engine = _RecordingEngine();
+        final resub = _resub(engine, const []);
+        await engine.stop();
+        engine.startCalls.clear();
 
-      expect(await resub.ensureRunning(), LiveSyncHealOutcome.running);
-      expect(
-        engine.startCalls,
-        hasLength(1),
-        reason: 'a session with no circles is still a session',
-      );
-      expect(engine.startCalls.single.groups, isEmpty);
-      expect(
-        engine.startCalls.single.inboxRelays,
-        isNotEmpty,
-        reason: 'the inbox relays are the whole point of starting this session',
-      );
-      resub.dispose();
-    });
+        expect(await resub.ensureRunning(), LiveSyncHealOutcome.running);
+        expect(
+          engine.startCalls,
+          hasLength(1),
+          reason: 'a session with no circles is still a session',
+        );
+        expect(engine.startCalls.single.groups, isEmpty);
+        expect(
+          engine.startCalls.single.inboxRelays,
+          isNotEmpty,
+          reason:
+              'the inbox relays are the whole point of starting this session',
+        );
+        resub.dispose();
+      },
+    );
 
     test('does nothing after dispose', () async {
       // No start-after-dispose: a heal racing logout must not resurrect a
@@ -1366,60 +1381,64 @@ void main() {
       expect(engine.startCalls, isEmpty);
     });
 
-    test('is serialized against an in-flight apply, not run alongside it',
-        () async {
-      // THE race this must not lose. `_fullRestart` overwrites `_running` and
-      // `_signature` unconditionally when it finishes, so if a heal holding a
-      // STALE snapshot ran concurrently with a delta that adds a circle, the
-      // last writer would win — and if that is the heal, the bookkeeping ends
-      // up describing a smaller set than the engine is actually running. Every
-      // later identical snapshot then looks "changed", re-issuing subscribes
-      // forever.
-      final startGate = Completer<void>();
-      final engine = _RecordingEngine(startGate: startGate.future);
-      final before = [_circle(tag: 1)];
-      final after = [_circle(tag: 1), _circle(tag: 2)];
-      final resub = _resub(engine, before, debounce: Duration.zero);
+    test(
+      'is serialized against an in-flight apply, not run alongside it',
+      () async {
+        // THE race this must not lose. `_fullRestart` overwrites `_running` and
+        // `_signature` unconditionally when it finishes, so if a heal holding a
+        // STALE snapshot ran concurrently with a delta that adds a circle, the
+        // last writer would win — and if that is the heal, the bookkeeping ends
+        // up describing a smaller set than the engine is actually running.
+        // Every later identical snapshot then looks "changed", re-issuing
+        // subscribes forever.
+        final startGate = Completer<void>();
+        final engine = _RecordingEngine(startGate: startGate.future);
+        final before = [_circle(tag: 1)];
+        final after = [_circle(tag: 1), _circle(tag: 2)];
+        final resub = _resub(engine, before, debounce: Duration.zero);
 
-      // Kill the engine, then start an apply that will restart with the LARGER
-      // set. It suspends inside `start()` on the gate.
-      await engine.stop();
-      engine.startCalls.clear();
-      resub.onCirclesChanged(after);
-      await pumpEventQueue();
+        // Kill the engine, then start an apply that will restart with the
+        // LARGER set. It suspends inside `start()` on the gate.
+        await engine.stop();
+        engine.startCalls.clear();
+        resub.onCirclesChanged(after);
+        await pumpEventQueue();
 
-      // The heal fires while that apply is still suspended.
-      final healing = resub.ensureRunning();
-      await pumpEventQueue();
+        // The heal fires while that apply is still suspended.
+        final healing = resub.ensureRunning();
+        await pumpEventQueue();
 
-      expect(
-        engine.startCalls,
-        hasLength(1),
-        reason: 'the heal must QUEUE behind the in-flight restart, not launch '
-            'a second concurrent stop/start against the shared engine',
-      );
+        expect(
+          engine.startCalls,
+          hasLength(1),
+          reason:
+              'the heal must QUEUE behind the in-flight restart, not launch '
+              'a second concurrent stop/start against the shared engine',
+        );
 
-      startGate.complete();
-      await healing;
-      await pumpEventQueue();
+        startGate.complete();
+        await healing;
+        await pumpEventQueue();
 
-      // The engine is running the larger set, and the bookkeeping agrees. A
-      // stale-snapshot overwrite shows up here as the smaller set.
-      expect(
-        engine.startCalls.first.groups
-            .map((g) => _hexOf(g.nostrGroupId))
-            .toSet(),
-        _idsOf(after),
-      );
-      expect(
-        LiveSyncResubscriber.signatureForGroups(
-          engine.startCalls.first.groups,
-        ),
-        _sigOf(after),
-        reason: 'the heal must not stamp a stale group set over the newer one',
-      );
-      resub.dispose();
-    });
+        // The engine is running the larger set, and the bookkeeping agrees. A
+        // stale-snapshot overwrite shows up here as the smaller set.
+        expect(
+          engine.startCalls.first.groups
+              .map((g) => _hexOf(g.nostrGroupId))
+              .toSet(),
+          _idsOf(after),
+        );
+        expect(
+          LiveSyncResubscriber.signatureForGroups(
+            engine.startCalls.first.groups,
+          ),
+          _sigOf(after),
+          reason:
+              'the heal must not stamp a stale group set over the newer one',
+        );
+        resub.dispose();
+      },
+    );
 
     test('two concurrent heals restart the engine once', () async {
       // The periodic timer and the resume-triggered heal share no debounce, so
@@ -1438,7 +1457,8 @@ void main() {
       expect(
         engine.startCalls,
         hasLength(1),
-        reason: 'the second heal must observe the first one already restarted '
+        reason:
+            'the second heal must observe the first one already restarted '
             'the engine and short-circuit',
       );
       resub.dispose();
@@ -1472,11 +1492,9 @@ void main() {
     test('a heal that runs after the app left starts nothing', () async {
       final logs = LogCapture.install();
       final engine = _RecordingEngine();
-      final resub = _resub(
-        engine,
-        [_circle(tag: 1)],
-        sessionWanted: () => false,
-      );
+      final resub = _resub(engine, [
+        _circle(tag: 1),
+      ], sessionWanted: () => false);
       await engine.stop();
       engine
         ..stopCalls = 0
@@ -1492,46 +1510,50 @@ void main() {
       resub.dispose();
     });
 
-    test('a restart between its own stop and its start starts nothing',
-        () async {
-      final stopGate = Completer<void>();
-      var wanted = true;
-      var relayReads = 0;
-      final engine = _RecordingEngine(stopGate: stopGate.future);
-      final resub = _resub(
-        engine,
-        [_circle(tag: 1)],
-        sessionWanted: () => wanted,
-        inboxRelays: () async {
-          relayReads++;
-          return const ['wss://inbox'];
-        },
-      );
-      engine._running = false;
+    test(
+      'a restart between its own stop and its start starts nothing',
+      () async {
+        final stopGate = Completer<void>();
+        var wanted = true;
+        var relayReads = 0;
+        final engine = _RecordingEngine(stopGate: stopGate.future);
+        final resub = _resub(
+          engine,
+          [_circle(tag: 1)],
+          sessionWanted: () => wanted,
+          inboxRelays: () async {
+            relayReads++;
+            return const ['wss://inbox'];
+          },
+        );
+        engine._running = false;
 
-      final healing = resub.ensureRunning();
-      await pumpEventQueue();
-      expect(engine.stopCalls, 1, reason: 'premise: parked on its own stop');
+        final healing = resub.ensureRunning();
+        await pumpEventQueue();
+        expect(engine.stopCalls, 1, reason: 'premise: parked on its own stop');
 
-      // The app leaves here. Its own stop finds nothing to stop.
-      wanted = false;
-      stopGate.complete();
+        // The app leaves here. Its own stop finds nothing to stop.
+        wanted = false;
+        stopGate.complete();
 
-      expect(await healing, LiveSyncHealOutcome.stoodDown);
-      expect(
-        engine.startCalls,
-        isEmpty,
-        reason: 'a session was started behind the pause that had just ended '
-            'the one before it',
-      );
-      expect(
-        relayReads,
-        0,
-        reason: "it went on to read the user's relay list, through the "
-            'circle store, in a process that had already left',
-      );
-      resub.dispose();
-    });
+        expect(await healing, LiveSyncHealOutcome.stoodDown);
+        expect(
+          engine.startCalls,
+          isEmpty,
+          reason:
+              'a session was started behind the pause that had just ended '
+              'the one before it',
+        );
+        expect(
+          relayReads,
+          0,
+          reason:
+              "it went on to read the user's relay list, through the "
+              'circle store, in a process that had already left',
+        );
+        resub.dispose();
+      },
+    );
 
     test('a restart that has read its relays starts nothing', () async {
       final inboxGate = Completer<List<String>>();
@@ -1596,7 +1618,8 @@ void main() {
             .map((g) => _hexOf(g.nostrGroupId))
             .toSet(),
         _idsOf(after),
-        reason: 'the set it never ran was adopted as running, so the change '
+        reason:
+            'the set it never ran was adopted as running, so the change '
             'read as already applied',
       );
       resub.dispose();
@@ -1680,11 +1703,9 @@ void main() {
     test('the next heal after the app is back starts it', () async {
       var wanted = false;
       final engine = _RecordingEngine();
-      final resub = _resub(
-        engine,
-        [_circle(tag: 1)],
-        sessionWanted: () => wanted,
-      );
+      final resub = _resub(engine, [
+        _circle(tag: 1),
+      ], sessionWanted: () => wanted);
       await engine.stop();
       engine.startCalls.clear();
       expect(await resub.ensureRunning(), LiveSyncHealOutcome.stoodDown);
@@ -1717,7 +1738,8 @@ void main() {
         expect(
           answer,
           LiveSyncHealOutcome.failed,
-          reason: 'no time has elapsed, so this can only have come from the '
+          reason:
+              'no time has elapsed, so this can only have come from the '
               'error path — waiting out kLiveSyncRestartBudget instead would '
               'leave the heal timer un-armed for over a minute, and before '
               'that bound existed, forever',
@@ -1733,11 +1755,9 @@ void main() {
       // map that stops updating.
       fakeAsync((async) {
         final engine = _RecordingEngine(throwOnIsRunning: true);
-        final resub = _resub(
-          engine,
-          [_circle(tag: 1)],
-          debounce: Duration.zero,
-        );
+        final resub = _resub(engine, [
+          _circle(tag: 1),
+        ], debounce: Duration.zero);
 
         unawaited(resub.ensureRunning());
         async.flushMicrotasks();
@@ -1746,11 +1766,9 @@ void main() {
         resub.onCirclesChanged([_circle(tag: 1), _circle(tag: 2)]);
         async.elapse(const Duration(seconds: 1));
 
-        expect(
-          engine.subscribeCalls.map((g) => g.nostrGroupId.first),
-          [2],
-          reason: 'the chain must still carry work after an escaped throw',
-        );
+        expect(engine.subscribeCalls.map((g) => g.nostrGroupId.first), [
+          2,
+        ], reason: 'the chain must still carry work after an escaped throw');
         resub.dispose();
       });
     });
@@ -1772,7 +1790,8 @@ void main() {
         expect(
           answer,
           isNull,
-          reason: 'giving up before the engine has spent its own bound would '
+          reason:
+              'giving up before the engine has spent its own bound would '
               'abandon restarts that were still going to succeed',
         );
 
@@ -1781,7 +1800,8 @@ void main() {
         expect(
           engine.startCalls,
           hasLength(1),
-          reason: 'only the CALLER stops waiting: the hung start still holds '
+          reason:
+              'only the CALLER stops waiting: the hung start still holds '
               'the chain, so nothing may launch a second engine behind its '
               'back (Security Rule 14)',
         );

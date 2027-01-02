@@ -1,5 +1,10 @@
 # Haven Offline Bluetooth-Mesh Location Relay — Research & Design Document
 
+> **Pin note (2026-12-30).** This is a dated record. Haven now pins MDK v0.24.0 and drives MDK's own
+> session runtime: what is true today is in `CLAUDE.md`, `haven-core/SECURITY.md` and
+> `docs/MDK_UPSTREAM_TRACKER.md`; names and line numbers below are those of the day each entry was
+> written.
+
 > Status: **RESEARCH / DESIGN ONLY — no implementation.** Audience: Haven's owner (security-conscious engineer) deciding whether and how to build this.
 > Scope: relay Haven's existing E2E-encrypted location updates device-to-device over Bluetooth Low Energy (BLE) when the internet is unavailable, concurrently with the Nostr transport.
 > Two dedicated web-research streams were conducted and are incorporated: a **BLE technology-landscape** review (candidate transports, iOS/Android background constraints, plugin reality) and a **prior-mesh-app security-lessons** review (Bridgefy ×2, FireChat, Briar, Berty, Meshtastic, goTenna, bitchat, plus the BLE-tracking / dedup-poisoning / RF-localization attack literature). Sections 4, 5, and 10 are grounded in those findings; primary sources are listed in §15. The remaining open items are **platform behaviors to confirm on real hardware** (iOS background overflow-area, Android `connectedDevice` FGS longevity, peripheral-plugin dual-role), not absent research.

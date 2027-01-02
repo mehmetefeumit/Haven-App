@@ -103,6 +103,17 @@ pub enum CircleError {
     #[error("MLS error")]
     Mls(String),
 
+    /// The manager did not open: another live session holds the account's
+    /// session store (Security Rule 14).
+    #[error("MLS error")]
+    SessionHeld,
+
+    /// The manager did not open: the circle store or the session store cannot
+    /// be read. What failed is not kept (Security Rule 15); the payload is
+    /// the fixed sentence of the store that refused.
+    #[error("{0}")]
+    StoreUnreadable(&'static str),
+
     /// Circle already exists.
     #[error("Circle already exists")]
     AlreadyExists(String),
@@ -204,9 +215,8 @@ pub enum CircleError {
     #[error("This invitation would replace a circle already on this device")]
     RejoinConfirmationRequired,
 
-    /// The commit is under a durable fanout: only the fanout driver may
-    /// confirm it or roll it back. Nothing was changed. Payload-free
-    /// (Security Rule 15).
+    /// The commit is under a durable fanout: only MDK's runtime confirms it
+    /// or rolls it back. Nothing was changed. Payload-free (Security Rule 15).
     #[error("Commit is resolved by its durable fanout only")]
     FanoutOwned,
 
@@ -223,6 +233,13 @@ pub enum CircleError {
     /// routes on the variant, and payload-free (Security Rule 15).
     #[error("The circle is held until what it has not yet read is cleared; try again shortly")]
     EngineHeld,
+
+    /// The invitation was not joined: a change of this device's own in its
+    /// copy of the circle awaits its relays. The invitation is kept, and
+    /// accepting it goes on once that change is resolved. Typed so the
+    /// caller routes on the variant, and payload-free (Security Rule 15).
+    #[error("MLS error")]
+    OwnChangeUnresolved,
 
     /// This device asked to leave the circle, and from that instant shares
     /// nothing with it, on any plane. Ends when the leave ends — the circle
@@ -260,11 +277,11 @@ pub enum CircleError {
     #[error("This circle shares a routing id with another circle on this device")]
     RoutingCollision,
 
-    /// The invite or the create was not made: a Welcome it carries is larger
-    /// than a relay takes ([`crate::relay::RELAY_EVENT_CAP`]), so the circle
-    /// has no room for everyone it would add. Undone before anything left the
-    /// device; nobody was added. Payload-free: the limit is a size, never a
-    /// count (Security Rule 15).
+    /// The change was not made: its commit is larger than MDK's floor for a
+    /// relay whose limit is unknown, or every relay refused it as too large,
+    /// so the circle has no room for everyone it would add. Undone; nobody
+    /// was added. Payload-free: the limit is a size, never a count (Security
+    /// Rule 15; tracker T-EVENT-SIZE-LIMITS).
     #[error("This circle cannot take everyone this change would add")]
     CircleFull,
 }
@@ -285,6 +302,8 @@ impl CircleError {
             Self::InvalidData(_) => "invalid-data",
             Self::InvalidRelayInput(rejection) => rejection.code(),
             Self::Mls(_) => "mls",
+            Self::SessionHeld => "session-held",
+            Self::StoreUnreadable(_) => "store-unreadable",
             Self::AlreadyExists(_) => "already-exists",
             Self::MembershipConflict(_) => "membership-conflict",
             Self::OrphanedCircleRemoved => "orphaned-circle-removed",
@@ -297,6 +316,7 @@ impl CircleError {
             Self::RejoinConfirmationRequired => "rejoin-confirmation-required",
             Self::FanoutOwned => "fanout-owned",
             Self::EngineHeld => "engine-held",
+            Self::OwnChangeUnresolved => "own-change-unresolved",
             Self::LeaveInProgress => "leave-in-progress",
             Self::SendBlockedByDeparture => "send-blocked-by-departure",
             Self::ForegroundOnly => "foreground-only",
@@ -338,6 +358,7 @@ impl CircleError {
     pub(crate) fn from_session(err: crate::nostr::NostrError) -> Self {
         match err {
             crate::nostr::NostrError::EngineHeld => Self::EngineHeld,
+            crate::nostr::NostrError::OwnChangeUnresolved => Self::OwnChangeUnresolved,
             crate::nostr::NostrError::LeaveInProgress => Self::LeaveInProgress,
             crate::nostr::NostrError::SendBlockedByDeparture => Self::SendBlockedByDeparture,
             other => Self::Mls(crate::nostr::mls::redact_hex_sequences(&other.to_string())),
@@ -480,6 +501,8 @@ mod tests {
             CircleError::ContactNotFound(String::new()).code(),
             CircleError::InvalidData(String::new()).code(),
             CircleError::Mls(String::new()).code(),
+            CircleError::SessionHeld.code(),
+            CircleError::StoreUnreadable("").code(),
             CircleError::AlreadyExists(String::new()).code(),
             CircleError::MembershipConflict(String::new()).code(),
             CircleError::OrphanedCircleRemoved.code(),
@@ -492,6 +515,7 @@ mod tests {
             CircleError::RejoinConfirmationRequired.code(),
             CircleError::FanoutOwned.code(),
             CircleError::EngineHeld.code(),
+            CircleError::OwnChangeUnresolved.code(),
             CircleError::LeaveInProgress.code(),
             CircleError::SendBlockedByDeparture.code(),
             CircleError::ForegroundOnly.code(),

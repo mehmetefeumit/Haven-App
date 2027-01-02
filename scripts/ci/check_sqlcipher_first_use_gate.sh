@@ -33,7 +33,7 @@
 #       `pub fn ensure(` and opens a connection, and `lib.rs` exports it.
 #   F3. The three production store openers are still seen, gated, so a rename
 #       cannot leave the scan passing over nothing:
-#         nostr/mls/manager.rs  open_session            session.sqlite (both handles)
+#         nostr/mls/open.rs     open_host               session.sqlite
 #         circle/storage.rs     new                     circles.db
 #         tiles/storage.rs      open_keyed_connection   tiles.db
 #
@@ -67,7 +67,7 @@ readonly SCAN_DIRS=(
 )
 readonly GATE_FILE="haven-core/src/sqlcipher_init.rs"
 readonly ANCHORS=(
-  "haven-core/src/nostr/mls/manager.rs:open_session"
+  "haven-core/src/nostr/mls/open.rs:open_host"
   "haven-core/src/circle/storage.rs:new"
   "haven-core/src/tiles/storage.rs:open_keyed_connection"
 )
@@ -214,10 +214,10 @@ self_test() {
     run_once(&INITIALISED, || rusqlite::Connection::open_in_memory().map(drop))
 }'
   lib_src='pub mod sqlcipher_init;'
-  session_src='fn open_session(p: PathBuf, k: Key) -> Result<Self> {
+  session_src='fn open_host(o: Opening<'\''_>) -> Result<SessionHost, OpenError> {
     crate::sqlcipher_init::ensure().map_err(|_| e())?;
     let store = SqliteAccountStorage::open_encrypted_with_options(&p, &k, o())?;
-    let session = AccountDeviceSession::open(config)?;
+    let runtime = AccountDeviceRuntime::open(config, transport)?;
 }'
   circle_src='pub fn new(path: &Path) -> Result<Self> {
     crate::sqlcipher_init::ensure()?;
@@ -238,7 +238,7 @@ self_test() {
       "${t}/haven-core/src/tiles" "${t}/haven-core/tests" "${t}/tooling/soak/src"
     printf '%s\n' "${gate_src}" >"${t}/${GATE_FILE}"
     printf '%s\n' "${lib_src}" >"${t}/haven-core/src/lib.rs"
-    printf '%s\n' "${session_src}" >"${t}/haven-core/src/nostr/mls/manager.rs"
+    printf '%s\n' "${session_src}" >"${t}/haven-core/src/nostr/mls/open.rs"
     printf '%s\n' "${circle_src}" >"${t}/haven-core/src/circle/storage.rs"
     printf '%s\n' "${tiles_src}" >"${t}/haven-core/src/tiles/storage.rs"
     if [[ "${content}" == "-" ]]; then

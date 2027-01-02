@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nostr::filter::MatchEventOptions;
-use nostr::{Event, EventId, Filter, SubscriptionId};
+use nostr::prelude::{Event, EventId, Filter, SubscriptionId};
 use serde_json::Value;
 
 use crate::nemesis::types::DropClass;
@@ -313,6 +313,23 @@ pub enum NegFrame {
     Refused,
 }
 
+/// What one endpoint carried: what an arm that faults that endpoint alone
+/// reads to prove the fault met the device's own sends.
+#[derive(Default)]
+struct EndpointLog {
+    /// `EVENT`s the client sent through it, with their kinds.
+    sent: HashMap<EventId, u16>,
+    /// Ids whose `OK … true` was written towards its client.
+    acked: HashSet<EventId>,
+    /// Ids whose `OK … false` was written towards its client.
+    refused: HashSet<EventId>,
+    /// Connections it dropped before their handshake under
+    /// `ColdFirstConnect`: armed is not fired, and this is the firing.
+    refused_connects: usize,
+    /// Connections it held unanswered under `Unanswering`.
+    unanswered_connects: usize,
+}
+
 /// The frames one relay plane carried, per direction.
 ///
 /// Cheap to clone: every clone reads and writes the same ledger, because the
@@ -346,6 +363,10 @@ struct Inner {
     /// Every distinct kind-445 handshake and gift wrap the client sent, with
     /// the endpoint it came through, first arrival first.
     carried: Vec<(Option<DeviceTag>, Event)>,
+    /// Every event the plane refused for its size, whole, with the endpoint
+    /// it came through: MDK keeps no record of a location every relay refused,
+    /// so what was refused is read where it was refused.
+    oversized: Vec<(Option<DeviceTag>, Event)>,
     /// Events this plane forged onto a subscription, in injection order.
     injected: Vec<EventId>,
     /// `REQ`s the client sent, per subscription. Counted where they ARRIVE,
@@ -380,15 +401,16 @@ struct Inner {
     /// down — one, as nothing else can bind that port — and how long it took.
     rebind_attempts: u32,
     rebind_wait: Duration,
-    /// Connections an endpoint dropped before their handshake under
-    /// `ColdFirstConnect`: armed is not fired, and this is the firing.
-    refused_connects: usize,
-    /// Connections an endpoint held unanswered under `Unanswering`.
-    unanswered_connects: usize,
+    /// What each endpoint carried.
+    endpoints: HashMap<EndpointId, EndpointLog>,
     /// `EOSE` frames kept from the client under `WithholdEose`.
     withheld_eose: usize,
     /// NIP-77 frames, per endpoint and kind.
     neg: HashMap<(Option<DeviceTag>, NegFrame), usize>,
+    /// Whether every endpoint keeps the relay's `NEG-MSG`s from the client, so
+    /// a session stands open until the client ends it.
+    #[cfg(test)]
+    neg_unanswered: bool,
     /// Reads a plane under `AuthGatedReads` refused, per endpoint: the gate's
     /// firing, which arming it is not.
     gated_refusals: HashMap<Option<DeviceTag>, usize>,
@@ -550,6 +572,19 @@ impl Ledger {
         self.with(|inner| inner.published.keys().copied().collect())
     }
 
+    /// Every event refused for its size at `device`'s endpoints, in order.
+    #[must_use]
+    pub fn oversized_from(&self, device: DeviceTag) -> Vec<Event> {
+        self.with(|inner| {
+            inner
+                .oversized
+                .iter()
+                .filter(|(from, _)| *from == Some(device))
+                .map(|(_, event)| event.clone())
+                .collect()
+        })
+    }
+
     /// Every distinct kind-445 handshake and gift wrap `device`'s OWN
     /// endpoint sent, first arrival first: the commits, proposals and
     /// Welcomes any of that device's drives sent, whichever drive it was.
@@ -669,13 +704,63 @@ impl Ledger {
     /// How many connections were dropped before their handshake.
     #[must_use]
     pub fn refused_connects(&self) -> usize {
-        self.with(|inner| inner.refused_connects)
+        self.with(|inner| inner.connects(|log| log.refused_connects))
     }
 
     /// How many connections were accepted and never answered.
     #[must_use]
     pub fn unanswered_connects(&self) -> usize {
-        self.with(|inner| inner.unanswered_connects)
+        self.with(|inner| inner.connects(|log| log.unanswered_connects))
+    }
+
+    /// How many connections `endpoint` accepted and never answered.
+    #[must_use]
+    pub fn unanswered_at(&self, endpoint: EndpointId) -> usize {
+        self.with(|inner| {
+            inner
+                .endpoints
+                .get(&endpoint)
+                .map_or(0, |log| log.unanswered_connects)
+        })
+    }
+
+    /// Whether the client sent `event_id` through `endpoint`.
+    #[must_use]
+    pub fn sent_at(&self, endpoint: EndpointId, event_id: &EventId) -> bool {
+        self.at(endpoint, |log| log.sent.contains_key(event_id))
+    }
+
+    /// Whether `endpoint` wrote `["OK", id, true, …]` towards its client.
+    #[must_use]
+    pub fn acked_at(&self, endpoint: EndpointId, event_id: &EventId) -> bool {
+        self.at(endpoint, |log| log.acked.contains(event_id))
+    }
+
+    /// Whether `endpoint` wrote `["OK", id, false, …]` towards its client.
+    #[must_use]
+    pub fn refused_at(&self, endpoint: EndpointId, event_id: &EventId) -> bool {
+        self.at(endpoint, |log| log.refused.contains(event_id))
+    }
+
+    /// Every event of one of `kinds` sent through `endpoint`, in id order.
+    #[must_use]
+    pub fn sent_of(&self, endpoint: EndpointId, kinds: &[u16]) -> Vec<EventId> {
+        self.with(|inner| {
+            let mut sent: Vec<EventId> = inner
+                .endpoints
+                .get(&endpoint)
+                .into_iter()
+                .flat_map(|log| &log.sent)
+                .filter(|(_, kind)| kinds.contains(kind))
+                .map(|(id, _)| *id)
+                .collect();
+            sent.sort_unstable();
+            sent
+        })
+    }
+
+    fn at(&self, endpoint: EndpointId, holds: impl FnOnce(&EndpointLog) -> bool) -> bool {
+        self.with(|inner| inner.endpoints.get(&endpoint).is_some_and(holds))
     }
 
     /// How many `EOSE` frames were kept from the client.
@@ -719,12 +804,33 @@ impl Ledger {
         self.with(|inner| *inner.neg.entry((device, frame)).or_default() += 1);
     }
 
-    pub(crate) fn note_ok(&self, event_id: EventId, status: bool, message: &str) {
+    /// Keeps every `NEG-MSG` the plane's relay sends from now on from the
+    /// client, on every endpoint, those still to be provisioned included.
+    #[cfg(test)]
+    pub(crate) fn leave_negentropy_unanswered(&self) {
+        self.with(|inner| inner.neg_unanswered = true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn negentropy_unanswered(&self) -> bool {
+        self.with(|inner| inner.neg_unanswered)
+    }
+
+    pub(crate) fn note_ok(
+        &self,
+        endpoint: EndpointId,
+        event_id: EventId,
+        status: bool,
+        message: &str,
+    ) {
         self.with(|inner| {
             inner.tag(event_id);
+            let log = inner.endpoints.entry(endpoint).or_default();
             if status {
+                log.acked.insert(event_id);
                 inner.acked.push(event_id);
             } else {
+                log.refused.insert(event_id);
                 inner.refusals.insert(event_id, message.to_owned());
             }
         });
@@ -833,11 +939,22 @@ impl Ledger {
         });
     }
 
-    pub(crate) fn note_published(&self, event_id: EventId) {
+    pub(crate) fn note_published(&self, endpoint: EndpointId, event_id: EventId, kind: u16) {
         self.with(|inner| {
             inner.tag(event_id);
             *inner.published.entry(event_id).or_default() += 1;
+            inner
+                .endpoints
+                .entry(endpoint)
+                .or_default()
+                .sent
+                .insert(event_id, kind);
         });
+    }
+
+    /// Keeps `event`, which `device`'s endpoint refused for its size.
+    pub(crate) fn note_oversized(&self, device: Option<DeviceTag>, event: &Event) {
+        self.with(|inner| inner.oversized.push((device, event.clone())));
     }
 
     /// Keeps `event`, published through `device`'s endpoint, when it is a
@@ -892,12 +1009,24 @@ impl Ledger {
         self.with(|inner| inner.faults.push(label));
     }
 
-    pub(crate) fn note_refused_connect(&self) {
-        self.with(|inner| inner.refused_connects += 1);
+    pub(crate) fn note_refused_connect(&self, endpoint: EndpointId) {
+        self.with(|inner| {
+            inner
+                .endpoints
+                .entry(endpoint)
+                .or_default()
+                .refused_connects += 1;
+        });
     }
 
-    pub(crate) fn note_unanswered_connect(&self) {
-        self.with(|inner| inner.unanswered_connects += 1);
+    pub(crate) fn note_unanswered_connect(&self, endpoint: EndpointId) {
+        self.with(|inner| {
+            inner
+                .endpoints
+                .entry(endpoint)
+                .or_default()
+                .unanswered_connects += 1;
+        });
     }
 
     pub(crate) fn note_withheld_eose(&self) {
@@ -913,6 +1042,10 @@ impl Ledger {
 }
 
 impl Inner {
+    fn connects(&self, of: impl Fn(&EndpointLog) -> usize) -> usize {
+        self.endpoints.values().map(of).sum()
+    }
+
     // Minted once and never moved: a handle that changed between two sightings
     // of the same event would make the determinism table meaningless.
     fn tag(&mut self, event_id: EventId) {
@@ -936,6 +1069,7 @@ impl fmt::Debug for Ledger {
                 .field("dropped", &sim_magnitude(inner.dropped.len()))
                 .field("published", &sim_magnitude(inner.published.len()))
                 .field("carried", &sim_magnitude(inner.carried.len()))
+                .field("oversized", &sim_magnitude(inner.oversized.len()))
                 .field("injected", &sim_magnitude(inner.injected.len()))
                 .field("reqs", &sim_magnitude(inner.reqs.len()))
                 .field("closed", &sim_magnitude(inner.closed.len()))
@@ -943,10 +1077,13 @@ impl fmt::Debug for Ledger {
                 .field("notices", &sim_magnitude(inner.notices.len()))
                 .field("eose", &sim_magnitude(inner.eose))
                 .field("faults", &sim_magnitude(inner.faults.len()))
-                .field("refused_connects", &sim_magnitude(inner.refused_connects))
+                .field(
+                    "refused_connects",
+                    &sim_magnitude(inner.connects(|log| log.refused_connects)),
+                )
                 .field(
                     "unanswered_connects",
-                    &sim_magnitude(inner.unanswered_connects),
+                    &sim_magnitude(inner.connects(|log| log.unanswered_connects)),
                 )
                 .field("withheld_eose", &sim_magnitude(inner.withheld_eose))
                 .field("neg", &sim_magnitude(inner.neg.values().sum()))
@@ -962,6 +1099,8 @@ impl fmt::Debug for Ledger {
 
 #[cfg(test)]
 mod tests {
+    use nostr::prelude::FinalizeEvent as _;
+
     use super::*;
 
     fn an_event_id(byte: u8) -> EventId {
@@ -971,8 +1110,13 @@ mod tests {
     #[test]
     fn an_ok_is_witnessed_only_when_it_carried_a_true_status() {
         let ledger = Ledger::new();
-        ledger.note_ok(an_event_id(1), true, "");
-        ledger.note_ok(an_event_id(2), false, "invalid: event too large");
+        ledger.note_ok(EndpointId::Canonical, an_event_id(1), true, "");
+        ledger.note_ok(
+            EndpointId::Canonical,
+            an_event_id(2),
+            false,
+            "invalid: event too large",
+        );
         assert!(ledger.witnessed_ok(&an_event_id(1)));
         assert!(
             !ledger.witnessed_ok(&an_event_id(2)),
@@ -984,8 +1128,13 @@ mod tests {
     #[test]
     fn a_refusal_is_recorded_verbatim_and_a_silence_is_not_a_refusal() {
         let ledger = Ledger::new();
-        ledger.note_ok(an_event_id(1), true, "");
-        ledger.note_ok(an_event_id(2), false, "invalid: event too large");
+        ledger.note_ok(EndpointId::Canonical, an_event_id(1), true, "");
+        ledger.note_ok(
+            EndpointId::Canonical,
+            an_event_id(2),
+            false,
+            "invalid: event too large",
+        );
         assert_eq!(
             ledger.refusal(&an_event_id(2)).as_deref(),
             Some("invalid: event too large"),
@@ -1007,20 +1156,25 @@ mod tests {
     #[test]
     fn an_injection_goes_to_every_subscription_that_asked_for_it_and_no_other() {
         let ledger = Ledger::new();
-        let event = nostr::EventBuilder::new(nostr::Kind::Custom(445), "x")
-            .tags(vec![
-                nostr::Tag::parse(["h", &hex::encode([7u8; 32])]).expect("a tag")
+        let event = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "x")
+            .tags(vec![nostr::prelude::Tag::parse([
+                "h",
+                &hex::encode([7u8; 32]),
             ])
-            .sign_with_keys(&nostr::Keys::generate())
+            .expect("a tag")])
+            .finalize(&nostr::prelude::Keys::generate())
             .expect("signs");
 
         let wanted = SubscriptionId::new("wants-445s");
         let other = SubscriptionId::new("wants-profiles");
         ledger.note_req(
             wanted.clone(),
-            vec![Filter::new().kind(nostr::Kind::Custom(445))],
+            vec![Filter::new().kind(nostr::prelude::Kind::Custom(445))],
         );
-        ledger.note_req(other, vec![Filter::new().kind(nostr::Kind::Metadata)]);
+        ledger.note_req(
+            other,
+            vec![Filter::new().kind(nostr::prelude::Kind::Metadata)],
+        );
 
         assert_eq!(
             ledger.subscriptions_matching(&event),
@@ -1029,7 +1183,10 @@ mod tests {
         );
 
         // A re-issued REQ replaces its own filters, as a relay's does.
-        ledger.note_req(wanted, vec![Filter::new().kind(nostr::Kind::Metadata)]);
+        ledger.note_req(
+            wanted,
+            vec![Filter::new().kind(nostr::prelude::Kind::Metadata)],
+        );
         assert!(
             ledger.subscriptions_matching(&event).is_empty(),
             "an injection nobody subscribed for is a fault that did not fire"
@@ -1039,7 +1196,7 @@ mod tests {
     #[test]
     fn delivery_and_publication_are_counted_per_direction() {
         let ledger = Ledger::new();
-        ledger.note_published(an_event_id(1));
+        ledger.note_published(EndpointId::Canonical, an_event_id(1), 445);
         ledger.note_delivered(None, an_event_id(1));
         ledger.note_delivered(None, an_event_id(1));
         assert_eq!(ledger.published(&an_event_id(1)), 1);
@@ -1107,6 +1264,34 @@ mod tests {
     }
 
     #[test]
+    fn what_was_sent_and_answered_is_told_apart_by_endpoint() {
+        let ledger = Ledger::new();
+        let own = EndpointId::Own(DeviceTag::new(1));
+        let alias = EndpointId::Alias(DeviceTag::new(1), 2);
+        ledger.note_published(own, an_event_id(1), 445);
+        ledger.note_published(own, an_event_id(2), 1059);
+        ledger.note_ok(own, an_event_id(1), true, "");
+        ledger.note_ok(own, an_event_id(2), false, "invalid: event too large");
+        ledger.note_refused_connect(own);
+        ledger.note_unanswered_connect(alias);
+
+        assert!(ledger.sent_at(own, &an_event_id(1)) && ledger.acked_at(own, &an_event_id(1)));
+        assert!(ledger.refused_at(own, &an_event_id(2)) && !ledger.acked_at(own, &an_event_id(2)));
+        assert!(
+            [alias, EndpointId::Canonical].into_iter().all(|other| {
+                !ledger.sent_at(other, &an_event_id(1)) && !ledger.acked_at(other, &an_event_id(1))
+            }),
+            "what one endpoint carried says nothing about another, its device's own included"
+        );
+        assert_eq!(ledger.sent_of(own, &[1059, 30443]), vec![an_event_id(2)]);
+        assert!(ledger.sent_of(alias, &[445]).is_empty());
+        assert_eq!(ledger.unanswered_at(own), 0);
+        assert_eq!(ledger.unanswered_at(alias), 1);
+        assert_eq!(ledger.refused_connects(), 1);
+        assert_eq!(ledger.unanswered_connects(), 1);
+    }
+
+    #[test]
     fn reqs_are_counted_per_subscription_and_in_total() {
         let ledger = Ledger::new();
         let one = SubscriptionId::new("one");
@@ -1122,7 +1307,7 @@ mod tests {
     #[test]
     fn a_handle_is_minted_once_per_event_in_observation_order() {
         let ledger = Ledger::new();
-        ledger.note_published(an_event_id(7));
+        ledger.note_published(EndpointId::Canonical, an_event_id(7), 445);
         ledger.note_delivered(None, an_event_id(8));
         ledger.note_delivered(Some(DeviceTag::new(1)), an_event_id(7));
         assert_eq!(ledger.tag_of(&an_event_id(7)), Some(EventTag::new(0)));
@@ -1206,7 +1391,7 @@ mod tests {
     fn clones_share_one_ledger() {
         let ledger = Ledger::new();
         let other = ledger.clone();
-        other.note_ok(an_event_id(4), true, "");
+        other.note_ok(EndpointId::Canonical, an_event_id(4), true, "");
         assert!(ledger.witnessed_ok(&an_event_id(4)));
     }
 
@@ -1216,21 +1401,22 @@ mod tests {
         let sender = DeviceTag::new(1);
         let other = DeviceTag::new(2);
         let handshake = an_injected_event();
-        let wrap = nostr::EventBuilder::new(nostr::Kind::GiftWrap, "x")
-            .sign_with_keys(&nostr::Keys::generate())
+        let wrap = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::GiftWrap, "x")
+            .finalize(&nostr::prelude::Keys::generate())
             .expect("signs");
-        let application = nostr::EventBuilder::new(nostr::Kind::Custom(445), "x")
+        let application = nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "x")
             .tags(vec![
-                nostr::Tag::parse(["h", &"cd".repeat(32)]).expect("a tag"),
-                nostr::Tag::expiration(nostr::Timestamp::from(1)),
+                nostr::prelude::Tag::parse(["h", &"cd".repeat(32)]).expect("a tag"),
+                nostr::prelude::Tag::expiration(nostr::prelude::Timestamp::from(1)),
             ])
-            .sign_with_keys(&nostr::Keys::generate())
+            .finalize(&nostr::prelude::Keys::generate())
             .expect("signs");
         ledger.note_carried(Some(sender), &handshake);
         ledger.note_carried(Some(sender), &handshake);
         ledger.note_carried(Some(sender), &application);
         ledger.note_carried(Some(sender), &wrap);
         ledger.note_carried(None, &an_injected_event());
+        ledger.note_oversized(Some(sender), &application);
 
         let kept: Vec<EventId> = ledger
             .carried_from(sender)
@@ -1243,7 +1429,7 @@ mod tests {
             "a re-send is kept once, and an application message is not kept"
         );
         assert!(
-            ledger.carried_from(other).is_empty(),
+            ledger.carried_from(other).is_empty() && ledger.oversized_from(other).is_empty(),
             "another device's endpoint carried nothing"
         );
     }
@@ -1251,20 +1437,20 @@ mod tests {
     /// A forged 445 under a key belonging to nobody, its `#h` a planted
     /// routing id.
     fn an_injected_event() -> Event {
-        nostr::EventBuilder::new(nostr::Kind::Custom(445), "x")
+        nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "x")
             .tags(vec![
-                nostr::Tag::parse(["h", &"cd".repeat(32)]).expect("a tag")
+                nostr::prelude::Tag::parse(["h", &"cd".repeat(32)]).expect("a tag")
             ])
-            .sign_with_keys(&nostr::Keys::generate())
+            .finalize(&nostr::prelude::Keys::generate())
             .expect("signs")
     }
 
     #[test]
     fn rendering_a_ledger_buckets_its_counts_and_names_nothing_it_carried() {
         let ledger = Ledger::new();
-        ledger.note_ok(an_event_id(1), true, "");
+        ledger.note_ok(EndpointId::Canonical, an_event_id(1), true, "");
         ledger.note_delivered(Some(DeviceTag::new(0)), an_event_id(1));
-        ledger.note_published(an_event_id(1));
+        ledger.note_published(EndpointId::Canonical, an_event_id(1), 445);
         ledger.note_req(SubscriptionId::new("needle-subscription"), Vec::new());
         ledger.note_closed(None, "rate-limited: needle-text".to_string());
         ledger.note_reversed(None, vec![an_event_id(1), an_event_id(5)]);
@@ -1272,7 +1458,12 @@ mod tests {
         // The two fields nothing else in this file plants into: a refusal's
         // message is relay-authored prose, and an injected id is the only event
         // id that reaches the ledger without a member having published it.
-        ledger.note_ok(an_event_id(2), false, "invalid: needle-refusal-prose");
+        ledger.note_ok(
+            EndpointId::Canonical,
+            an_event_id(2),
+            false,
+            "invalid: needle-refusal-prose",
+        );
         let injected = an_injected_event();
         ledger.note_injected(&injected);
         // The carried record holds whole events: the same one, its id, author

@@ -39,13 +39,14 @@ use std::time::Duration;
 
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::GroupId;
+use haven_core::relay::fanout::{LocationSeal, SealOutcome};
 use haven_core::relay::live_sync::LiveSyncEvent;
-use nostr::{Event, EventId};
+use nostr::prelude::{Event, EventId};
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio::sync::broadcast::Receiver;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::nemesis::types::{Fault, Op};
+use crate::nemesis::types::{ByteCap, Fault, Op};
 use crate::oracle::{bounds, Finding, ProbeToken, Recovery, Verdict};
 use crate::relay::Ledger;
 use crate::rig::{
@@ -112,15 +113,21 @@ impl ForcedRead {
             .map(|index| ProbeToken::mint(READ_ROUND, ordinal * FIXES_PER_READ + index))
             .collect();
         // Sealed before the reader pauses, so a read not made leaves it as it
-        // was; nothing leaves the peer until the store below.
+        // was. Sealing IS sending, so every relay refuses the peer meanwhile:
+        // no store holds a fix until the one below.
+        refusing(world, peer, true).await?;
         let deadline = Instant::now() + seal_bound;
         let mut sealed: Vec<Event> = Vec::with_capacity(fixes.len());
         for fix in &fixes {
             let left = deadline.saturating_duration_since(Instant::now());
             match sealed_unheld(world, peer, &group, &fix.as_location(), left).await? {
                 Some(event) => sealed.push(event),
-                None => return Ok(None),
+                None => break,
             }
+        }
+        refusing(world, peer, false).await?;
+        if sealed.len() != fixes.len() {
+            return Ok(None);
         }
         world.device_mut(reader)?.go_offline().await?;
         let plane = world
@@ -128,9 +135,9 @@ impl ForcedRead {
             .iter()
             .find(|plane| plane.tag() == relay)
             .ok_or(RigError::UnknownTarget)?;
-        // On the faulted relay alone, and stored rather than published: a
-        // publish would be a live event, which a reversing plane holds until
-        // some later `EOSE` and a doubling one repeats to every subscriber.
+        // On the faulted relay alone, and stored rather than sent there: a
+        // send would be a live event, which a reversing plane holds until some
+        // later `EOSE` and a doubling one repeats to every subscriber.
         if plane.store(&sealed).await? != sealed.len() {
             return Err(RigError::Core(Step::ApplyFault));
         }
@@ -234,16 +241,39 @@ pub fn fault_due(due: &[Op]) -> Option<(RelayTag, Fault)> {
     })
 }
 
-/// `location` sealed by `device` for `group` once nothing holds the circle's
-/// seals, or `None` if something still does at `bound`.
+/// Makes every location relay refuse what `peer` sends, or ends that.
+///
+/// A refused location is over: one attempt per relay and no second one, so
+/// nothing of it is left to arrive later. The end puts the peer's own endpoints
+/// right, the faulted relay's included: the fault is the reader's to meet.
+async fn refusing<T: TimelineSink, L: LogDrain>(
+    world: &mut ScenarioWorld<T, L>,
+    peer: DeviceTag,
+    refuse: bool,
+) -> Result<(), RigError> {
+    let fault = if refuse {
+        Fault::RefuseOversize {
+            max_bytes: ByteCap::new(0),
+        }
+    } else {
+        Fault::Heal
+    };
+    for plane in world.relays_mut() {
+        plane.apply_for(peer, fault).await?;
+    }
+    Ok(())
+}
+
+/// `location` sealed by `device` for `group`, and offered to its relays, once
+/// nothing holds the circle's seals; or `None` if something still does at
+/// `bound`.
 ///
 /// Ticks are counted, not slept through, so a read can land just as a pool
 /// reconnect re-issues the peer's REQ, whose stored replay holds every seal
 /// for the circle until it is taken in (Security Rule 10,
 /// `SendHeld::StoredInput`); the product's answer is to seal once the hold has
-/// ended, and the driver's send waits it out the same way. The test-only seal
-/// answers every deferral alike, so a deferral the waits do not end is tried
-/// again at the poll's pace until `bound`.
+/// ended, and the driver's send waits it out the same way. A deferral the waits
+/// do not end, and a refusal, are tried again at the poll's pace until `bound`.
 ///
 /// # Errors
 ///
@@ -264,12 +294,24 @@ pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
         if sender.entry_pass_ended(left()).await?
             && sender.unread_input_taken_in(group, left()).await?
         {
-            if let Ok((event, _, _)) = sender
-                .manager()?
-                .seal_location_for_test(group, location)
-                .await
+            let before: Vec<EventId> = refused(world, device)
+                .iter()
+                .map(|event| event.id)
+                .collect();
+            if let Ok(SealOutcome {
+                seal: LocationSeal::Sealed { event, .. },
+                ..
+            }) = world.offer_fix(device, group, location).await?
             {
-                return Ok(Some(event));
+                return event
+                    .map(|event| *event)
+                    .or_else(|| {
+                        refused(world, device)
+                            .into_iter()
+                            .find(|event| !before.contains(&event.id))
+                    })
+                    .map(Some)
+                    .ok_or(RigError::Core(Step::Publish));
             }
         }
         if left().is_zero() {
@@ -277,6 +319,19 @@ pub async fn sealed_unheld<T: TimelineSink, L: LogDrain>(
         }
         ticker.tick().await;
     }
+}
+
+/// What the location relays refused of `device`: MDK drops the record of a
+/// location every relay refused, and the event with it.
+fn refused<T: TimelineSink, L: LogDrain>(
+    world: &ScenarioWorld<T, L>,
+    device: DeviceTag,
+) -> Vec<Event> {
+    world
+        .relays()
+        .iter()
+        .flat_map(|plane| plane.ledger().oversized_from(device))
+        .collect()
 }
 
 /// Whether `ledger` shows `fault` met on `reader`'s own endpoint: a `CLOSED`

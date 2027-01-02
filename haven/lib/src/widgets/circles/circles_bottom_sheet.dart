@@ -16,6 +16,7 @@ import 'package:haven/l10n/app_localizations.dart';
 import 'package:haven/src/pages/circles/add_member_page.dart';
 import 'package:haven/src/pages/circles/create_circle_page.dart';
 import 'package:haven/src/providers/circle_attention_provider.dart';
+import 'package:haven/src/providers/circle_left_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/location_sharing_provider.dart';
@@ -1218,20 +1219,16 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
         throw CircleServiceException(l10n.leaveCircleIdentityUnavailable);
       }
       final circleService = ref.read(circleServiceProvider);
-      final locationSharing = ref.read(locationSharingServiceProvider);
+      final forgetLeft = ref.read(forgetLeftCirclesProvider);
       final sharingHealth = ref.read(sharingHealthProvider.notifier);
       final scheduler = ref.read(maintenanceSchedulerProvider.notifier);
-      // Read again after the dialog: the circle can have ended while it was
-      // open, and only a disbanded circle is left by deleting it here.
       final leaving = _liveCircle();
       final key = sharingCircleKey(leaving);
-      // A disbanded circle has no member to tell: only this device's copy
-      // goes, and the leave is over when that returns.
-      final delivery = leaving.isDisbanded
-          ? await circleService
-                .leaveDisbandedCircle(mlsGroupId: leaving.mlsGroupId)
-                .then((_) => LeaveDelivery.left)
-          : await circleService.leaveCircle(mlsGroupId: leaving.mlsGroupId);
+      // Whatever the circle has become since the dialog opened: the core
+      // decides how it is left, a disbanded one included.
+      final delivery = await circleService.leaveCircle(
+        mlsGroupId: leaving.mlsGroupId,
+      );
       switch (delivery) {
         case LeaveDelivery.notMade:
           throw const CircleServiceException('Failed to leave circle');
@@ -1248,30 +1245,22 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
         case LeaveDelivery.left:
           break;
       }
-      await locationSharing.removeCircle(
-        mlsGroupId: leaving.mlsGroupId,
-        nostrGroupId: leaving.nostrGroupId,
-      );
+      // Before the mounted check: a circle left from a sheet dismissed
+      // meanwhile is gone all the same.
+      await forgetLeft([
+        (mlsGroupId: leaving.mlsGroupId, nostrGroupId: leaving.nostrGroupId),
+      ]);
 
       if (!mounted) return;
-
-      // In memory only: the store forgot the selection with the circle's
-      // row, and "none" was never the user's choice.
-      ref.read(selectedCircleIdProvider.notifier).state = null;
-      ref.invalidate(circlesProvider);
 
       // Close the details sheet itself — the circle no longer exists — unless
       // clearing the selection already did.
       if (ModalRoute.of(context)?.isCurrent ?? false) sheetNavigator.pop();
-      messenger.showSnackBar(
-        SnackBar(content: Text(l10n.leaveCircleSuccess)),
-      );
+      messenger.showSnackBar(SnackBar(content: Text(l10n.leaveCircleSuccess)));
     } on Object catch (e) {
       debugPrint('[Leave] UI caught failure: ${e.runtimeType}');
       if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(content: Text(l10n.leaveCircleError)),
-      );
+      messenger.showSnackBar(SnackBar(content: Text(l10n.leaveCircleError)));
     } finally {
       if (mounted) {
         setState(() => _isLeaving = false);
@@ -1447,10 +1436,7 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
             ),
             const SizedBox(height: HavenSpacing.sm),
             if (circle.relays.isEmpty)
-              Text(
-                l10n.circleDetailsNoRelays,
-                style: theme.textTheme.bodySmall,
-              )
+              Text(l10n.circleDetailsNoRelays, style: theme.textTheme.bodySmall)
             else
               // Dense and flush on purpose, and load-bearing: these rows are
               // read-only, so their default 56 dp interactive height and the
@@ -1480,10 +1466,7 @@ class _CircleDetailsSheetState extends ConsumerState<_CircleDetailsSheet> {
                             ),
                           ),
                           if (i < circle.relays.length - 1)
-                            const Divider(
-                              height: 1,
-                              indent: HavenSpacing.base,
-                            ),
+                            const Divider(height: 1, indent: HavenSpacing.base),
                         ],
                       ),
                   ],

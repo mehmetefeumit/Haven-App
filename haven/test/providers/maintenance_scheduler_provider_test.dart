@@ -10,26 +10,43 @@ import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/providers/circles_provider.dart';
 import 'package:haven/src/providers/identity_provider.dart';
 import 'package:haven/src/providers/key_package_provider.dart';
-import 'package:haven/src/providers/live_sync_provider.dart'
-    show liveSyncEnabled;
 import 'package:haven/src/providers/location_provider.dart';
 import 'package:haven/src/providers/maintenance_scheduler_provider.dart';
 import 'package:haven/src/providers/own_reachability_provider.dart';
 import 'package:haven/src/providers/service_providers.dart';
+import 'package:haven/src/providers/sharing_health_provider.dart'
+    show repairSelectedCircleEpoch;
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_location_manager.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart'
-    show LocationEventKind, LocationEventResult, ReinviteDelivery;
+    show
+        EpochRepairResult,
+        EpochRepairScheduled,
+        EpochRepairSkipped,
+        LocationEventKind,
+        LocationEventResult;
+import 'package:haven/src/services/clock_skew_detector.dart' show ClockedSend;
 import 'package:haven/src/services/identity_service.dart';
 import 'package:haven/src/services/leaver_backstop.dart';
 import 'package:haven/src/services/maintenance_service.dart';
+import 'package:haven/src/services/nostr_relay_service.dart'
+    show classifyKeyPackageMaintenance;
+import 'package:haven/src/services/pending_leave_service.dart'
+    show kPendingLeaveKey;
 import 'package:haven/src/services/relay_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../helpers/log_capture.dart';
 import '../mocks/background_task_fakes.dart' show FakeLocationSharingService;
 import '../mocks/mock_circle_service.dart';
 import '../mocks/mock_profile_service.dart';
 import '../mocks/mock_relay_service.dart';
+
+final _permitted = BackgroundSendsFfi(permitted: true, epoch: BigInt.from(5));
+
+/// A burst's read of what it may send.
+Future<BackgroundSendsFfi?> _burstSends() async => _permitted;
 
 /// A fake circle-manager FFI handle (never actually invoked).
 class _FakeCircleManager implements CircleManagerFfi {
@@ -41,18 +58,21 @@ class _FakeCircleManager implements CircleManagerFfi {
 /// A [MaintenanceService] whose task methods are recorded + controllable, so
 /// the scheduler can be driven deterministically without the FFI bridge.
 ///
-/// NOTE: this override bypasses `MaintenanceService._withSecret` entirely, so
-/// the secret-scrub logic is NOT exercised here — that is covered by
+/// NOTE: this override bypasses the relay-list task's secret entirely, so the
+/// scrub logic is NOT exercised here — that is covered by
 /// `maintenance_service_test.dart`. These tests prove scheduling behavior only.
 class _FakeMaintenanceService extends MaintenanceService {
   _FakeMaintenanceService()
-      : super(
-          relayService: MockRelayService(),
-          circleManagerFactory: () async => _FakeCircleManager(),
-          identitySecretBytes: () async => const <int>[],
-        );
+    : super(
+        relayService: MockRelayService(),
+        circleManagerFactory: () async => _FakeCircleManager(),
+        identitySecretBytes: () async => const <int>[],
+      );
 
   int kpCalls = 0;
+
+  /// The foreground claim each KeyPackage tick carried, in call order.
+  final List<bool> kpClaims = [];
   int relayListCalls = 0;
   int healthCalls = 0;
 
@@ -87,14 +107,20 @@ class _FakeMaintenanceService extends MaintenanceService {
     respondersProbed: 1,
   );
 
+  /// What the Nth KeyPackage call reports in place of [kpOutcome], if any.
+  KeyPackageMaintenanceOutcome? Function(int callIndex)? kpAnswerFor;
+
   @override
-  Future<KeyPackageMaintenanceOutcome> maintainKeyPackage() async {
+  Future<KeyPackageMaintenanceOutcome> maintainKeyPackage({
+    required bool foreground,
+  }) async {
+    kpClaims.add(foreground);
     final callIndex = kpCalls;
     kpCalls++;
     if (throwOnKp) throw StateError('kp boom');
     final gate = kpGateFor?.call(callIndex) ?? kpGate;
     if (gate != null) await _gated(gate);
-    return kpOutcome;
+    return kpAnswerFor?.call(callIndex) ?? kpOutcome;
   }
 
   /// What the relay-list task reports. Defaults to both lists confirmed on
@@ -104,12 +130,18 @@ class _FakeMaintenanceService extends MaintenanceService {
   /// The foreground claim each relay-list tick carried, in call order.
   final List<bool> relayListClaims = [];
 
+  /// What the background read each relay-list tick was handed answered;
+  /// `null` for one handed none (the timer's) and for a refused read.
+  final List<BackgroundSendsFfi?> relayListSends = [];
+
   @override
   Future<RelayListMaintenanceResult> maintainRelayList({
-    required bool foreground,
+    required bool Function() inFront,
+    BackgroundSendsRead? background,
   }) async {
     relayListCalls++;
-    relayListClaims.add(foreground);
+    relayListClaims.add(inFront());
+    relayListSends.add(await background?.call());
     if (relayListGate != null) await _gated(relayListGate!);
     return relayListOutcome;
   }
@@ -131,32 +163,29 @@ class _FakeMaintenanceService extends MaintenanceService {
     return const SubscriptionHealthResult.empty();
   }
 
-  /// The foreground word each re-invite request carried, in call order.
-  final List<bool> reinviteClaims = [];
+  /// The foreground word each drive of the stored records carried.
+  final List<bool> driveClaims = [];
 
-  /// When set, the re-invites answer only once it completes.
-  Completer<void>? reinviteGate;
+  /// When set, a drive answers only once it completes.
+  Completer<void>? driveGate;
 
-  @override
-  Future<List<ReinviteDelivery>> reinviteOwed({
-    required bool foreground,
-  }) async {
-    reinviteClaims.add(foreground);
-    await reinviteGate?.future;
-    return const [];
-  }
-
-  /// The foreground word each stored-record drive carried, in call order.
-  final List<bool> resumeClaims = [];
+  /// What a drive made in front answers.
+  OwedDrive drive = const OwedDrive();
 
   @override
-  Future<void> resumeDrive({required bool foreground}) async {
-    resumeClaims.add(foreground);
+  Future<OwedDrive?> driveOwed({required bool Function() inFront}) async {
+    final foreground = inFront();
+    driveClaims.add(foreground);
+    await driveGate?.future;
+    return foreground ? drive : null;
   }
 
   /// What each leave carry-on's lifecycle read said as it began, in call
   /// order; `null` for a carry-on handed none (a burst's).
   final List<bool?> leaveReads = [];
+
+  /// What the background read each burst's carry-on was handed answered.
+  final List<BackgroundSendsFfi?> leaveSends = [];
 
   /// The `nostr_group_id`s each leave carry-on answers as left.
   List<LeftCircle> leftByCarryOn = const [];
@@ -176,9 +205,11 @@ class _FakeMaintenanceService extends MaintenanceService {
   @override
   Future<LeaveCarryOn> carryOnLeaves({
     bool Function()? inFront,
+    BackgroundSendsRead? background,
     bool pastWaits = false,
   }) async {
     leaveReads.add(inFront?.call());
+    if (background != null) leaveSends.add(await background());
     pastWaitsAsks.add(pastWaits);
     await carryOnGate?.future;
     final boom = carryOnThrows;
@@ -208,6 +239,7 @@ class _FakeMaintenanceService extends MaintenanceService {
 class _FixedBackgroundSharingNotifier extends BackgroundSharingNotifier {
   _FixedBackgroundSharingNotifier({required bool enabled})
     : super(
+        endBackgroundSends: () {},
         ensurePermissions: () async => const EnsurePermissionsGranted(),
         isAndroid: false,
         isIOS: false,
@@ -235,8 +267,7 @@ class _ThrowingHealthService extends _FakeMaintenanceService {
 
 /// Identity used by the profile anti-entropy tick's roster union.
 final _testIdentity = Identity(
-  pubkeyHex:
-      'dddd1234dddd1234dddd1234dddd1234dddd1234dddd1234dddd1234dddd1234',
+  pubkeyHex: 'dddd1234dddd1234dddd1234dddd1234dddd1234dddd1234dddd1234dddd1234',
   npub: 'npub1test',
   createdAt: DateTime(2024),
 );
@@ -351,9 +382,9 @@ RelayListMaintenanceResult _bothLists(RelayListCategoryResult c) =>
 /// Matches a duration inside the scheduler's documented ±25 % jitter envelope
 /// around [nominal], allowing one sampling step of slack on each side.
 Matcher _withinJitterOf(Duration nominal) => allOf(
-      greaterThanOrEqualTo(nominal * 0.75 - _tickSamplingStep),
-      lessThanOrEqualTo(nominal * 1.25 + _tickSamplingStep),
-    );
+  greaterThanOrEqualTo(nominal * 0.75 - _tickSamplingStep),
+  lessThanOrEqualTo(nominal * 1.25 + _tickSamplingStep),
+);
 
 void main() {
   group('MaintenanceScheduler — fire-on-start', () {
@@ -442,9 +473,8 @@ void main() {
         // state is process-wide, so a leaked `paused` would silently disarm
         // every later test in this file.
         addTearDown(
-          () => binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
         );
         final fake = _FakeMaintenanceService();
         final container = _containerWith(fake);
@@ -467,7 +497,8 @@ void main() {
         expect(
           notifier.foregroundGatedTimersArmedForTest,
           isFalse,
-          reason: 'the pause must cancel the armed timers, not merely decline '
+          reason:
+              'the pause must cancel the armed timers, not merely decline '
               'to re-arm them after they fire',
         );
 
@@ -491,9 +522,8 @@ void main() {
       fakeAsync((async) {
         final binding = TestWidgetsFlutterBinding.ensureInitialized();
         addTearDown(
-          () => binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
         );
         final fake = _FakeMaintenanceService();
         final container = _containerWith(fake);
@@ -506,7 +536,8 @@ void main() {
         expect(
           notifier.foregroundGatedTimersArmedForTest,
           isFalse,
-          reason: 'a tick that settles while backgrounded must leave its timer '
+          reason:
+              'a tick that settles while backgrounded must leave its timer '
               'unarmed — nothing else stops the 10/15/30 min relay probes',
         );
 
@@ -544,9 +575,8 @@ void main() {
       fakeAsync((async) {
         final binding = TestWidgetsFlutterBinding.ensureInitialized();
         addTearDown(
-          () => binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
         );
         final fake = _FakeMaintenanceService();
         final container = _containerWith(
@@ -566,7 +596,8 @@ void main() {
         expect(
           notifier.healthArmedForTest,
           isFalse,
-          reason: 'the pause must cancel the health timer on THIS branch too — '
+          reason:
+              'the pause must cancel the health timer on THIS branch too — '
               'it is the one timer that used to survive it',
         );
 
@@ -578,7 +609,8 @@ void main() {
         expect(
           fake.healthCalls,
           0,
-          reason: 'two hours of being away must cost no health tick at all: '
+          reason:
+              'two hours of being away must cost no health tick at all: '
               'the burst is the repair, and it runs every 72-168 s',
         );
         expect(fake.kpCalls, 0);
@@ -596,9 +628,8 @@ void main() {
       fakeAsync((async) {
         final binding = TestWidgetsFlutterBinding.ensureInitialized();
         addTearDown(
-          () => binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
         );
         final fake = _FakeMaintenanceService();
         final container = _containerWith(
@@ -627,7 +658,8 @@ void main() {
         expect(
           fake.healthCalls,
           greaterThanOrEqualTo(1),
-          reason: 'the repair must be running again once there is something '
+          reason:
+              'the repair must be running again once there is something '
               'to repair — a foreground session holds standing REQs',
         );
 
@@ -635,8 +667,7 @@ void main() {
       });
     });
 
-    test('a health timer that outlives the pause handler contacts nothing',
-        () {
+    test('a health timer that outlives the pause handler contacts nothing', () {
       // The gate cannot rest on `suspendForBackground` alone: that is a call
       // `MapShell` makes, and a timer armed in the foreground fires whenever
       // it fires — including after the OS pause and before the pause handler
@@ -646,9 +677,8 @@ void main() {
       fakeAsync((async) {
         final binding = TestWidgetsFlutterBinding.ensureInitialized();
         addTearDown(
-          () => binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
         );
         final fake = _FakeMaintenanceService();
         final container = _containerWith(
@@ -672,7 +702,8 @@ void main() {
         expect(
           fake.healthCalls,
           0,
-          reason: 'a tick that fires while the app is away must not reach the '
+          reason:
+              'a tick that fires while the app is away must not reach the '
               'engine, whatever armed it',
         );
         expect(
@@ -700,9 +731,8 @@ void main() {
       fakeAsync((async) {
         final binding = TestWidgetsFlutterBinding.ensureInitialized();
         addTearDown(
-          () => binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
         );
         final fake = _FakeMaintenanceService();
         final container = _containerWith(fake, isIOS: true);
@@ -716,19 +746,22 @@ void main() {
         expect(
           fake.healthCalls,
           0,
-          reason: 'anti-vacuity: the stale-false pause must really have left '
+          reason:
+              'anti-vacuity: the stale-false pause must really have left '
               'nothing armed',
         );
 
         // The persisted consent resolves true, and the watcher calls in.
         (container.read(backgroundSharingProvider.notifier)
-                as _FixedBackgroundSharingNotifier)
-            .persistedConsent = true;
+                    as _FixedBackgroundSharingNotifier)
+                .persistedConsent =
+            true;
         notifier.rearmHealthForBackgroundReceive();
         expect(
           notifier.healthArmedForTest,
           isFalse,
-          reason: 'the consent edge must not arm a background health timer: '
+          reason:
+              'the consent edge must not arm a background health timer: '
               'the burst it switches on is the repair',
         );
 
@@ -876,8 +909,7 @@ void main() {
       final binding = TestWidgetsFlutterBinding.ensureInitialized();
 
       tearDown(
-        () =>
-            binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+        () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
       );
 
       Future<_FakeMaintenanceService> tickIn(AppLifecycleState? state) async {
@@ -914,30 +946,22 @@ void main() {
       test('a relay-list tick claims the foreground only when '
           'resumed', () async {
         expect(await relayListTickIn(AppLifecycleState.resumed), [true]);
-        expect(
-          await relayListTickIn(AppLifecycleState.paused),
-          [false],
-          reason: 'a timer that fires after the pause is no foreground',
-        );
-        expect(
-          await relayListTickIn(null),
-          [false],
-          reason: 'an unset lifecycle is no claim',
-        );
+        expect(await relayListTickIn(AppLifecycleState.paused), [
+          false,
+        ], reason: 'a timer that fires after the pause is no foreground');
+        expect(await relayListTickIn(null), [
+          false,
+        ], reason: 'an unset lifecycle is no claim');
       });
 
       test('the owed re-invites are asked for on the tick, with the strict '
           'claim', () async {
-        expect((await tickIn(AppLifecycleState.resumed)).reinviteClaims, [
-          true,
-        ]);
+        expect((await tickIn(AppLifecycleState.resumed)).driveClaims, [true]);
+        expect((await tickIn(null)).driveClaims, [
+          false,
+        ], reason: 'an unset lifecycle is no claim: the driver asks nothing');
         expect(
-          (await tickIn(null)).reinviteClaims,
-          [false],
-          reason: 'an unset lifecycle is no claim: the driver asks nothing',
-        );
-        expect(
-          (await tickIn(AppLifecycleState.paused)).reinviteClaims,
+          (await tickIn(AppLifecycleState.paused)).driveClaims,
           isEmpty,
           reason: 'a backgrounded app asked for re-invites',
         );
@@ -964,7 +988,7 @@ void main() {
         fake.healthGate!.complete();
         await tick;
 
-        expect(fake.reinviteClaims, isEmpty);
+        expect(fake.driveClaims, isEmpty);
       });
 
       test('a tick a logout superseded during its re-invites drives no '
@@ -972,39 +996,38 @@ void main() {
         binding
           ..resetInternalState()
           ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        final fake = _FakeMaintenanceService()
-          ..reinviteGate = Completer<void>();
+        final fake = _FakeMaintenanceService()..driveGate = Completer<void>();
         final container = _containerWith(fake);
         addTearDown(container.dispose);
         final tick = container
             .read(maintenanceSchedulerProvider.notifier)
             .triggerHealthTickForTest();
         await pumpEventQueue();
-        expect(fake.reinviteClaims, [true], reason: 'premise: inside them');
+        expect(fake.driveClaims, [true], reason: 'premise: inside them');
 
         container
           ..invalidate(maintenanceSchedulerProvider)
           ..read(maintenanceSchedulerProvider.notifier);
-        fake.reinviteGate!.complete();
+        fake.driveGate!.complete();
         await tick;
 
-        expect(fake.resumeClaims, isEmpty);
         expect(
           fake.leaveReads,
           isEmpty,
-          reason: "the deleted identity's tick carried the next one's leaves "
+          reason:
+              "the deleted identity's tick carried the next one's leaves "
               'on',
         );
       });
 
-      test('with no live plane the tick drives the stored records, with the '
-          'strict claim; with one it leaves them to it', () async {
+      test('the tick drives the stored records once, in the drive that makes '
+          'the re-invites, with the strict claim', () async {
         final fake = await tickIn(AppLifecycleState.resumed);
-        expect(fake.resumeClaims, liveSyncEnabled ? isEmpty : [true]);
+        expect(fake.driveClaims, [true]);
       });
 
-      test('with no live plane the roster is read again after the drive, so '
-          'a removal it made reaches the location read', () async {
+      test('the circles are read again after the drive, so a removal it made '
+          'or a leave it ended reaches the location read', () async {
         binding
           ..resetInternalState()
           ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -1026,18 +1049,16 @@ void main() {
 
         expect(
           circles.methodCalls.where((c) => c == 'getVisibleCircles').length,
-          liveSyncEnabled ? reads : reads + 1,
+          reads + 1,
         );
       });
 
       test('every leave is carried on at the tick, the lifecycle read per '
           'circle', () async {
         expect((await tickIn(AppLifecycleState.resumed)).leaveReads, [true]);
-        expect(
-          (await tickIn(null)).leaveReads,
-          [false],
-          reason: 'an unset lifecycle is no claim',
-        );
+        expect((await tickIn(null)).leaveReads, [
+          false,
+        ], reason: 'an unset lifecycle is no claim');
       });
 
       test('a circle a leave ended for is forgotten, and its selection '
@@ -1050,6 +1071,35 @@ void main() {
           ..leftByCarryOn = const [
             (mlsGroupId: [7, 7, 7], nostrGroupId: [8, 8, 8]),
           ];
+        final container = _containerWith(fake, sharing: sharing);
+        addTearDown(container.dispose);
+        container.read(selectedCircleIdProvider.notifier).state = const [
+          7,
+          7,
+          7,
+        ];
+
+        await container
+            .read(maintenanceSchedulerProvider.notifier)
+            .triggerHealthTickForTest();
+
+        expect(sharing.removed, const [
+          [7, 7, 7],
+        ]);
+        expect(container.read(selectedCircleIdProvider), isNull);
+      });
+
+      test('a circle the drive ended the leave of is forgotten too', () async {
+        binding
+          ..resetInternalState()
+          ..handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        final sharing = FakeLocationSharingService();
+        final fake = _FakeMaintenanceService()
+          ..drive = const OwedDrive(
+            left: [
+              (mlsGroupId: [7, 7, 7], nostrGroupId: [8, 8, 8]),
+            ],
+          );
         final container = _containerWith(fake, sharing: sharing);
         addTearDown(container.dispose);
         container.read(selectedCircleIdProvider.notifier).state = const [
@@ -1131,7 +1181,8 @@ void main() {
         expect(
           fake.healthClaims,
           [false],
-          reason: 'an unset lifecycle handed to the engine as a foreground '
+          reason:
+              'an unset lifecycle handed to the engine as a foreground '
               'claim is how a background-launched process would be allowed '
               'to record and drive commits',
         );
@@ -1171,10 +1222,9 @@ void main() {
 
   group('MaintenanceScheduler — profile anti-entropy', () {
     /// Counts batched profile refreshes reaching the service.
-    int refreshes(MockProfileService svc) =>
-        svc.methodCalls
-            .where((c) => c.method == 'refreshMemberProfiles')
-            .length;
+    int refreshes(MockProfileService svc) => svc.methodCalls
+        .where((c) => c.method == 'refreshMemberProfiles')
+        .length;
 
     test('does not fire before its initial settle delay', () {
       fakeAsync((async) {
@@ -1346,7 +1396,8 @@ void main() {
     });
 
     test('a throwing tick does not kill its loop', () async {
-      final svc = MockProfileService()..shouldThrowOnRefreshMemberProfiles = true;
+      final svc = MockProfileService()
+        ..shouldThrowOnRefreshMemberProfiles = true;
       final container = _containerWith(
         _FakeMaintenanceService(),
         profileService: svc,
@@ -1423,6 +1474,348 @@ void main() {
   // These assert the effect — when the next tick actually fires — not that
   // some method was called on a double.
   // -------------------------------------------------------------------------
+  group('MaintenanceScheduler — a KeyPackage tick away from the user', () {
+    final binding = TestWidgetsFlutterBinding.ensureInitialized();
+
+    setUp(
+      () => binding
+        ..resetInternalState()
+        ..handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+    );
+    tearDown(
+      () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+    );
+
+    test('stays due, and the return to the foreground runs it at once', () {
+      fakeAsync((async) {
+        final start = DateTime.utc(2026);
+        final fake = _FakeMaintenanceService();
+        final container = _containerWith(
+          fake,
+          clock: () => start.add(async.elapsed),
+        );
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+        _timeToNextKpTick(async, fake);
+
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        notifier.suspendForBackground();
+        async.elapse(const Duration(hours: 1));
+        expect(fake.kpCalls, 1, reason: 'premise: none ran away from the user');
+
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        notifier.rearmForForeground();
+        async
+          ..elapse(Duration.zero)
+          ..flushMicrotasks();
+        expect(fake.kpCalls, 2);
+        expect(fake.kpClaims.last, isTrue);
+        container.dispose();
+      });
+    });
+
+    test('one not yet due keeps its time across a pause', () {
+      fakeAsync((async) {
+        final start = DateTime.utc(2026);
+        final fake = _FakeMaintenanceService();
+        final container = _containerWith(
+          fake,
+          clock: () => start.add(async.elapsed),
+        );
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+        _timeToNextKpTick(async, fake);
+        notifier
+          ..suspendForBackground()
+          ..rearmForForeground();
+        async.elapse(Duration.zero);
+        expect(fake.kpCalls, 1, reason: 'a glance away is no probe');
+        expect(
+          _timeToNextKpTick(async, fake),
+          _withinJitterOf(keyPackageMaintenanceInterval),
+        );
+        container.dispose();
+      });
+    });
+
+    test('is no verdict: reachability, the failure streak and the due time '
+        'are as they were', () {
+      fakeAsync((async) {
+        final start = DateTime.utc(2026);
+        final fake = _FakeMaintenanceService()
+          ..kpOutcome = const KeyPackageMaintenanceFailed(
+            KeyPackageFailureKind.publishNotAcked,
+          );
+        final container = _containerWith(
+          fake,
+          clock: () => start.add(async.elapsed),
+        );
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+        _timeToNextKpTick(async, fake);
+        final before = container.read(ownReachabilityProvider).keyPackage;
+        expect(before, isA<KeyPackageMaintenanceFailed>(), reason: 'premise');
+
+        fake.kpOutcome = const KeyPackageMaintenanceAwaitingForeground();
+        _timeToNextKpTick(async, fake);
+        expect(
+          container.read(ownReachabilityProvider).keyPackage,
+          same(before),
+        );
+
+        // Still due: the return runs it now, and the ladder goes on from the
+        // second rung, neither reset nor climbed.
+        fake.kpOutcome = const KeyPackageMaintenanceFailed(
+          KeyPackageFailureKind.publishNotAcked,
+        );
+        final calls = fake.kpCalls;
+        notifier.rearmForForeground();
+        async
+          ..elapse(Duration.zero)
+          ..flushMicrotasks();
+        expect(fake.kpCalls, calls + 1);
+        expect(
+          _timeToNextKpTick(async, fake),
+          _withinJitterOf(reachabilityRetryPromptDelay * 2),
+        );
+        container.dispose();
+      });
+    });
+  });
+
+  test(
+    'a KeyPackage tick begun away from the user that answers after their '
+    'return is made again at once, and one that answers before it is not',
+    () {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      void lifecycle(AppLifecycleState state) =>
+          binding.handleAppLifecycleStateChanged(state);
+      addTearDown(() => lifecycle(AppLifecycleState.resumed));
+
+      for (final returned in [true, false]) {
+        fakeAsync((async) {
+          final start = DateTime.utc(2026);
+          final gate = Completer<void>();
+          final fake = _FakeMaintenanceService()
+            ..kpGateFor = ((call) => call == 1 ? gate : null);
+          final container = _containerWith(
+            fake,
+            clock: () => start.add(async.elapsed),
+          );
+          final notifier = container.read(
+            maintenanceSchedulerProvider.notifier,
+          );
+          lifecycle(AppLifecycleState.resumed);
+          _timeToNextKpTick(async, fake);
+
+          lifecycle(AppLifecycleState.inactive);
+          fake.kpAnswerFor = (call) => call == 1
+              ? const KeyPackageMaintenanceAwaitingForeground()
+              : null;
+          _timeToNextKpTick(async, fake);
+          expect(fake.kpClaims.last, isFalse, reason: 'premise');
+          if (returned) {
+            lifecycle(AppLifecycleState.resumed);
+            // Skipped: the one begun away is still in flight.
+            notifier.rearmForForeground();
+            async.elapse(Duration.zero);
+            expect(fake.kpCalls, 2, reason: 'premise');
+          }
+
+          gate.complete();
+          async
+            ..flushMicrotasks()
+            ..elapse(Duration.zero);
+          expect(fake.kpClaims.skip(2), [if (returned) true]);
+          container.dispose();
+        });
+      }
+    },
+  );
+
+  group("MaintenanceScheduler — the wake for MDK's scheduled work", () {
+    final binding = TestWidgetsFlutterBinding.ensureInitialized();
+
+    setUp(
+      () => binding
+        ..resetInternalState()
+        ..handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+    );
+    tearDown(
+      () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+    );
+
+    /// Runs one health tick whose drive answered [after], then [body].
+    void driven(
+      Duration? after,
+      void Function(
+        FakeAsync async,
+        _FakeMaintenanceService fake,
+        MaintenanceSchedulerNotifier notifier,
+      )
+      body,
+    ) {
+      fakeAsync((async) {
+        final start = DateTime.utc(2026);
+        final fake = _FakeMaintenanceService()
+          ..drive = OwedDrive(maintenanceAfter: after);
+        final container = _containerWith(
+          fake,
+          clock: () => start.add(async.elapsed),
+        );
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+        unawaited(notifier.triggerHealthTickForTest());
+        async.flushMicrotasks();
+        expect(fake.driveClaims, [true], reason: 'premise: one drive');
+        // The next answer schedules nothing, so one wake is one drive.
+        fake.drive = const OwedDrive();
+        body(async, fake, notifier);
+        container.dispose();
+      });
+    }
+
+    test('drives again when the work is due', () {
+      driven(const Duration(minutes: 5), (async, fake, _) {
+        async.elapse(const Duration(minutes: 5) - _tickSamplingStep);
+        expect(fake.driveClaims, hasLength(1));
+        async.elapse(_tickSamplingStep);
+        expect(fake.driveClaims, [true, true]);
+      });
+    });
+
+    test('work due already waits out the 60 s floor, and is made', () {
+      driven(Duration.zero, (async, fake, _) {
+        async.elapse(maintenanceWakeFloor - _tickSamplingStep);
+        expect(fake.driveClaims, hasLength(1));
+        async.elapse(_tickSamplingStep);
+        expect(fake.driveClaims, hasLength(2));
+        expect(maintenanceWakeFloor, const Duration(seconds: 60));
+      });
+    });
+
+    test('nothing scheduled arms nothing', () {
+      driven(null, (async, fake, _) {
+        // Shorter than the soonest health tick, which drives by itself.
+        async.elapse(const Duration(minutes: 11));
+        expect(fake.driveClaims, hasLength(1));
+      });
+    });
+
+    test('a pause takes it away; the return makes what came due meanwhile, '
+        'at once', () {
+      driven(const Duration(minutes: 5), (async, fake, notifier) {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        notifier.suspendForBackground();
+        async.elapse(const Duration(hours: 1));
+        expect(
+          fake.driveClaims,
+          hasLength(1),
+          reason: 'none away from the user',
+        );
+
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        notifier.rearmForForeground();
+        async
+          ..elapse(Duration.zero)
+          ..flushMicrotasks();
+        expect(fake.driveClaims, [true, true]);
+      });
+    });
+
+    /// Schedules a repair as the banner's press does, then runs [body].
+    void repaired(
+      void Function(
+        FakeAsync async,
+        _FakeMaintenanceService fake,
+        MaintenanceSchedulerNotifier notifier,
+      )
+      body, {
+      EpochRepairResult result = const EpochRepairScheduled(),
+      Duration? armedFor,
+    }) {
+      fakeAsync((async) {
+        final start = DateTime.utc(2026);
+        final circle = TestCircleFactory.createCircle();
+        final fake = _FakeMaintenanceService()
+          ..drive = OwedDrive(maintenanceAfter: armedFor);
+        final container = _containerWith(
+          fake,
+          clock: () => start.add(async.elapsed),
+          circleService: MockCircleService(circles: [circle])
+            ..repairCircleEpochResult = result,
+          extra: [selectedCircleProvider.overrideWithValue(circle)],
+        )..listen(identityProvider, (_, _) {});
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+        async.flushMicrotasks();
+        if (armedFor != null) {
+          unawaited(notifier.triggerHealthTickForTest());
+          async.flushMicrotasks();
+          expect(fake.driveClaims, [true], reason: 'premise');
+          fake
+            ..drive = const OwedDrive()
+            ..driveClaims.clear();
+          // Leaves the armed wake less than the floor away.
+          async.elapse(armedFor - const Duration(seconds: 30));
+        }
+        unawaited(
+          repairSelectedCircleEpoch(container.read(Provider((ref) => ref))),
+        );
+        async.flushMicrotasks();
+        body(async, fake, notifier);
+        container.dispose();
+      });
+    }
+
+    test('a repair just scheduled is driven after 60 s, and not before', () {
+      repaired((async, fake, _) {
+        async.elapse(maintenanceWakeFloor - _tickSamplingStep);
+        expect(fake.driveClaims, isEmpty);
+        async.elapse(_tickSamplingStep);
+        expect(fake.driveClaims, [true]);
+      });
+    });
+
+    test('a repair that was not scheduled arms nothing', () {
+      repaired(
+        result: const EpochRepairSkipped(SkipReasonFfi.rotatedRecently),
+        (async, fake, _) {
+          // Short of the first health tick, whose own drive this is not.
+          async.elapse(maintenanceWakeFloor + _tickSamplingStep);
+          expect(fake.driveClaims, isEmpty);
+        },
+      );
+    });
+
+    test('a scheduled repair does not put off a wake due sooner', () {
+      repaired(armedFor: const Duration(minutes: 2), (async, fake, _) {
+        async.elapse(const Duration(seconds: 30));
+        expect(fake.driveClaims, [true]);
+      });
+    });
+
+    test('a scheduled repair waits for the user: none is driven away from '
+        'them, and the overdue one runs at the return', () {
+      repaired((async, fake, notifier) {
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        notifier.suspendForBackground();
+        async.elapse(const Duration(hours: 1));
+        expect(fake.driveClaims, isEmpty);
+
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        notifier.rearmForForeground();
+        async
+          ..elapse(Duration.zero)
+          ..flushMicrotasks();
+        expect(fake.driveClaims, [true]);
+      });
+    });
+
+    test('never delays a tick due sooner', () {
+      driven(const Duration(hours: 6), (async, fake, _) {
+        async.elapse(subscriptionHealthInterval * 1.25 + _tickSamplingStep);
+        expect(fake.driveClaims.length, greaterThan(1));
+        expect(fake.kpCalls, greaterThan(0));
+      });
+    });
+  });
+
   group('MaintenanceScheduler — KeyPackage retry on failure', () {
     /// The nominal cadence's earliest possible firing (jitter floor). Every
     /// retry must land strictly inside this, or it is not a retry.
@@ -1444,7 +1837,8 @@ void main() {
         expect(
           retry,
           lessThan(nominalFloor),
-          reason: 'the nominal cadence cannot fire this early — so this tick '
+          reason:
+              'the nominal cadence cannot fire this early — so this tick '
               'exists only because the failure was visible to the scheduler',
         );
         expect(
@@ -1493,39 +1887,42 @@ void main() {
       });
     });
 
-    test('a healthy tick clears the ladder and restores the nominal cadence',
-        () {
-      fakeAsync((async) {
-        final fake = _FakeMaintenanceService()
-          ..kpOutcome = const KeyPackageMaintenanceFailed(
-            KeyPackageFailureKind.publishNotAcked,
+    test(
+      'a healthy tick clears the ladder and restores the nominal cadence',
+      () {
+        fakeAsync((async) {
+          final fake = _FakeMaintenanceService()
+            ..kpOutcome = const KeyPackageMaintenanceFailed(
+              KeyPackageFailureKind.publishNotAcked,
+            );
+          final container = _containerWith(fake)
+            ..read(maintenanceSchedulerProvider.notifier);
+
+          _timeToNextKpTick(async, fake); // scheduled first tick
+          _timeToNextKpTick(async, fake); // retry 1 (ladder now at 2 min)
+          _timeToNextKpTick(async, fake); // retry 2 (ladder now at 4 min)
+
+          // The relays come back.
+          fake.kpOutcome = const KeyPackageMaintenanceHealthy(
+            canonicalOnRelays: 1,
+            respondersProbed: 1,
           );
-        final container = _containerWith(fake)
-          ..read(maintenanceSchedulerProvider.notifier);
+          _timeToNextKpTick(async, fake); // the tick that observes health
 
-        _timeToNextKpTick(async, fake); // scheduled first tick
-        _timeToNextKpTick(async, fake); // retry 1 (ladder now at 2 min)
-        _timeToNextKpTick(async, fake); // retry 2 (ladder now at 4 min)
+          final afterRecovery = _timeToNextKpTick(async, fake);
+          expect(
+            afterRecovery,
+            greaterThanOrEqualTo(nominalFloor),
+            reason:
+                'one bad relay window must not permanently accelerate the '
+                'loop — a confirmed-healthy tick resets the streak',
+          );
+          expect(afterRecovery, _withinJitterOf(keyPackageMaintenanceInterval));
 
-        // The relays come back.
-        fake.kpOutcome = const KeyPackageMaintenanceHealthy(
-          canonicalOnRelays: 1,
-          respondersProbed: 1,
-        );
-        _timeToNextKpTick(async, fake); // the tick that observes health
-
-        final afterRecovery = _timeToNextKpTick(async, fake);
-        expect(
-          afterRecovery,
-          greaterThanOrEqualTo(nominalFloor),
-          reason: 'one bad relay window must not permanently accelerate the '
-              'loop — a confirmed-healthy tick resets the streak',
-        );
-        expect(afterRecovery, _withinJitterOf(keyPackageMaintenanceInterval));
-
-        container.dispose();
-      });
-    });
+          container.dispose();
+        });
+      },
+    );
 
     test('a published tick also clears the ladder', () {
       fakeAsync((async) {
@@ -1539,10 +1936,7 @@ void main() {
         _timeToNextKpTick(async, fake); // scheduled first tick
         _timeToNextKpTick(async, fake); // retry 1
 
-        fake.kpOutcome = const KeyPackageMaintenancePublished(
-          relaysAcked: 1,
-          isFreshSlotMinted: true,
-        );
+        fake.kpOutcome = const KeyPackageMaintenancePublished(relaysAcked: 1);
         _timeToNextKpTick(async, fake); // the tick that lands the publish
 
         expect(
@@ -1579,6 +1973,98 @@ void main() {
       });
     });
 
+    for (final (name, action) in const [
+      (
+        'a package sent and never acknowledged',
+        KpMaintenanceActionFfi.republishedStableD,
+      ),
+      (
+        'a first package held back because the relays refused the lists over '
+            'the clock',
+        KpMaintenanceActionFfi.alreadyHealthy,
+      ),
+    ]) {
+      test('$name is tried again promptly', () {
+        fakeAsync((async) {
+          final fake = _FakeMaintenanceService()
+            ..kpOutcome = classifyKeyPackageMaintenance(
+              // Neither says a word about the clock: nothing was refused.
+              KpMaintenanceOutcomeFfi(
+                action: action,
+                canonicalOnRelays: 0,
+                relaysTargeted: 2,
+                respondersProbed: 2,
+                relaysHealed: 0,
+                relayErrors: 0,
+                expiredInitKeyPurged: false,
+                publishedCurrent: false,
+                newlyAccepted: false,
+              ),
+            );
+          final container = _containerWith(fake)
+            ..read(maintenanceSchedulerProvider.notifier);
+          _timeToNextKpTick(async, fake); // scheduled first tick
+          expect(
+            _timeToNextKpTick(async, fake),
+            _withinJitterOf(reachabilityRetryPromptDelay),
+          );
+          container.dispose();
+        });
+      });
+    }
+
+    test('relays that answered the handshake and never the read prove nothing: '
+        'a ready account stays ready, and is asked again promptly', () {
+      fakeAsync((async) {
+        final fake = _FakeMaintenanceService()
+          ..kpOutcome = classifyKeyPackageMaintenance(
+            const KpMaintenanceOutcomeFfi(
+              action: KpMaintenanceActionFfi.alreadyHealthy,
+              canonicalOnRelays: 0,
+              relaysTargeted: 3,
+              respondersProbed: 3,
+              relaysHealed: 0,
+              relayErrors: 3,
+              expiredInitKeyPurged: false,
+              publishedCurrent: false,
+              newlyAccepted: false,
+            ),
+          );
+        final container = _containerWith(fake)
+          ..read(maintenanceSchedulerProvider.notifier);
+        container.read(ownReachabilityProvider.notifier)
+          ..recordRelayLists(relayListsCurrent)
+          ..recordKeyPackage(
+            const KeyPackageMaintenancePublished(relaysAcked: 1),
+          );
+        expect(
+          container.read(ownReachabilityProvider).status,
+          OwnReachability.ready,
+          reason: 'premise',
+        );
+
+        _timeToNextKpTick(async, fake); // scheduled first tick
+        async.flushMicrotasks();
+        expect(
+          container.read(ownReachabilityProvider).keyPackage,
+          same(fake.kpOutcome),
+          reason: 'premise: the tick was heard',
+        );
+        expect(
+          container.read(ownReachabilityProvider).status,
+          OwnReachability.ready,
+        );
+        for (final rung in [1, 2]) {
+          expect(
+            _timeToNextKpTick(async, fake),
+            _withinJitterOf(reachabilityRetryPromptDelay * rung),
+          );
+        }
+
+        container.dispose();
+      });
+    });
+
     test('a throwing tick backs off rather than looping fast', () {
       fakeAsync((async) {
         // A throw from the service is a local breakage, not a relay one: it
@@ -1594,7 +2080,8 @@ void main() {
         expect(
           gap,
           greaterThan(reachabilityRetryPromptDelay * 1.25),
-          reason: 'a broken local call must not be hammered on the prompt '
+          reason:
+              'a broken local call must not be hammered on the prompt '
               'ladder',
         );
         expect(gap, lessThan(nominalFloor));
@@ -1688,6 +2175,47 @@ void main() {
       }
     });
 
+    test('a list no longer published takes its clock complaint with it, and '
+        'no other', () {
+      for (final action in RelayListMaintenanceAction.values) {
+        fakeAsync((async) {
+          foreground();
+          final fake = _FakeMaintenanceService()
+            ..relayListOutcome = RelayListMaintenanceResult(
+              inbox: RelayListCategoryResult(
+                action: action,
+                ownConfirmed: false,
+              ),
+              keyPackage: const RelayListCategoryResult(
+                action: RelayListMaintenanceAction.alreadyCurrent,
+                ownConfirmed: true,
+              ),
+            );
+          final container = _containerWith(fake)
+            ..read(maintenanceSchedulerProvider.notifier);
+          final detector = container.read(clockSkewDetectorProvider);
+          for (final send in ClockedSend.values) {
+            detector.recordRelayRejection(send, DeviceClockComplaintFfi.ahead);
+          }
+
+          _timeToNextRelayListTick(async, fake);
+
+          final gone =
+              action == RelayListMaintenanceAction.suppressed ||
+              action == RelayListMaintenanceAction.nothingConfigured;
+          expect(
+            {
+              for (final send in ClockedSend.values)
+                if (detector.complaintAbout(send) == null) send,
+            },
+            {if (gone) ClockedSend.inboxRelayList},
+            reason: action.name,
+          );
+          container.dispose();
+        });
+      }
+    });
+
     test('what only the user can change keeps the nominal cadence', () {
       for (final action in [
         RelayListMaintenanceAction.suppressed,
@@ -1707,7 +2235,8 @@ void main() {
           expect(
             _timeToNextRelayListTick(async, fake),
             _withinJitterOf(relayListMaintenanceInterval),
-            reason: '${action.name}: a timer cannot add a relay or answer the '
+            reason:
+                '${action.name}: a timer cannot add a relay or answer the '
                 'reset notice',
           );
 
@@ -1767,43 +2296,183 @@ void main() {
       });
     });
 
-    test('in the background a failed fold keeps the nominal deadline', () async {
-      // A burst folds the task in only when it is due. An escalated deadline
-      // here would make every 72-168 s burst a relay-list publish.
+    group('a relay-list pass that waited for the foreground', () {
       final binding = TestWidgetsFlutterBinding.ensureInitialized();
-      addTearDown(
+      tearDown(
         () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
       );
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-      final t0 = DateTime(2026, 11, 12, 12);
-      var now = t0;
-      final fake = _FakeMaintenanceService()
-        ..relayListOutcome = const RelayListMaintenanceResult.failed();
-      final container = _containerWith(fake, clock: () => now);
-      addTearDown(container.dispose);
-      final notifier = container.read(maintenanceSchedulerProvider.notifier);
-
-      now = t0.add(const Duration(minutes: 1));
-      await notifier.runRelayListIfDue(now);
-      expect(fake.relayListCalls, 1);
-
-      // Bursts at the ladder's every rung, and a little past its cap.
-      for (final later in [
-        reachabilityRetryPromptDelay * 1.25,
-        reachabilityRetryMaxDelay * 1.25,
-        const Duration(minutes: 22),
-      ]) {
-        await notifier.runRelayListIfDue(now.add(later));
-      }
-      expect(
-        fake.relayListCalls,
-        1,
-        reason: 'no background fold before the nominal deadline',
+      const waited = RelayListCategoryResult(
+        action: RelayListMaintenanceAction.awaitingForeground,
+        ownConfirmed: false,
+      );
+      const waitedPass = RelayListMaintenanceResult(
+        inbox: waited,
+        keyPackage: waited,
       );
 
-      await notifier.runRelayListIfDue(now.add(const Duration(minutes: 38)));
-      expect(fake.relayListCalls, 2, reason: 'and one once it is due');
+      test("a burst's is made again on the return, at once, and no burst "
+          'asks for it meanwhile', () {
+        fakeAsync((async) {
+          final start = DateTime.utc(2026);
+          DateTime now() => start.add(async.elapsed);
+          final fake = _FakeMaintenanceService();
+          final container = _containerWith(fake, clock: now);
+          final notifier = container.read(
+            maintenanceSchedulerProvider.notifier,
+          );
+          _timeToNextRelayListTick(async, fake);
+          final before = container.read(ownReachabilityProvider);
+
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+          notifier.suspendForBackground();
+          fake.relayListOutcome = waitedPass;
+          async.elapse(const Duration(minutes: 40));
+          for (var i = 0; i < 10; i++) {
+            unawaited(notifier.runRelayListIfDue(now(), _burstSends));
+            async.elapse(const Duration(minutes: 2));
+          }
+          expect(fake.relayListClaims.skip(1), [
+            false,
+          ], reason: 'one burst asked; the wait is no timer loop');
+          final after = container.read(ownReachabilityProvider);
+          expect(after.status, before.status);
+          expect(after.relayLists!.inbox, same(before.relayLists!.inbox));
+
+          fake.relayListOutcome = relayListsCurrent;
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          notifier.rearmForForeground();
+          async
+            ..elapse(Duration.zero)
+            ..flushMicrotasks();
+          expect(fake.relayListClaims.skip(1), [false, true]);
+
+          // Answered: the next return is an ordinary one again.
+          notifier
+            ..suspendForBackground()
+            ..rearmForForeground();
+          expect(
+            _timeToNextRelayListTick(async, fake),
+            _withinJitterOf(relayListMaintenanceInterval),
+          );
+          container.dispose();
+        });
+      });
+
+      test("the publisher's, answered after the return, is made here at once; "
+          'one answered while away is not', () {
+        for (final returned in [true, false]) {
+          fakeAsync((async) {
+            final start = DateTime.utc(2026);
+            DateTime now() => start.add(async.elapsed);
+            final fake = _FakeMaintenanceService();
+            final container = _containerWith(fake, clock: now);
+            final notifier = container.read(
+              maintenanceSchedulerProvider.notifier,
+            );
+            _timeToNextRelayListTick(async, fake);
+            binding.handleAppLifecycleStateChanged(
+              returned ? AppLifecycleState.resumed : AppLifecycleState.paused,
+            );
+            container
+                .read(ownReachabilityProvider.notifier)
+                .recordRelayLists(waitedPass);
+            // Away, the next burst does not ask it again either.
+            if (!returned) {
+              unawaited(notifier.runRelayListIfDue(now(), _burstSends));
+            }
+            async
+              ..elapse(Duration.zero)
+              ..flushMicrotasks();
+            expect(fake.relayListClaims.skip(1), [if (returned) true]);
+            container.dispose();
+          });
+        }
+      });
+
+      test('one that answers after the return is made again at once', () {
+        fakeAsync((async) {
+          final start = DateTime.utc(2026);
+          DateTime now() => start.add(async.elapsed);
+          final fake = _FakeMaintenanceService();
+          final container = _containerWith(fake, clock: now);
+          final notifier = container.read(
+            maintenanceSchedulerProvider.notifier,
+          );
+          _timeToNextRelayListTick(async, fake);
+
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+          notifier.suspendForBackground();
+          async.elapse(const Duration(minutes: 40));
+          final gate = Completer<void>();
+          fake
+            ..relayListOutcome = waitedPass
+            ..relayListGate = gate;
+          unawaited(notifier.runRelayListIfDue(now(), _burstSends));
+          async.flushMicrotasks();
+
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          notifier.rearmForForeground();
+          async.elapse(Duration.zero);
+          expect(fake.relayListCalls, 2, reason: 'premise: still in flight');
+
+          gate.complete();
+          async.flushMicrotasks();
+          fake
+            ..relayListGate = null
+            ..relayListOutcome = relayListsCurrent;
+          async
+            ..elapse(Duration.zero)
+            ..flushMicrotasks();
+          expect(fake.relayListClaims.skip(1), [false, true]);
+          container.dispose();
+        });
+      });
     });
+
+    test(
+      'in the background a failed fold keeps the nominal deadline',
+      () async {
+        // A burst folds the task in only when it is due. An escalated deadline
+        // here would make every 72-168 s burst a relay-list publish.
+        final binding = TestWidgetsFlutterBinding.ensureInitialized();
+        addTearDown(
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+        );
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        final t0 = DateTime(2026, 11, 12, 12);
+        var now = t0;
+        final fake = _FakeMaintenanceService()
+          ..relayListOutcome = const RelayListMaintenanceResult.failed();
+        final container = _containerWith(fake, clock: () => now);
+        addTearDown(container.dispose);
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+
+        now = t0.add(const Duration(minutes: 1));
+        await notifier.runRelayListIfDue(now, _burstSends);
+        expect(fake.relayListCalls, 1);
+
+        // Bursts at the ladder's every rung, and a little past its cap.
+        for (final later in [
+          reachabilityRetryPromptDelay * 1.25,
+          reachabilityRetryMaxDelay * 1.25,
+          const Duration(minutes: 22),
+        ]) {
+          await notifier.runRelayListIfDue(now.add(later), _burstSends);
+        }
+        expect(
+          fake.relayListCalls,
+          1,
+          reason: 'no background fold before the nominal deadline',
+        );
+
+        await notifier.runRelayListIfDue(
+          now.add(const Duration(minutes: 38)),
+          _burstSends,
+        );
+        expect(fake.relayListCalls, 2, reason: 'and one once it is due');
+      },
+    );
 
     test('the first relay-list tick waits for the login publish to settle', () {
       fakeAsync((async) {
@@ -1819,16 +2488,12 @@ void main() {
         expect(
           fake.relayListCalls,
           0,
-          reason: 'a probe beside the login publish reads the lists it is '
+          reason:
+              'a probe beside the login publish reads the lists it is '
               'still writing',
         );
 
-        login.complete(
-          const KeyPackageMaintenancePublished(
-            relaysAcked: 1,
-            isFreshSlotMinted: true,
-          ),
-        );
+        login.complete(const KeyPackageMaintenancePublished(relaysAcked: 1));
         async.flushMicrotasks();
         expect(fake.relayListCalls, 1);
 
@@ -1840,10 +2505,7 @@ void main() {
   group('MaintenanceScheduler — readiness writes', () {
     test('each tick reports its outcome to the readiness fold', () async {
       final fake = _FakeMaintenanceService()
-        ..kpOutcome = const KeyPackageMaintenancePublished(
-          relaysAcked: 1,
-          isFreshSlotMinted: false,
-        );
+        ..kpOutcome = const KeyPackageMaintenancePublished(relaysAcked: 1);
       final container = _containerWith(fake);
       addTearDown(container.dispose);
       final scheduler = container.read(maintenanceSchedulerProvider.notifier);
@@ -1905,9 +2567,7 @@ void main() {
       fakeAsync((async) {
         final fake = _FakeMaintenanceService()..throwOnKp = true;
         final container = _containerWith(fake);
-        final notifier = container.read(
-          maintenanceSchedulerProvider.notifier,
-        );
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
         // First KP tick fires at ~2 min and throws (swallowed).
         async.elapse(const Duration(minutes: 3));
@@ -1959,8 +2619,8 @@ void main() {
       });
     });
 
-    test('a stale in-flight tick does not re-arm after a new generation',
-        () async {
+    test('a stale in-flight tick does not re-arm after a new '
+        'generation', () async {
       final fake = _FakeMaintenanceService()..kpGate = Completer<void>();
       final container = _containerWith(fake);
       addTearDown(container.dispose);
@@ -1994,50 +2654,55 @@ void main() {
       expect(notifier.keyPackageInFlightForTest, isFalse);
     });
 
-    test('a stale tick does not clobber the new generation in-flight guard',
-        () async {
-      // Per-call gates: call 0 (gen-1 tick A) → gateA, call 1 (gen-2 tick B) →
-      // gateB, so the stale and current ticks can be released independently.
-      final gateA = Completer<void>();
-      final gateB = Completer<void>();
-      final fake = _FakeMaintenanceService()
-        ..kpGateFor = ((i) => i == 0 ? gateA : gateB);
-      final container = _containerWith(fake);
-      addTearDown(container.dispose);
-      final notifier = container.read(maintenanceSchedulerProvider.notifier);
+    test(
+      'a stale tick does not clobber the new generation in-flight guard',
+      () async {
+        // Per-call gates: call 0 (gen-1 tick A) → gateA, call 1 (gen-2 tick B)
+        // → gateB, so the stale and current ticks can be released
+        // independently.
+        final gateA = Completer<void>();
+        final gateB = Completer<void>();
+        final fake = _FakeMaintenanceService()
+          ..kpGateFor = ((i) => i == 0 ? gateA : gateB);
+        final container = _containerWith(fake);
+        addTearDown(container.dispose);
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
-      // gen-1 tick A: runs, blocks in the FFI (in flight).
-      final tickA = notifier.triggerKeyPackageTickForTest();
-      await Future<void>.delayed(Duration.zero);
-      expect(fake.kpCalls, 1);
-      expect(notifier.keyPackageInFlightForTest, isTrue);
+        // gen-1 tick A: runs, blocks in the FFI (in flight).
+        final tickA = notifier.triggerKeyPackageTickForTest();
+        await Future<void>.delayed(Duration.zero);
+        expect(fake.kpCalls, 1);
+        expect(notifier.keyPackageInFlightForTest, isTrue);
 
-      // Re-login: same instance rebuilds → gen-2 (build resets the in-flight
-      // flag). Tick A is now stale but still awaiting gateA.
-      container
-        ..invalidate(maintenanceSchedulerProvider)
-        ..read(maintenanceSchedulerProvider.notifier);
+        // Re-login: same instance rebuilds → gen-2 (build resets the in-flight
+        // flag). Tick A is now stale but still awaiting gateA.
+        container
+          ..invalidate(maintenanceSchedulerProvider)
+          ..read(maintenanceSchedulerProvider.notifier);
 
-      // gen-2 tick B: runs, blocks in the FFI (in flight, guard = true).
-      final tickB = notifier.triggerKeyPackageTickForTest();
-      await Future<void>.delayed(Duration.zero);
-      expect(fake.kpCalls, 2);
-      expect(notifier.keyPackageInFlightForTest, isTrue);
+        // gen-2 tick B: runs, blocks in the FFI (in flight, guard = true).
+        final tickB = notifier.triggerKeyPackageTickForTest();
+        await Future<void>.delayed(Duration.zero);
+        expect(fake.kpCalls, 2);
+        expect(notifier.keyPackageInFlightForTest, isTrue);
 
-      // Release the STALE gen-1 tick. Its finally must NOT clear the flag —
-      // otherwise it would clobber gen-2's in-flight guard (Expected true).
-      gateA.complete();
-      await tickA;
-      expect(
-        notifier.keyPackageInFlightForTest,
-        isTrue,
-        reason: 'stale tick must not reset the current generation in-flight guard',
-      );
+        // Release the STALE gen-1 tick. Its finally must NOT clear the flag —
+        // otherwise it would clobber gen-2's in-flight guard (Expected true).
+        gateA.complete();
+        await tickA;
+        expect(
+          notifier.keyPackageInFlightForTest,
+          isTrue,
+          reason:
+              'stale tick must not reset the current generation in-flight '
+              'guard',
+        );
 
-      // Cleanup: release B.
-      gateB.complete();
-      await tickB;
-    });
+        // Cleanup: release B.
+        gateB.complete();
+        await tickB;
+      },
+    );
   });
 
   group('MaintenanceScheduler — leave carry-on', () {
@@ -2082,7 +2747,7 @@ void main() {
         final scheduler = container.read(maintenanceSchedulerProvider.notifier)
           ..carryOnLeavesNow(inFront: () => true)
           // A burst's ask, owed after the foreground pass.
-          ..carryOnLeaves();
+          ..carryOnLeaves(_burstSends);
         async.flushMicrotasks();
         expect(fake.leaveReads, hasLength(1), reason: 'premise: parked');
 
@@ -2122,7 +2787,8 @@ void main() {
         expect(
           fake.leaveReads,
           [true, true, true],
-          reason: 'the new carry-on ran its own owed pass, and the old '
+          reason:
+              'the new carry-on ran its own owed pass, and the old '
               "lifecycle's burst ask not at all",
         );
         container.dispose();
@@ -2163,7 +2829,7 @@ void main() {
       final scheduler = container.read(maintenanceSchedulerProvider.notifier);
 
       final front = scheduler.carryOnLeavesNow(inFront: () => false);
-      final burst = scheduler.carryOnLeaves();
+      final burst = scheduler.carryOnLeaves(_burstSends);
       final again = scheduler.carryOnLeavesNow(inFront: () => false);
       await pumpEventQueue();
       fake.carryOnGate!.complete();
@@ -2171,16 +2837,83 @@ void main() {
       expect(
         fake.leaveReads,
         [false, null],
-        reason: 'the burst was swallowed by a pass that claims nothing past '
+        reason:
+            'the burst was swallowed by a pass that claims nothing past '
             'the pause, or a covered caller ran again',
       );
 
       fake.leaveReads.clear();
-      final backFirst = scheduler.carryOnLeaves();
+      final backFirst = scheduler.carryOnLeaves(_burstSends);
       final claim = scheduler.carryOnLeavesNow(inFront: () => true);
       await Future.wait([backFirst, claim]);
       expect(fake.leaveReads, [null, true]);
     });
+
+    // Every carry-on path that can learn a circle was left. The health tick is
+    // not here: it re-reads the circle list on its own account as well.
+    for (final (path, inFront, migrated) in <(String, bool Function()?, bool)>[
+      ('a carry-on in front of the user', () => true, false),
+      ("a burst's carry-on", null, false),
+      ("the migration of an older build's marker", () => true, true),
+    ]) {
+      test('$path forgets a circle left once: its positions, its selection, '
+          'its row', () async {
+        SharedPreferences.setMockInitialValues({
+          if (migrated) kPendingLeaveKey: ['080808'],
+        });
+        final sharing = FakeLocationSharingService();
+        final fake = _FakeMaintenanceService();
+        if (!migrated) {
+          fake.leftByCarryOn = const [
+            (mlsGroupId: [7, 7, 7], nostrGroupId: [8, 8, 8]),
+          ];
+        }
+        final circles = MockCircleService(
+          circles: [
+            TestCircleFactory.createCircle(
+              mlsGroupId: const [7, 7, 7],
+              nostrGroupId: const [8, 8, 8],
+            ),
+          ],
+        );
+        var listReads = 0;
+        final container = _containerWith(
+          fake,
+          sharing: sharing,
+          circleService: circles,
+          extra: [
+            circlesProvider.overrideWith((ref) async {
+              listReads++;
+              return const [];
+            }),
+          ],
+        )..listen(circlesProvider, (_, _) {});
+        addTearDown(container.dispose);
+        await container.read(circlesProvider.future);
+        container.read(selectedCircleIdProvider.notifier).state = const [
+          7,
+          7,
+          7,
+        ];
+        expect(listReads, 1);
+
+        final scheduler = container.read(maintenanceSchedulerProvider.notifier);
+        await (inFront == null
+            ? scheduler.carryOnLeaves(_burstSends)
+            : scheduler.carryOnLeavesNow(
+                inFront: inFront,
+                migrateFirst: migrated,
+              ));
+        await container.read(circlesProvider.future);
+
+        expect(sharing.removed, const [
+          [7, 7, 7],
+        ]);
+        expect(container.read(selectedCircleIdProvider), isNull);
+        expect(circles.selectionWrites, isEmpty);
+        expect(listReads, 2);
+      });
+    }
 
     test('a leave still standing in front of the user is carried on again at '
         'the wait the core named, once', () {
@@ -2243,33 +2976,40 @@ void main() {
       });
     });
 
-    test('a pause cancels the follow-up, and a background carry-on arms none',
-        () {
-      fakeAsync((async) {
-        final fake = _FakeMaintenanceService()
-          ..standingByCarryOn = const LeaveCarryOn(unnamedStanding: true);
-        final container = _containerWith(fake);
-        final scheduler = container.read(maintenanceSchedulerProvider.notifier)
-          ..carryOnLeavesNow(inFront: () => true);
-        async.flushMicrotasks();
-        binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-        scheduler
-          ..suspendForBackground()
-          ..carryOnLeaves();
-        async.flushMicrotasks();
-        // Back in front with nothing re-armed: a timer the pause left would
-        // fire now.
-        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-        async.elapse(const Duration(minutes: 5));
+    test(
+      'a pause cancels the follow-up, and a background carry-on arms none',
+      () {
+        fakeAsync((async) {
+          final fake = _FakeMaintenanceService()
+            ..standingByCarryOn = const LeaveCarryOn(unnamedStanding: true);
+          final container = _containerWith(fake);
+          final scheduler = container.read(
+            maintenanceSchedulerProvider.notifier,
+          )..carryOnLeavesNow(inFront: () => true);
+          async.flushMicrotasks();
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+          scheduler
+            ..suspendForBackground()
+            ..carryOnLeaves(_burstSends);
+          async.flushMicrotasks();
+          // Back in front with nothing re-armed: a timer the pause left would
+          // fire now.
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          async.elapse(const Duration(minutes: 5));
 
-        expect(fake.leaveReads, hasLength(2), reason: 'the pause left the '
-            'follow-up armed, or the burst armed one');
-        container.dispose();
-      });
-    });
+          expect(
+            fake.leaveReads,
+            hasLength(2),
+            reason:
+                'the pause left the '
+                'follow-up armed, or the burst armed one',
+          );
+          container.dispose();
+        });
+      },
+    );
 
-    test('a follow-up that fires while the app is away carries nothing on',
-        () {
+    test('a follow-up that fires while the app is away carries nothing on', () {
       fakeAsync((async) {
         final fake = _FakeMaintenanceService()
           ..standingByCarryOn = const LeaveCarryOn(unnamedStanding: true);
@@ -2338,12 +3078,15 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      await container.read(liveEventRouterProvider).handleEvent(
-        FfiRelayEvent(
-          kind: FfiRelayEventKind.groupUpdate,
-          nostrGroupId: Uint8List.fromList(const [8, 8]),
-        ),
-      );
+      await container
+          .read(liveEventRouterProvider)
+          .handleEvent(
+            FfiRelayEvent(
+              kind: FfiRelayEventKind.groupUpdate,
+              nostrGroupId: Uint8List.fromList(const [8, 8]),
+              changeNewlyAccepted: false,
+            ),
+          );
       await pumpEventQueue();
 
       expect(fake.pastWaitsAsks, [true]);
@@ -2370,12 +3113,15 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      await container.read(liveEventRouterProvider).handleEvent(
-        FfiRelayEvent(
-          kind: FfiRelayEventKind.groupUpdate,
-          nostrGroupId: Uint8List.fromList(const [8, 8]),
-        ),
-      );
+      await container
+          .read(liveEventRouterProvider)
+          .handleEvent(
+            FfiRelayEvent(
+              kind: FfiRelayEventKind.groupUpdate,
+              nostrGroupId: Uint8List.fromList(const [8, 8]),
+              changeNewlyAccepted: false,
+            ),
+          );
       await pumpEventQueue();
 
       logs
@@ -2444,13 +3190,13 @@ void main() {
   });
 
   group('MaintenanceScheduler — background burst fold (P4)', () {
-    // While backgrounded on iOS the KeyPackage and relay-list timers are not
-    // armed at all (the foreground gate), so the ONLY way either task runs is
-    // a background burst folding it in on the socket the publish just warmed.
-    // Two opposite ways to get this wrong: fold on every burst (a reachability
-    // publish every 72-168 s, which is the battery cost this phase exists to
-    // remove) or never fold (nobody can invite the account for the whole
-    // background window). The deadline is what separates them.
+    // While backgrounded on iOS the relay-list timer is not armed at all (the
+    // foreground gate), so the ONLY way the task runs is a background burst
+    // folding it in on the socket the publish just warmed. Two opposite ways to
+    // get this wrong: fold on every burst (a reachability publish every 72-168
+    // s, which is the battery cost this phase exists to remove) or never fold
+    // (nobody can invite the account for the whole background window). The
+    // deadline is what separates them.
 
     /// Puts the binding in the paused state a burst actually runs in, and
     /// restores it — the state is process-wide, so a leak would silently
@@ -2472,10 +3218,14 @@ void main() {
       final container = _containerWith(fake, clock: () => t0);
       addTearDown(container.dispose);
 
-      await container.read(maintenanceSchedulerProvider.notifier)
-          .carryOnLeaves();
+      await container
+          .read(maintenanceSchedulerProvider.notifier)
+          .carryOnLeaves(_burstSends);
 
       expect(fake.leaveReads, [null]);
+      expect(fake.leaveSends, [
+        _permitted,
+      ], reason: "each leave reads the burst's own word again");
     });
 
     test('a task that is not yet due is not folded in', () async {
@@ -2483,11 +3233,12 @@ void main() {
       final container = _containerWith(fake, clock: () => t0);
       final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
-      // Initial deadlines: relay list at +1 min, KeyPackage at +2 min.
-      await notifier.runKeyPackageIfDue(t0.add(const Duration(seconds: 59)));
-      await notifier.runRelayListIfDue(t0.add(const Duration(seconds: 59)));
+      // Initial deadline: +1 min.
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(seconds: 59)),
+        _burstSends,
+      );
 
-      expect(fake.kpCalls, 0);
       expect(fake.relayListCalls, 0);
     });
 
@@ -2503,10 +3254,36 @@ void main() {
 
       await container
           .read(maintenanceSchedulerProvider.notifier)
-          .runRelayListIfDue(t0.add(const Duration(minutes: 1)));
+          .runRelayListIfDue(t0.add(const Duration(minutes: 1)), _burstSends);
 
       expect(binding.lifecycleState, AppLifecycleState.resumed);
       expect(fake.relayListClaims, [false]);
+      expect(fake.relayListSends, [
+        _permitted,
+      ], reason: "the pass reads the burst's own word");
+    });
+
+    test("the timer's own relay-list tick names nothing the background may "
+        'send', () async {
+      final binding = TestWidgetsFlutterBinding.ensureInitialized();
+      addTearDown(
+        () => binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
+      );
+      final fake = _FakeMaintenanceService();
+      final container = _containerWith(fake, clock: () => t0);
+      addTearDown(container.dispose);
+      final scheduler = container.read(maintenanceSchedulerProvider.notifier);
+
+      for (final state in [
+        AppLifecycleState.resumed,
+        AppLifecycleState.paused,
+      ]) {
+        binding.handleAppLifecycleStateChanged(state);
+        await scheduler.triggerRelayListTickForTest();
+      }
+
+      expect(fake.relayListClaims, [true, false]);
+      expect(fake.relayListSends, [null, null]);
     });
 
     test('a task whose deadline has passed is folded in', () async {
@@ -2514,54 +3291,63 @@ void main() {
       final container = _containerWith(fake, clock: () => t0);
       final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
-      await notifier.runRelayListIfDue(t0.add(const Duration(minutes: 1)));
-      await notifier.runKeyPackageIfDue(t0.add(const Duration(minutes: 2)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(minutes: 1)),
+        _burstSends,
+      );
 
       expect(fake.relayListCalls, 1);
-      expect(fake.kpCalls, 1);
-    });
-
-    test('a fold runs neither task a second time before the next deadline',
-        () async {
-      // The deadline has to MOVE when the task runs, or every later burst in
-      // the background window would republish.
-      var now = t0;
-      final fake = _FakeMaintenanceService();
-      final container = _containerWith(fake, clock: () => now);
-      final notifier = container.read(maintenanceSchedulerProvider.notifier);
-
-      now = t0.add(const Duration(minutes: 2));
-      await notifier.runKeyPackageIfDue(now);
-      expect(fake.kpCalls, 1);
-
-      // Two more bursts, one publish interval apart. The re-armed nominal
-      // deadline is 10 min ± 25 %, so 168 s later is inside it whatever the
-      // jitter sampled.
-      now = now.add(const Duration(seconds: 168));
-      await notifier.runKeyPackageIfDue(now);
-      now = now.add(const Duration(seconds: 168));
-      await notifier.runKeyPackageIfDue(now);
-
       expect(
         fake.kpCalls,
-        1,
-        reason: 'the fold must respect the deadline the tick just re-armed',
+        0,
+        reason: "a KeyPackage is the foreground's alone, however overdue",
       );
     });
+
+    test(
+      'a fold does not run the task a second time before the next deadline',
+      () async {
+        // The deadline has to MOVE when the task runs, or every later burst in
+        // the background window would republish.
+        var now = t0;
+        final fake = _FakeMaintenanceService();
+        final container = _containerWith(fake, clock: () => now);
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+
+        now = t0.add(const Duration(minutes: 2));
+        await notifier.runRelayListIfDue(now, _burstSends);
+        expect(fake.relayListCalls, 1);
+
+        // Two more bursts, one publish interval apart. The re-armed nominal
+        // deadline is 30 min ± 25 %, so 168 s later is inside it whatever the
+        // jitter sampled.
+        now = now.add(const Duration(seconds: 168));
+        await notifier.runRelayListIfDue(now, _burstSends);
+        now = now.add(const Duration(seconds: 168));
+        await notifier.runRelayListIfDue(now, _burstSends);
+
+        expect(
+          fake.relayListCalls,
+          1,
+          reason: 'the fold must respect the deadline the tick just re-armed',
+        );
+      },
+    );
 
     test('the fold never runs the subscription-health tick', () async {
       // A paused engine holds no REQ, so the health tick would probe nothing
       // and answer `paused` — a relay round trip for no information. It is
-      // absent from `BurstMaintenance` by construction; this proves the two
-      // fold entry points do not reach it by another route.
+      // absent from `BurstMaintenance` by construction; this proves the fold
+      // does not reach it by another route.
       final fake = _FakeMaintenanceService();
       final container = _containerWith(fake, clock: () => t0);
       final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
-      await notifier.runKeyPackageIfDue(t0.add(const Duration(minutes: 30)));
-      await notifier.runRelayListIfDue(t0.add(const Duration(minutes: 30)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(minutes: 30)),
+        _burstSends,
+      );
 
-      expect(fake.kpCalls, 1);
       expect(fake.relayListCalls, 1);
       expect(fake.healthCalls, 0);
     });
@@ -2583,11 +3369,11 @@ void main() {
       fakeAsync((async) {
         final binding = TestWidgetsFlutterBinding.ensureInitialized();
         addTearDown(
-          () => binding.handleAppLifecycleStateChanged(
-            AppLifecycleState.resumed,
-          ),
+          () =>
+              binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed),
         );
-        final fake = _FakeMaintenanceService()..kpGate = Completer<void>();
+        final fake = _FakeMaintenanceService()
+          ..relayListGate = Completer<void>();
         final container = _containerWith(
           fake,
           isIOS: true,
@@ -2604,7 +3390,10 @@ void main() {
         // for the whole of this window the engine is UNPAUSED and its health
         // gate is down.
         unawaited(
-          notifier.runKeyPackageIfDue(t0.add(const Duration(minutes: 2))),
+          notifier.runRelayListIfDue(
+            t0.add(const Duration(minutes: 2)),
+            _burstSends,
+          ),
         );
         async.flushMicrotasks();
         expect(
@@ -2625,12 +3414,13 @@ void main() {
         expect(
           fake.healthCallsDuringFold,
           0,
-          reason: 'a health tick inside a burst re-anchors through the '
+          reason:
+              'a health tick inside a burst re-anchors through the '
               'foreground path and leaves standing REQs behind it',
         );
         expect(fake.healthCalls, 0, reason: 'and none outside one either');
 
-        fake.kpGate!.complete();
+        fake.relayListGate!.complete();
         async.flushMicrotasks();
         expect(
           fake.foldInFlight,
@@ -2642,54 +3432,61 @@ void main() {
       });
     });
 
-    test('a due task folded in while backgrounded arms no timer of its own',
-        () async {
-      // R14: a background Dart timer is a wake source, and the whole phase is
-      // about removing wake sources. The tick's re-arm records the next
-      // deadline and stops at the foreground gate.
-      background();
-      final fake = _FakeMaintenanceService();
-      final container = _containerWith(fake, clock: () => t0);
-      final notifier = container.read(maintenanceSchedulerProvider.notifier);
-      expect(
-        notifier.foregroundGatedTimersArmedForTest,
-        isFalse,
-        reason: 'anti-vacuity: a backgrounded launch arms none of them',
-      );
+    test(
+      'a due task folded in while backgrounded arms no timer of its own',
+      () async {
+        // R14: a background Dart timer is a wake source, and the whole phase is
+        // about removing wake sources. The tick's re-arm records the next
+        // deadline and stops at the foreground gate.
+        background();
+        final fake = _FakeMaintenanceService();
+        final container = _containerWith(fake, clock: () => t0);
+        final notifier = container.read(maintenanceSchedulerProvider.notifier);
+        expect(
+          notifier.foregroundGatedTimersArmedForTest,
+          isFalse,
+          reason: 'anti-vacuity: a backgrounded launch arms none of them',
+        );
 
-      await notifier.runKeyPackageIfDue(t0.add(const Duration(minutes: 2)));
-      await notifier.runRelayListIfDue(t0.add(const Duration(minutes: 2)));
+        await notifier.runRelayListIfDue(
+          t0.add(const Duration(minutes: 2)),
+          _burstSends,
+        );
 
-      expect(fake.kpCalls, 1);
-      expect(fake.relayListCalls, 1);
-      expect(
-        notifier.foregroundGatedTimersArmedForTest,
-        isFalse,
-        reason: 'the fold ran the work and armed nothing — the next burst is '
-            'what brings the task back',
-      );
-    });
+        expect(fake.relayListCalls, 1);
+        expect(
+          notifier.foregroundGatedTimersArmedForTest,
+          isFalse,
+          reason:
+              'the fold ran the work and armed nothing — the next burst is '
+              'what brings the task back',
+        );
+      },
+    );
 
     test('a fold does not overlap a tick that is already in flight', () async {
-      final fake = _FakeMaintenanceService()..kpGate = Completer<void>();
+      final fake = _FakeMaintenanceService()..relayListGate = Completer<void>();
       final container = _containerWith(fake, clock: () => t0);
       final notifier = container.read(maintenanceSchedulerProvider.notifier);
 
-      final first = notifier.runKeyPackageIfDue(
+      final first = notifier.runRelayListIfDue(
         t0.add(const Duration(minutes: 2)),
+        _burstSends,
       );
       await pumpEventQueue();
-      expect(fake.kpCalls, 1);
-      expect(notifier.keyPackageInFlightForTest, isTrue);
+      expect(fake.relayListCalls, 1);
 
-      await notifier.runKeyPackageIfDue(t0.add(const Duration(minutes: 2)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(minutes: 2)),
+        _burstSends,
+      );
       expect(
-        fake.kpCalls,
+        fake.relayListCalls,
         1,
         reason: 'the fold reuses the tick, so it reuses the no-overlap guard',
       );
 
-      fake.kpGate!.complete();
+      fake.relayListGate!.complete();
       await first;
     });
 
@@ -2700,10 +3497,11 @@ void main() {
         ..suspendForBackground();
       container.dispose();
 
-      await notifier.runKeyPackageIfDue(t0.add(const Duration(hours: 1)));
-      await notifier.runRelayListIfDue(t0.add(const Duration(hours: 1)));
+      await notifier.runRelayListIfDue(
+        t0.add(const Duration(hours: 1)),
+        _burstSends,
+      );
 
-      expect(fake.kpCalls, 0);
       expect(fake.relayListCalls, 0);
     });
   });

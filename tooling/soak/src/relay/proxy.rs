@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
-use nostr::{ClientMessage, Event, EventId, Filter, JsonUtil, Kind, RelayMessage, SubscriptionId};
+use nostr::prelude::{ClientMessage, Event, EventId, Filter, Kind, RelayMessage, SubscriptionId};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -78,8 +78,8 @@ fn hold(held: &mut HeldPages, subscription: SubscriptionId, event: HeldEvent) {
 ///
 /// The relay serves newest first, so the newest `n` are the first `n` it
 /// served, which is exactly the page a relay clamping `limit` to `n` would
-/// have served (`nostr-relay-builder-0.44.1/src/local/inner.rs:838-857` clamps
-/// the filter, then the store answers it). Shaped by the state at the `EOSE`,
+/// have served (nostr-sdk's `LocalRelay` clamps the filter, then the store
+/// answers it). Shaped by the state at the `EOSE`,
 /// so a heal that lands mid-page releases the page as the relay served it.
 fn release(
     held: &mut HeldPages,
@@ -507,11 +507,11 @@ impl Proxy {
                     // handshake fails the way a relay that is still starting
                     // fails it, and nothing reaches the relay behind.
                     drop(client);
-                    ledger.note_refused_connect();
+                    ledger.note_refused_connect(endpoint);
                     continue;
                 }
                 if unanswered(&state) {
-                    ledger.note_unanswered_connect();
+                    ledger.note_unanswered_connect(endpoint);
                     tokio::spawn(hold_unanswered(client, generation.subscribe()));
                     continue;
                 }
@@ -754,8 +754,7 @@ struct Subscriptions {
 }
 
 /// strfry's answer to a NEG-OPEN with NIP-77 off: a `NOTICE` the pool
-/// classifies as "negentropy not supported" (`nostr-relay-pool` 0.44.3
-/// `relay/inner.rs` `check_negentropy_support`). The NEG-OPEN is never passed
+/// classifies as "negentropy not supported" (`check_negentropy_support`). The NEG-OPEN is never passed
 /// on.
 async fn refuse_negentropy(
     device: Option<DeviceTag>,
@@ -794,9 +793,10 @@ async fn forward_from_client(
             }
             match message {
                 ClientMessage::Event(event) => {
-                    ledger.note_published(event.id);
+                    ledger.note_published(endpoint, event.id, event.kind.as_u16());
                     ledger.note_carried(device, &event);
                     if oversize(&event, faults) {
+                        ledger.note_oversized(device, &event);
                         // Refused on the way OUT, so the relay never sees it:
                         // a plane that both stored the event and told the
                         // client it was too large would let an arm pass on the
@@ -862,10 +862,8 @@ async fn forward_from_client(
                     if faults.cross_eose
                         && forged
                             .send(
-                                RelayMessage::EndOfStoredEvents(Cow::Owned(SubscriptionId::new(
-                                    FOREIGN_SUBSCRIPTION,
-                                )))
-                                .as_json(),
+                                RelayMessage::eose(SubscriptionId::new(FOREIGN_SUBSCRIPTION))
+                                    .as_json(),
                             )
                             .await
                             .is_err()
@@ -982,7 +980,7 @@ async fn deliver(
                     if !write(to_client, frame.bytes()).await {
                         return false;
                     }
-                    ledger.note_ok(event_id, status, &message);
+                    ledger.note_ok(endpoint.id, event_id, status, &message);
                     if !status && message.starts_with("auth-required:") {
                         ledger.note_auth_demand(endpoint.id, event_id);
                     }
@@ -1006,7 +1004,9 @@ async fn deliver(
                     return write_event(to_client, frame.bytes(), (event.id, class), endpoint)
                         .await;
                 }
-                RelayMessage::EndOfStoredEvents(subscription_id) => {
+                RelayMessage::EndOfStoredEvents {
+                    subscription_id, ..
+                } => {
                     endpoint.page_ended(subscription_id.as_ref());
                     let page = release(held, subscription_id.as_ref(), faults);
                     let ids: Vec<EventId> = page.iter().map(|(_, event_id, _)| *event_id).collect();
@@ -1042,6 +1042,8 @@ async fn deliver(
                     ledger.note_notice(text.into_owned());
                     return true;
                 }
+                #[cfg(test)]
+                RelayMessage::NegMsg { .. } if ledger.negentropy_unanswered() => return true,
                 RelayMessage::NegMsg { .. } | RelayMessage::NegErr { .. } => {
                     if !write(to_client, frame.bytes()).await {
                         return false;
@@ -1108,12 +1110,12 @@ async fn write_forged(json: &str, to_client: &mut OwnedWriteHalf, endpoint: Endp
             ledger.note_closed(endpoint.device, message.into_owned());
         }
         Some(RelayMessage::Notice(text)) => ledger.note_notice(text.into_owned()),
-        Some(RelayMessage::EndOfStoredEvents(_)) => ledger.note_eose(),
+        Some(RelayMessage::EndOfStoredEvents { .. }) => ledger.note_eose(),
         Some(RelayMessage::Ok {
             event_id,
             status,
             message,
-        }) => ledger.note_ok(event_id, status, &message),
+        }) => ledger.note_ok(endpoint.id, event_id, status, &message),
         // An injected `EVENT` is recorded as a delivery like any other: it
         // really went out, and the ledger is the record of what the client was
         // sent, not of who composed it.
@@ -1159,7 +1161,7 @@ async fn write(to_client: &mut OwnedWriteHalf, bytes: &[u8]) -> bool {
 mod tests {
     use super::{arm_refuse_page, hold, release, FaultState, HeldEvent, HeldPages, ReqCount};
     use crate::nemesis::types::RigCount;
-    use nostr::{EventId, SubscriptionId};
+    use nostr::prelude::{EventId, SubscriptionId};
 
     fn reversing() -> FaultState {
         FaultState {

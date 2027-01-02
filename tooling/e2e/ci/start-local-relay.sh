@@ -5,7 +5,7 @@
 #
 # macOS GitHub runners have no Linux Docker daemon, so the Android lane's
 # `strfry` container cannot run there; this binary (tooling/e2e/local-relay)
-# is the drop-in equivalent, built from the same nostr 0.44 wire stack the
+# is the drop-in equivalent, built from the same nostr wire stack the
 # app uses. The simulator reaches it at ws://localhost:<port>.
 #
 # Usage: start-local-relay.sh [port] [instance]   (default: 7777 default)

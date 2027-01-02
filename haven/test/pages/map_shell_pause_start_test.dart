@@ -31,9 +31,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:haven/src/pages/map_shell.dart';
-import 'package:haven/src/rust/api.dart'
-    show FfiRelayEvent, FfiRelayEventKind;
+import 'package:haven/src/rust/api.dart' show FfiRelayEvent, FfiRelayEventKind;
 import 'package:haven/src/services/background_burst_coordinator.dart';
+import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/data_directory_provider.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart';
@@ -45,6 +45,7 @@ import 'package:haven/src/services/nostr_subscription_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/services/subscription_service.dart';
 
+import '../helpers/fake_background_sends.dart';
 import '../helpers/fake_live_sync_engine.dart';
 import '../helpers/log_capture.dart';
 import '../mocks/mock_circle_service.dart';
@@ -168,8 +169,7 @@ class _Shell {
           pauseLog.add('release');
           return true;
         },
-        announce: ({required handedOff}) =>
-            pauseLog.add('announce:$handedOff'),
+        announce: ({required handedOff}) => pauseLog.add('announce:$handedOff'),
         superseded: () => mine != turn,
       );
     }
@@ -304,7 +304,8 @@ void main() {
             expect(
               wanted(lifecycle, isIOS: isIOS, sharing: sharing),
               isTrue,
-              reason: 'a cold start begins its session before the first '
+              reason:
+                  'a cold start begins its session before the first '
                   'lifecycle event, and an unfocused or covered window still '
                   'shows a map: $lifecycle, isIOS=$isIOS, sharing=$sharing',
             );
@@ -313,8 +314,7 @@ void main() {
       }
     });
 
-    test('a pause wants none on every branch whose pause stops the engine',
-        () {
+    test('a pause wants none on every branch whose pause stops the engine', () {
       for (final (isIOS, sharing) in [(false, true), (false, false)]) {
         expect(
           wanted(AppLifecycleState.paused, isIOS: isIOS, sharing: sharing),
@@ -329,32 +329,38 @@ void main() {
       );
     });
 
-    test('the iOS sharing-on pause wants one: that process is the receiver',
-        () {
-      expect(
-        wanted(AppLifecycleState.paused, isIOS: true, sharing: true),
-        isTrue,
-        reason: 'refusing here ends background receive, and the R1 consent '
-            'edge could never bring its session back',
-      );
-    });
+    test(
+      'the iOS sharing-on pause wants one: that process is the receiver',
+      () {
+        expect(
+          wanted(AppLifecycleState.paused, isIOS: true, sharing: true),
+          isTrue,
+          reason:
+              'refusing here ends background receive, and the R1 consent '
+              'edge could never bring its session back',
+        );
+      },
+    );
 
-    test('it agrees with the rule that decides the stop, branch for branch',
-        () {
-      for (final isIOS in [true, false]) {
-        for (final sharing in [true, false]) {
-          expect(
-            wanted(AppLifecycleState.paused, isIOS: isIOS, sharing: sharing),
-            !MapShell.shouldStopLiveSyncOnPause(
-              isIOS: isIOS,
-              backgroundSharingEnabled: sharing,
-            ),
-            reason: 'a branch that stops the engine and still wants a '
-                'session restarts it behind its own stop',
-          );
+    test(
+      'it agrees with the rule that decides the stop, branch for branch',
+      () {
+        for (final isIOS in [true, false]) {
+          for (final sharing in [true, false]) {
+            expect(
+              wanted(AppLifecycleState.paused, isIOS: isIOS, sharing: sharing),
+              !MapShell.shouldStopLiveSyncOnPause(
+                isIOS: isIOS,
+                backgroundSharingEnabled: sharing,
+              ),
+              reason:
+                  'a branch that stops the engine and still wants a '
+                  'session restarts it behind its own stop',
+            );
+          }
         }
-      }
-    });
+      },
+    );
 
     test('a detached app wants none, whatever the branch', () {
       for (final isIOS in [true, false]) {
@@ -393,31 +399,34 @@ void main() {
       expect(
         shell.pauseLog,
         ['stop:stillHolding', 'announce:false'],
-        reason: 'the release must be skipped, and the one thing a '
+        reason:
+            'the release must be skipped, and the one thing a '
             'backgrounded user can see must not say the service is sharing',
       );
     });
 
-    test('a release that throws is a session that was not handed over',
-        () async {
-      final logs = LogCapture.install();
-      final announced = <bool>[];
-      await MapShell.handOffMlsSession(
-        untilReleased: () async => false,
-        prompt: () {},
-        engineStop: Future.value(LiveSyncStopOutcome.stopped),
-        releaseSession: () =>
-            throw StateError('boom for mls group deadbeefcafef00ddeadbeef'),
-        announce: ({required handedOff}) => announced.add(handedOff),
-        ownershipWrites: const [],
-        superseded: () => false,
-      );
+    test(
+      'a release that throws is a session that was not handed over',
+      () async {
+        final logs = LogCapture.install();
+        final announced = <bool>[];
+        await MapShell.handOffMlsSession(
+          untilReleased: () async => false,
+          prompt: () {},
+          engineStop: Future.value(LiveSyncStopOutcome.stopped),
+          releaseSession: () =>
+              throw StateError('boom for mls group deadbeefcafef00ddeadbeef'),
+          announce: ({required handedOff}) => announced.add(handedOff),
+          ownershipWrites: const [],
+          superseded: () => false,
+        );
 
-      expect(announced, [false]);
-      logs
-        ..assertContains('handoff failed: StateError')
-        ..assertNoNeedles(['deadbeefcafef00ddeadbeef']);
-    });
+        expect(announced, [false]);
+        logs
+          ..assertContains('handoff failed: StateError')
+          ..assertNoNeedles(['deadbeefcafef00ddeadbeef']);
+      },
+    );
 
     test('an announcement that throws does not escape the pause', () async {
       // It posts a notification and signals the service, synchronously. A
@@ -466,11 +475,9 @@ void main() {
       expect(order, ['seed'], reason: 'premise: the first write is out');
       expect(shell.engines.single.stopCalls, 1);
       expect(shell.service.isRunning, isFalse);
-      expect(
-        shell.pauseLog,
-        ['stop:stopped'],
-        reason: 'nothing is released before the service has been told',
-      );
+      expect(shell.pauseLog, [
+        'stop:stopped',
+      ], reason: 'nothing is released before the service has been told');
 
       firstWrite.complete();
       await paused;
@@ -761,7 +768,8 @@ void main() {
       expect(
         shell.engines,
         hasLength(1),
-        reason: 'a session came up behind the handoff, holding the guard the '
+        reason:
+            'a session came up behind the handoff, holding the guard the '
             'foreground service had just been given',
       );
     });
@@ -788,7 +796,8 @@ void main() {
       expect(
         shell.pauseLog,
         ['stop:stopped'],
-        reason: 'with sharing off no isolate takes this session: a release '
+        reason:
+            'with sharing off no isolate takes this session: a release '
             'would latch the database shut until the next resume',
       );
       expect(shell.service.isRunning, isFalse);
@@ -803,7 +812,8 @@ void main() {
       expect(
         shell.pauseLog,
         ['stop:stopped'],
-        reason: 'nothing reclaims this session on iOS, and the engine must '
+        reason:
+            'nothing reclaims this session on iOS, and the engine must '
             'not keep its REQs for the whole background window',
       );
       expect(shell.service.isRunning, isFalse);
@@ -850,8 +860,7 @@ void main() {
     });
   });
 
-  group('the user comes back while the pause is still stopping the engine',
-      () {
+  group('the user comes back while the pause is still stopping the engine', () {
     test('a stop waiting for the engine to be built: nothing is handed '
         'over, and the app ends with a running, claimed session', () async {
       final shell = _Shell(binding, isIOS: false, backgroundSharing: true);
@@ -875,7 +884,8 @@ void main() {
       expect(
         shell.pauseLog,
         ['stop:idle'],
-        reason: 'the session was released, and the service told to publish, '
+        reason:
+            'the session was released, and the service told to publish, '
             'under an app the user is looking at',
       );
       expect(shell.engines, hasLength(2));
@@ -888,7 +898,8 @@ void main() {
       expect(
         shell.service.isRunning,
         isTrue,
-        reason: 'the resume heal answered for a start the stop then ended: '
+        reason:
+            'the resume heal answered for a start the stop then ended: '
             'no engine, in an app that is in front, until the next heal tick',
       );
       expect(shell.engines.last.foregroundClaims, _claimedOnReturn);
@@ -910,7 +921,8 @@ void main() {
       expect(
         shell.engines,
         hasLength(1),
-        reason: 'a second session was started on the MLS state of one still '
+        reason:
+            'a second session was started on the MLS state of one still '
             'being torn down',
       );
 
@@ -926,8 +938,7 @@ void main() {
       expect(shell.engines.last.foregroundClaims, _claimedOnReturn);
     });
 
-    test('with sharing off the same return ends running and claimed',
-        () async {
+    test('with sharing off the same return ends running and claimed', () async {
       for (final isIOS in [false, true]) {
         final shell = _Shell(binding, isIOS: isIOS, backgroundSharing: false);
         final build = shell.gateNextEngine();
@@ -989,7 +1000,8 @@ void main() {
         expect(
           shell.pauseLog,
           ['stop:stopped'],
-          reason: 'the app does not read `resumed`, so an instantaneous read '
+          reason:
+              'the app does not read `resumed`, so an instantaneous read '
               'releases the session and posts "sharing in the background" '
               'under a visible app whose resume has already run: $unfocused',
         );
@@ -1019,7 +1031,8 @@ void main() {
       expect(
         shell.pauseLog,
         ['stop:stopped', 'stop:stopped', 'release', 'announce:true'],
-        reason: 'the prompt follows the hand-off: two of them start the '
+        reason:
+            'the prompt follows the hand-off: two of them start the '
             "service's cycle twice",
       );
       expect(shell.prompts, 1);
@@ -1028,8 +1041,7 @@ void main() {
       expect(shell.service.isRunning, isFalse);
     });
 
-    test('a second pause with no resume between them: one hand-off',
-        () async {
+    test('a second pause with no resume between them: one hand-off', () async {
       // The app switcher opened over a backgrounded app and dismissed again:
       // `paused`, `inactive`, `paused`. No resume runs.
       final (shell, slow) = await withSlowStop();
@@ -1044,36 +1056,39 @@ void main() {
       await first;
       await second;
 
-      expect(
-        shell.pauseLog,
-        ['stop:stopped', 'stop:stopped', 'release', 'announce:true'],
-      );
+      expect(shell.pauseLog, [
+        'stop:stopped',
+        'stop:stopped',
+        'release',
+        'announce:true',
+      ]);
       expect(slow.stopCalls, 1);
       expect(shell.service.isRunning, isFalse);
     });
 
-    test('a detach does not overtake it: the session is still handed over',
-        () async {
-      // Nothing else would: `_onDetached` stops the engine and releases
-      // nothing, and the foreground service is waiting for the guard.
-      final (shell, slow) = await withSlowStop();
+    test(
+      'a detach does not overtake it: the session is still handed over',
+      () async {
+        // Nothing else would: `_onDetached` stops the engine and releases
+        // nothing, and the foreground service is waiting for the guard.
+        final (shell, slow) = await withSlowStop();
 
-      final paused = shell.pause();
-      await pumpEventQueue();
-      final detached = shell.detach();
-      await pumpEventQueue();
+        final paused = shell.pause();
+        await pumpEventQueue();
+        final detached = shell.detach();
+        await pumpEventQueue();
 
-      slow.stopGate!.complete();
-      await paused;
-      expect(await detached, LiveSyncStopOutcome.stopped);
+        slow.stopGate!.complete();
+        await paused;
+        expect(await detached, LiveSyncStopOutcome.stopped);
 
-      expect(shell.pauseLog, ['stop:stopped', 'release', 'announce:true']);
-      expect(slow.stopCalls, 1);
-    });
+        expect(shell.pauseLog, ['stop:stopped', 'release', 'announce:true']);
+        expect(slow.stopCalls, 1);
+      },
+    );
 
     test('a window on its way back does not overtake it: the pause ends '
-        'whole, and the resume that follows takes the session back',
-        () async {
+        'whole, and the resume that follows takes the session back', () async {
       final (shell, slow) = await withSlowStop();
 
       final paused = shell.pause();
@@ -1090,35 +1105,38 @@ void main() {
       expect(shell.engines.last.foregroundClaims, _claimedOnReturn);
     });
 
-    test('a write the user returned during is the last thing it does',
-        () async {
-      final firstWrite = Completer<void>();
-      final order = <String>[];
-      final shell = _Shell(binding, isIOS: false, backgroundSharing: true)
-        ..ownershipWrites = [
-          () {
-            order.add('seed');
-            return firstWrite.future;
-          },
-          () async => order.add('ownership'),
-        ];
-      expect(await shell.resume(), isTrue);
+    test(
+      'a write the user returned during is the last thing it does',
+      () async {
+        final firstWrite = Completer<void>();
+        final order = <String>[];
+        final shell = _Shell(binding, isIOS: false, backgroundSharing: true)
+          ..ownershipWrites = [
+            () {
+              order.add('seed');
+              return firstWrite.future;
+            },
+            () async => order.add('ownership'),
+          ];
+        expect(await shell.resume(), isTrue);
 
-      final paused = shell.pause();
-      await pumpEventQueue();
-      final healed = shell.resume();
-      firstWrite.complete();
-      await paused;
-      expect(await healed, isTrue);
+        final paused = shell.pause();
+        await pumpEventQueue();
+        final healed = shell.resume();
+        firstWrite.complete();
+        await paused;
+        expect(await healed, isTrue);
 
-      expect(
-        order,
-        ['seed'],
-        reason: 'the ownership write told the service the foreground had '
-            'stood down, after the foreground was back',
-      );
-      expect(shell.pauseLog, ['stop:stopped']);
-    });
+        expect(
+          order,
+          ['seed'],
+          reason:
+              'the ownership write told the service the foreground had '
+              'stood down, after the foreground was back',
+        );
+        expect(shell.pauseLog, ['stop:stopped']);
+      },
+    );
   });
 
   // The consent watcher is installed on EVERY iOS pause, the one that kept
@@ -1136,7 +1154,8 @@ void main() {
       expect(
         shell.engines.single.stopCalls,
         0,
-        reason: 'a healthy paused session was stopped, to be started again '
+        reason:
+            'a healthy paused session was stopped, to be started again '
             'from the background with the foreground-shaped REQ set',
       );
       expect(shell.engines, hasLength(1));
@@ -1235,6 +1254,7 @@ void main() {
         maintenance: _NothingToMaintain(),
         stagger: PublishStagger.none(),
         shutdownPublishPool: () async {},
+        gate: fakeSendsGate(),
         burstEnabled: () => true,
         onOpenOutcome: (_) {},
       );
@@ -1271,6 +1291,7 @@ void main() {
       nostrGroupId: Uint8List.fromList(circle.nostrGroupId),
       senderPubkey: sender,
       content: '{}',
+      changeNewlyAccepted: false,
     );
 
     /// A running session whose streamed locations are ingested by a real
@@ -1320,61 +1341,64 @@ void main() {
       return (service, engine, sharing, store);
     }
 
-    test('is empty once the stop has completed, whatever arrived meanwhile',
-        () async {
-      final (service, engine, sharing, store) = await streaming();
-      store.park = Completer<void>();
-      // One handler parked inside the store write, one queued behind it.
-      engine.controller
-        ..add(located('peer-a'))
-        ..add(located('peer-b'));
-      await pumpEventQueue();
-      expect(store.upserts, 1, reason: 'premise: the first is mid-write');
+    test(
+      'is empty once the stop has completed, whatever arrived meanwhile',
+      () async {
+        final (service, engine, sharing, store) = await streaming();
+        store.park = Completer<void>();
+        // One handler parked inside the store write, one queued behind it.
+        engine.controller
+          ..add(located('peer-a'))
+          ..add(located('peer-b'));
+        await pumpEventQueue();
+        expect(store.upserts, 1, reason: 'premise: the first is mid-write');
 
-      // The pause: the stop first, the drop in the same run.
-      final stopping = service.stop();
-      sharing.onAppPaused();
-      expect(await stopping, LiveSyncStopOutcome.stopped);
-      expect(sharing.debugCachedLocationCount, 0);
+        // The pause: the stop first, the drop in the same run.
+        final stopping = service.stop();
+        sharing.onAppPaused();
+        expect(await stopping, LiveSyncStopOutcome.stopped);
+        expect(sharing.debugCachedLocationCount, 0);
 
-      // Both handlers outlive the stop.
-      store.park!.complete();
-      await pumpEventQueue();
+        // Both handlers outlive the stop.
+        store.park!.complete();
+        await pumpEventQueue();
 
-      expect(
-        sharing.debugCachedLocationCount,
-        0,
-        reason: 'a coordinate was merged into the cache of a paused process: '
-            'by the handler that was mid-write when the drop ran, or by the '
-            'one that had not started yet',
-      );
-      expect(await sharing.cachedLocations(circle), isEmpty);
-      expect(
-        store.lastKnownRows.map((row) => row['senderPubkey']),
-        ['peer-a', 'peer-b'],
-        reason: 'both are persisted: a pause ends no identity, so the one '
-            'that began after the stop is not dropped whole — it reaches the '
-            'store and stays out of the closed cache',
-      );
+        expect(
+          sharing.debugCachedLocationCount,
+          0,
+          reason:
+              'a coordinate was merged into the cache of a paused process: '
+              'by the handler that was mid-write when the drop ran, or by the '
+              'one that had not started yet',
+        );
+        expect(await sharing.cachedLocations(circle), isEmpty);
+        expect(
+          store.lastKnownRows.map((row) => row['senderPubkey']),
+          ['peer-a', 'peer-b'],
+          reason:
+              'both are persisted: a pause ends no identity, so the one '
+              'that began after the stop is not dropped whole — it reaches the '
+              'store and stays out of the closed cache',
+        );
 
-      // The resume opens it, and the store gives back what it was given.
-      sharing.onAppResumed();
-      store.snapshotLastKnownRows = [
-        for (final row in store.lastKnownRows)
-          DecryptedLocation(
-            senderPubkey: row['senderPubkey']! as String,
-            latitude: row['latitude']! as double,
-            longitude: row['longitude']! as double,
-            geohash: row['geohash']! as String,
-            timestamp: row['timestamp']! as DateTime,
-            expiresAt: row['expiresAt']! as DateTime,
-          ),
-      ];
-      expect(await sharing.cachedLocations(circle), hasLength(2));
-    });
+        // The resume opens it, and the store gives back what it was given.
+        sharing.onAppResumed();
+        store.snapshotLastKnownRows = [
+          for (final row in store.lastKnownRows)
+            DecryptedLocation(
+              senderPubkey: row['senderPubkey']! as String,
+              latitude: row['latitude']! as double,
+              longitude: row['longitude']! as double,
+              geohash: row['geohash']! as String,
+              timestamp: row['timestamp']! as DateTime,
+              expiresAt: row['expiresAt']! as DateTime,
+            ),
+        ];
+        expect(await sharing.cachedLocations(circle), hasLength(2));
+      },
+    );
 
-    test('takes what the engine streams while the app is in front',
-        () async {
+    test('takes what the engine streams while the app is in front', () async {
       // Anti-vacuity for the test above: the same chain, with no pause.
       final (service, engine, sharing, store) = await streaming();
       engine.controller.add(located('peer-a'));
@@ -1385,56 +1409,61 @@ void main() {
       await service.stop();
     });
 
-    test('is not refilled from the store by a read that was in flight',
-        () async {
-      final (service, _, sharing, store) = await streaming();
-      store
-        ..snapshotLastKnownRows = [
-          DecryptedLocation(
-            senderPubkey: 'peer-a',
-            latitude: 1,
-            longitude: 2,
-            geohash: 'g',
-            timestamp: t0,
-            expiresAt: t0.add(const Duration(hours: 1)),
-          ),
-        ]
-        ..parkSnapshot = Completer<void>();
-      final reading = sharing.cachedLocations(circle);
-      await pumpEventQueue();
+    test(
+      'is not refilled from the store by a read that was in flight',
+      () async {
+        final (service, _, sharing, store) = await streaming();
+        store
+          ..snapshotLastKnownRows = [
+            DecryptedLocation(
+              senderPubkey: 'peer-a',
+              latitude: 1,
+              longitude: 2,
+              geohash: 'g',
+              timestamp: t0,
+              expiresAt: t0.add(const Duration(hours: 1)),
+            ),
+          ]
+          ..parkSnapshot = Completer<void>();
+        final reading = sharing.cachedLocations(circle);
+        await pumpEventQueue();
 
-      sharing.onAppPaused();
-      store.parkSnapshot!.complete();
+        sharing.onAppPaused();
+        store.parkSnapshot!.complete();
 
-      expect(await reading, isEmpty);
-      expect(
-        sharing.debugCachedLocationCount,
-        0,
-        reason: 'every last-known row went back into the cache the pause '
-            'had just dropped',
-      );
-      await service.stop();
-    });
+        expect(await reading, isEmpty);
+        expect(
+          sharing.debugCachedLocationCount,
+          0,
+          reason:
+              'every last-known row went back into the cache the pause '
+              'had just dropped',
+        );
+        await service.stop();
+      },
+    );
   });
 
   group('no session comes up behind the pause', () {
-    test('a start the pause finds in flight is ended, then handed over',
-        () async {
-      final starting = FakeLiveSyncEngine()..startGate = Completer<void>();
-      final shell = _Shell(binding, isIOS: false, backgroundSharing: true)
-        ..nextEngine(starting);
-      final first = shell.resume();
-      await pumpEventQueue();
-      expect(starting.calls, ['start'], reason: 'premise: still connecting');
+    test(
+      'a start the pause finds in flight is ended, then handed over',
+      () async {
+        final starting = FakeLiveSyncEngine()..startGate = Completer<void>();
+        final shell = _Shell(binding, isIOS: false, backgroundSharing: true)
+          ..nextEngine(starting);
+        final first = shell.resume();
+        await pumpEventQueue();
+        expect(starting.calls, ['start'], reason: 'premise: still connecting');
 
-      // The gate is never opened: only the pause can end this start.
-      await shell.pause();
+        // The gate is never opened: only the pause can end this start.
+        await shell.pause();
 
-      expect(await first, isFalse);
-      expect(starting.calls, ['start', 'stop']);
-      expect(shell.pauseLog, ['stop:stopped', 'release', 'announce:true']);
-      expect(shell.service.isRunning, isFalse);
-    });
+        expect(await first, isFalse);
+        expect(starting.calls, ['start', 'stop']);
+        expect(shell.pauseLog, ['stop:stopped', 'release', 'announce:true']);
+        expect(shell.service.isRunning, isFalse);
+      },
+    );
 
     test('a restart between its own stop and its start', () async {
       final inbox = Completer<List<String>>();
@@ -1457,7 +1486,8 @@ void main() {
       expect(
         shell.engines,
         isEmpty,
-        reason: 'the restart went on to start a session in a backgrounded '
+        reason:
+            'the restart went on to start a session in a backgrounded '
             'process, behind the handoff',
       );
     });
@@ -1503,17 +1533,21 @@ class _NothingToPublish implements BurstPublisher {
   void recordBurstPublishSkipped(Iterable<Circle> circles) {}
 
   @override
-  Future<void> publishInBurst(Circle circle, BurstFix fix) async {}
+  Future<void> publishInBurst(
+    Circle circle,
+    BurstFix fix, {
+    required BigInt? sendsEpoch,
+  }) async {}
 }
 
 /// A burst's maintenance, with nothing due.
 class _NothingToMaintain implements BurstMaintenance {
   @override
-  Future<void> runKeyPackageIfDue(DateTime now) async {}
+  Future<void> runRelayListIfDue(
+    DateTime now,
+    BackgroundSendsRead sends,
+  ) async {}
 
   @override
-  Future<void> runRelayListIfDue(DateTime now) async {}
-
-  @override
-  Future<void> carryOnLeaves() async {}
+  Future<void> carryOnLeaves(BackgroundSendsRead background) async {}
 }
