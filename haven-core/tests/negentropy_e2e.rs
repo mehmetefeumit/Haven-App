@@ -8,130 +8,70 @@
 //! ends, and that a commit a relay's cap buried below the live plane's floor is
 //! recovered.
 //!
-//! No wait here is a sleep standing in for a duration: each is a bounded wait
-//! on a condition, or on the wall clock crossing a second the test needs
-//! crossed.
+//! No wait here stands in for a duration, and none is for the wall clock to
+//! cross a second: each event is dated where its test needs it, and each wait
+//! is a bounded one on a condition.
 
 mod cargo_graph;
+mod catchup_world;
 mod helpers;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
-use haven_core::location::LocationMessage;
+use catchup_world::{
+    dated, owes_again, resolve, sweep, sweep_over, took_in, world, Admits, OnlyLoopback,
+    SeededRelay, AMPLE_SECS,
+};
+use cgka_traits::maintenance::MonotonicClock;
+use haven_core::circle::CircleManager;
+use haven_core::nostr::mls::reconciliation_inventory;
 use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::catchup::{
-    run_catchup_all_circles, run_refused_refetch, CATCHUP_MAX_PAGES_PER_CIRCLE,
+    run_refused_refetch, CATCHUP_MAX_EVENTS_PER_PAGE, CATCHUP_MAX_PAGES_PER_CIRCLE,
 };
-use haven_core::relay::live_sync::{group_cursor_stream, CircleSpec, Claim, LiveSyncCore};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
+use haven_core::relay::fanout::EvolutionStatus;
+use haven_core::relay::live_sync::{
+    group_cursor_stream, CircleSpec, Claim, LiveSyncCore, StopOutcome,
+};
 use haven_core::relay::negentropy::{
-    NEG_NEGOTIATION_WAIT, NEG_PASS_SPACING_MS, NEG_REPLAY_BATCH, NEG_ROUTES_PER_PASS,
-    NEG_ROUTE_WAIT, NEG_SET_LIMIT, NEG_WINDOW_SECS,
+    set_pass_clock_for_test, set_route_after_for_test, NEG_NEGOTIATION_WAIT, NEG_PASS_SPACING_MS,
+    NEG_REPLAY_BATCH, NEG_ROUTES_PER_PASS, NEG_ROUTE_WAIT, NEG_SET_LIMIT, NEG_WINDOW_SECS,
 };
-use haven_core::relay::{allow_ws_loopback_for_test, RelayManager};
+use haven_core::relay::scripted_relay::{Frame as Scripted, ScriptedRelay};
+use haven_core::relay::RelayManager;
+use helpers::drive::{epoch, ngid, reads, sealed_by, MemberClocks};
 use helpers::neg_wire::{Dir, Frame, NegPolicy, NegWire};
-use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log, haven_core_lines};
-use nostr::prelude::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
-use nostr_memory::MemoryDatabase;
-use nostr_relay_builder::prelude::MemoryDatabaseOptions;
-use nostr_sdk::local_relay::{LocalRelay, RelayBuilder};
-use nostr_sdk::prelude::NostrDatabase;
-use tempfile::TempDir;
+use helpers::signals::within;
+use helpers::stranded::{mls_db, unopenable_at};
+use helpers::{
+    assert_no_needles, assert_some_line_from, capture_haven_log, found_circle, haven_core_lines,
+    invitable, joins, CircleMember,
+};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Harness
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// A relay that speaks NIP-77, whose store the test seeds directly, with the
-/// default 500-event cap on a REQ that names no `limit`.
-struct SeededRelay {
-    _relay: LocalRelay,
-    url: String,
-    db: MemoryDatabase,
-}
-
-/// Holds every REQ until `open` reads true.
-#[derive(Debug)]
-struct HeldQueries {
-    open: tokio::sync::watch::Receiver<bool>,
-}
-
-impl nostr_sdk::local_relay::QueryPolicy for HeldQueries {
-    fn admit_query<'a>(
-        &'a self,
-        _query: &'a nostr::prelude::Filter,
-        _addr: &'a std::net::SocketAddr,
-    ) -> nostr::util::BoxedFuture<'a, nostr_relay_builder::builder::PolicyResult> {
-        Box::pin(async move {
-            let _ = self.open.clone().wait_for(|open| *open).await;
-            nostr_relay_builder::builder::PolicyResult::Accept
-        })
-    }
-}
-
-impl SeededRelay {
-    async fn run() -> Self {
-        Self::with(RelayBuilder::default()).await
-    }
-
-    /// A relay that answers no REQ until `open` reads true.
-    async fn held(open: tokio::sync::watch::Receiver<bool>) -> Self {
-        Self::with(RelayBuilder::default().query_policy(HeldQueries { open })).await
-    }
-
-    /// A relay that sends at most `cap` events for any REQ, whether it names
-    /// a `limit` or not, newest first, and then ends the answer with `EOSE`:
-    /// strfry's `maxFilterLimit`.
-    async fn capped(cap: usize) -> Self {
-        Self::with(
-            RelayBuilder::default()
-                .max_filter_limit(cap)
-                .default_filter_limit(cap),
-        )
-        .await
-    }
-
-    async fn with(builder: RelayBuilder) -> Self {
-        let _ = allow_ws_loopback_for_test();
-        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
-            events: true,
-            max_events: None,
-        });
-        // `nostr-relay-builder` picks a free port when the relay is built and
-        // binds it only when it runs, so a socket another test opened in
-        // between can take it: that port is lost, and a fresh one is picked.
-        let mut tries = 0;
-        let relay = loop {
-            let relay = LocalRelay::new(builder.clone().database(db.clone()));
-            match relay.run().await {
-                Ok(()) => break relay,
-                Err(nostr_relay_builder::Error::IO(error))
-                    if error.kind() == std::io::ErrorKind::AddrInUse && tries < 8 =>
-                {
-                    tries += 1;
-                }
-                Err(error) => panic!("seeded relay: {error:?}"),
-            }
-        };
-        let url = relay.url().await.to_string();
-        Self {
-            _relay: relay,
-            url,
-            db,
+/// A relay that speaks NIP-77 and sends at most `cap` events, newest first,
+/// for any `REQ`, whether it names a `limit` or not, and then ends the answer
+/// with `EOSE`: strfry's `maxFilterLimit`. A NIP-77 session is told of every
+/// event.
+async fn capped_relay(cap: usize) -> SeededRelay {
+    SeededRelay::judging(move |query| {
+        if query.limit != Some(NEG_SET_LIMIT) {
+            query.limit = Some(query.limit.map_or(cap, |limit| limit.min(cap)));
         }
-    }
+        Admits::Serve
+    })
+    .await
+}
 
-    async fn seed(&self, events: &[Event]) {
-        for event in events {
-            assert!(
-                self.db.save_event(event).await.expect("seed").is_success(),
-                "the relay must hold every seeded event"
-            );
-        }
-    }
+/// A relay that answers nothing until `open` reads true.
+async fn held_relay(open: tokio::sync::watch::Receiver<bool>) -> SeededRelay {
+    SeededRelay::judging(move |_| Admits::Once(open.clone())).await
 }
 
 /// `count` `kind:445`s dated `secs`, each under its own key, carrying two `h`
@@ -139,32 +79,47 @@ impl SeededRelay {
 fn junk(h: &str, count: usize, secs: u64) -> Vec<Event> {
     (0..count)
         .map(|i| {
-            EventBuilder::new(Kind::Custom(445), format!("anVuaw-{i}"))
-                .tags(vec![
-                    Tag::parse(["h", h]).unwrap(),
-                    Tag::parse(["h", &hex::encode([0x11u8; 32])]).unwrap(),
-                ])
-                .custom_created_at(Timestamp::from(secs))
-                .sign_with_keys(&Keys::generate())
-                .unwrap()
+            signed(
+                &format!("anVuaw-{i}"),
+                vec![h_tag(h), h_tag(&hex::encode([0x11u8; 32]))],
+                secs,
+            )
         })
         .collect()
 }
+
+fn h_tag(h: &str) -> Tag {
+    Tag::parse(["h", h]).expect("a tag")
+}
+
+/// A `kind:445` under a key of its own.
+fn signed(content: &str, tags: Vec<Tag>, secs: u64) -> Event {
+    EventBuilder::new(Kind::MlsGroupMessage, content)
+        .tags(tags)
+        .custom_created_at(Timestamp::from(secs))
+        .finalize(&Keys::generate())
+        .expect("sign")
+}
+
+/// A `kind:445` of two days ago that expired yesterday, as a peer's location
+/// of then has: a relay that does not apply NIP-40 still reports it.
+fn expired_location(h: &str) -> Event {
+    signed(
+        "ZXhwaXJlZA",
+        vec![h_tag(h), Tag::expiration(Timestamp::from(now_secs() - DAY))],
+        now_secs() - 2 * DAY,
+    )
+}
+
+const DAY: u64 = 86_400;
 
 fn now_secs() -> u64 {
     Timestamp::now().as_secs()
 }
 
-/// Blocks until the wall clock has ticked strictly past `secs`.
-async fn wait_until_after(secs: u64) {
-    while now_secs() <= secs {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-/// Waits (bounded) until `cond` holds; whether it held.
+/// Waits (bounded) until `cond`, which has no signal, holds; whether it held.
 async fn poll_until(mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while !cond() {
         if tokio::time::Instant::now() >= deadline {
             return false;
@@ -174,45 +129,49 @@ async fn poll_until(mut cond: impl FnMut() -> bool) -> bool {
     true
 }
 
-async fn mint_member(inbox: &[String]) -> (Arc<CircleManager>, Keys, MemberKeyPackage, TempDir) {
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let mgr = CircleManager::new_unencrypted(dir.path(), &keys).unwrap();
-    let member = package_of(&mgr, &keys, inbox).await;
-    (Arc::new(mgr), keys, member, dir)
+/// An uptime that stands still.
+struct Stopped;
+
+impl MonotonicClock for Stopped {
+    fn elapsed(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
-async fn package_of(mgr: &CircleManager, keys: &Keys, inbox: &[String]) -> MemberKeyPackage {
-    let kp_event = build_kp_maintenance_events(
-        mgr.session(),
-        keys,
-        &["wss://kp.example.com".to_string()],
-        None,
-        None,
+/// A member whose convergence window ends by itself, as a device's does, and
+/// whose uptime does not pass: the self-update a joiner owes waits on it, so
+/// no foreground here makes one, however slow the machine.
+fn device() -> CircleMember {
+    let (keys, clocks) = (Keys::generate(), MemberClocks::running());
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let mut options = clocks.options();
+    options.uptime = Arc::new(Stopped);
+    let circle = CircleManager::new_on_clocks_for_test(
+        dir.path(),
+        &keys,
+        Arc::new(RelayManager::new()),
+        Arc::default(),
+        options,
     )
-    .await
-    .expect("member key package")
-    .event;
-    MemberKeyPackage {
-        key_package_event: kp_event,
-        inbox_relays: inbox.to_vec(),
-        nip65_relays: vec![],
-        nip65_write_relays: vec![],
+    .expect("the member's stores open");
+    CircleMember {
+        circle: Arc::new(circle),
+        keys,
+        dir,
+        clocks,
     }
 }
 
 /// Alice (admin) and Bob, real co-members of one or more circles.
 struct Pair {
-    alice: Arc<CircleManager>,
-    alice_keys: Keys,
-    bob: Arc<CircleManager>,
-    bob_keys: Keys,
-    _dirs: Vec<TempDir>,
+    alice: CircleMember,
+    bob: CircleMember,
+    _loopback: OnlyLoopback,
 }
 
 /// One circle of a [`Pair`].
 struct Joined {
-    mls_group_id: GroupId,
+    group: GroupId,
     nostr_group_id: [u8; 32],
 }
 
@@ -222,85 +181,60 @@ impl Joined {
     }
 }
 
-async fn pair() -> Pair {
-    let (bob, bob_keys, _, bob_dir) =
-        mint_member(&["wss://member-inbox.example.com".to_string()]).await;
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
+fn pair() -> Pair {
+    let _ = world();
     Pair {
-        alice,
-        alice_keys,
-        bob,
-        bob_keys,
-        _dirs: vec![alice_dir, bob_dir],
+        alice: CircleMember::new(),
+        bob: device(),
+        _loopback: OnlyLoopback,
     }
 }
 
 impl Pair {
     /// A circle Alice founds on `relays` and Bob joins.
     async fn circle(&self, relays: &[String]) -> Joined {
-        let member = package_of(
-            &self.bob,
-            &self.bob_keys,
-            &["wss://member-inbox.example.com".to_string()],
-        )
-        .await;
-        let result = self
-            .alice
-            .create_circle(
-                &self.alice_keys,
-                vec![member],
-                &CircleConfig::new("Reconciled Circle").with_relays(relays.to_vec()),
-            )
-            .await
-            .expect("create circle");
-        let _ = self.alice.land_staged_for_test().await;
-        let welcome = result
-            .welcome_events
-            .iter()
-            .find(|w| w.recipient_pubkey == self.bob_keys.public_key().to_hex())
-            .expect("welcome for bob");
-        self.bob
-            .process_gift_wrapped_invitation(&self.bob_keys, &welcome.event)
-            .await
-            .expect("process welcome");
-        self.bob
-            .accept_invitation(&welcome.event.id)
-            .await
-            .expect("accept");
+        let relays: Vec<&str> = relays.iter().map(String::as_str).collect();
+        let group = found_circle(&self.alice, &[&self.bob], &relays).await;
         Joined {
-            mls_group_id: result.circle.mls_group_id.clone(),
-            nostr_group_id: result.circle.nostr_group_id,
+            nostr_group_id: ngid(&self.alice, &group),
+            group,
         }
     }
 
-    /// One confirmed admin commit of Alice's in `circle`, keeping its relays.
-    async fn commit(&self, circle: &Joined, relays: &[String]) -> Event {
-        self.alice
-            .update_relays_for_test(&circle.mls_group_id, relays)
+    /// One confirmed admin commit of Alice's in `circle`, keeping its relays,
+    /// as she would have sent it at `secs`.
+    async fn commit_at(&self, circle: &Joined, relays: &[String], secs: u64) -> Event {
+        let commit = self
+            .alice
+            .circle
+            .update_relays_for_test(&circle.group, relays)
             .await
-            .expect("alice makes a commit")
+            .expect("alice makes a commit");
+        dated(&commit, Timestamp::from(secs))
     }
 
-    async fn bob_epoch(&self, circle: &Joined) -> u64 {
+    fn bob_epoch(&self, circle: &Joined) -> u64 {
+        epoch(&self.bob, &circle.group)
+    }
+
+    fn bob_cursor(&self, circle: &Joined) -> Option<i64> {
         self.bob
-            .group_epoch(&circle.mls_group_id)
-            .await
-            .expect("epoch")
+            .circle
+            .read_sync_cursor(&group_cursor_stream(&circle.hex()))
+            .expect("the cursor is read")
     }
 }
 
 /// Steps the clock a pass's spacing is read on past the spacing, so the next
 /// wake may begin a pass.
-fn step_pass_clock(mgr: &CircleManager, at_ms: &mut u64) {
+fn step_pass_clock(member: &CircleMember, at_ms: &mut u64) {
     *at_ms += NEG_PASS_SPACING_MS + 1_000;
-    mgr.session().set_legacy_clock_for_test(*at_ms);
+    set_pass_clock_for_test(member.circle.receive_state(), *at_ms);
 }
 
-fn start_clock(mgr: &CircleManager) -> u64 {
+fn start_clock(member: &CircleMember) -> u64 {
     let at = now_secs() * 1_000;
-    mgr.session().set_legacy_clock_for_test(at);
+    set_pass_clock_for_test(member.circle.receive_state(), at);
     at
 }
 
@@ -372,19 +306,24 @@ fn by_id_asks(wire: &NegWire) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// A circle whose commit Bob has not applied, under a pile of junk in the
-/// second above it that fills every page the pager can ask for: the commit is
-/// reachable by NIP-77 alone. Returns the commit.
+/// A commit Bob has not applied, under a pile of junk in the second above it
+/// that fills every page the pager can ask for and every answer of a relay
+/// that cuts one at a page: the commit is reachable by NIP-77 alone. Both are
+/// inside what a burst or a foreground entry asks for again, so it is the
+/// relay's cap that buries the commit. Each of `relays` holds the pile, and
+/// the first the commit too.
 async fn bury(pair: &Pair, circle: &Joined, relays: &[&SeededRelay], urls: &[String]) -> Event {
-    let commit = pair.commit(circle, urls).await;
-    let above = commit.created_at.as_secs() + 1;
+    let at = now_secs() - 30;
+    let commit = pair.commit_at(circle, urls, at).await;
+    let pile = junk(&circle.hex(), CATCHUP_MAX_EVENTS_PER_PAGE, at + 1);
     for relay in relays {
-        relay.seed(&junk(&circle.hex(), 500, above)).await;
+        relay.seed(&pile).await;
     }
-    wait_until_after(above).await;
+    relays[0].seed(std::slice::from_ref(&commit)).await;
     commit
 }
 
+/// Reads `file`, a path beside `package`'s manifest.
 fn crate_source(package: &str, file: &str) -> String {
     let metadata = cargo_graph::host_metadata();
     let manifest = metadata["packages"]
@@ -402,49 +341,47 @@ fn crate_source(package: &str, file: &str) -> String {
 // The pins
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Haven's pass is a port of MDK's, with MDK's numbers: an MDK bump that moves
-/// one fails here and is re-read before it lands. The refusal texts are the
-/// pool's and negentropy's own, as compared.
+/// Where MDK has a number for what Haven's pass does, the pass runs on MDK's:
+/// an MDK bump that moves one fails here and is re-read before it lands. The
+/// waits and the batch are Haven's own, and are what the power plan's and the
+/// tracker's figures rest on. The refusal texts are the SDK's and
+/// negentropy's own, as compared.
 #[test]
 fn neg_constants_match_mdk() {
-    let adapter = crate_source("transport-nostr-adapter", "src/sdk_client.rs");
-    for (literal, ours) in [
-        (
-            format!(
-                "const SDK_RECONCILIATION_WAIT: Duration = Duration::from_secs({});",
-                NEG_ROUTE_WAIT.as_secs()
-            ),
-            "NEG_ROUTE_WAIT",
-        ),
-        (
-            format!(
-                "const SDK_RECONCILIATION_NEGOTIATION_WAIT: Duration = Duration::from_millis({});",
-                NEG_NEGOTIATION_WAIT.as_millis()
-            ),
-            "NEG_NEGOTIATION_WAIT",
-        ),
-        (
-            format!("const SDK_RECONCILIATION_REPLAY_BATCH: usize = {NEG_REPLAY_BATCH};"),
-            "NEG_REPLAY_BATCH",
-        ),
-        (
-            "const SDK_RECONCILIATION_SET_LIMIT: usize = 16_384;".to_string(),
-            "NEG_SET_LIMIT",
-        ),
-    ] {
-        assert!(adapter.contains(&literal), "{ours} no longer matches MDK's");
-    }
     assert_eq!(
         NEG_SET_LIMIT,
         storage_sqlite::TRANSPORT_RECONCILIATION_MAX_ITEMS_PER_ROUTE
+    );
+    assert!(
+        crate_source("transport-nostr-adapter", "src/compare/mod.rs")
+            .contains("pub const COMPARE_SET_LIMIT: usize = 16_384;")
+            && NEG_SET_LIMIT == 16_384,
+        "NEG_SET_LIMIT no longer matches MDK's comparison"
     );
     assert_eq!(
         NEG_WINDOW_SECS,
         storage_sqlite::TRANSPORT_RECONCILIATION_RETENTION_SECS
     );
+    // `marmot-app` is not in Haven's graph, and its source is in the same
+    // checkout.
+    assert!(
+        crate_source(
+            "transport-nostr-adapter",
+            "../marmot-app/src/client/sync.rs"
+        )
+        .contains(&format!(
+            "const TRANSPORT_RECONCILIATION_QUANTUM: Duration = Duration::from_secs({});",
+            NEG_PASS_SPACING_MS / 1_000
+        )),
+        "NEG_PASS_SPACING_MS no longer matches MDK's quantum"
+    );
+    assert_eq!(NEG_ROUTE_WAIT, Duration::from_secs(2));
+    assert_eq!(NEG_NEGOTIATION_WAIT, Duration::from_millis(500));
+    assert_eq!(NEG_REPLAY_BATCH, 128);
     assert_eq!(NEG_ROUTES_PER_PASS, 4);
-    assert!(crate_source("nostr-relay-pool", "src/relay/error.rs")
-        .contains(r#"Self::NegentropyNotSupported => f.write_str("negentropy not supported"),"#));
+    assert!(crate_source("nostr-sdk", "src/error.rs").contains(
+        r#"Self::with_static_message(ErrorKind::Unsupported, "negentropy not supported")"#
+    ));
     assert!(crate_source("negentropy", "src/error.rs")
         .contains(r#"write!(f, "server does not support our negentropy protocol version")"#));
 }
@@ -463,40 +400,37 @@ async fn a_negentropy_session_advertises_nothing_the_device_holds() {
     let wire_a = NegWire::in_front_of(&relay_a.url, NegPolicy::Forward).await;
     let wire_b = NegWire::in_front_of(&relay_b.url, NegPolicy::Forward).await;
     let urls = vec![wire_a.url.clone(), wire_b.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
-    let commit = pair.commit(&circle, &urls).await;
-    relay_a.seed(std::slice::from_ref(&commit)).await;
-    let above = commit.created_at.as_secs() + 1;
-    let pile = junk(&circle.hex(), 500, above);
-    relay_a.seed(&pile).await;
-    relay_b.seed(&pile).await;
-    pair.bob
-        .session()
-        .record_neg_items_for_test(
-            circle.nostr_group_id,
-            &pile[..3]
-                .iter()
-                .map(|event| (event.id, event.created_at.as_secs()))
-                .collect::<Vec<_>>(),
-        )
-        .await;
-    assert_eq!(
-        pair.bob
-            .session()
-            .neg_inventory_for_test(circle.nostr_group_id)
+    let commit = bury(&pair, &circle, &[&relay_a, &relay_b], &urls).await;
+    // Under the commit, where the pager does not see them: only the
+    // inventory says Bob holds them.
+    let below = Timestamp::from(commit.created_at.as_secs() - 1);
+    let held: Vec<Event> = (0..3)
+        .map(|index| unopenable_at(&commit, index, below))
+        .collect();
+    for event in &held {
+        let _ = pair
+            .bob
+            .circle
+            .ingest_for_test(event)
             .await
-            .len(),
-        3,
+            .expect("the ingest runs");
+    }
+    relay_a.seed(&held).await;
+    relay_b.seed(&held).await;
+    let inventory = reconciliation_inventory(pair.bob.host(), &circle.nostr_group_id, now_secs())
+        .expect("the inventory is read");
+    assert!(
+        inventory == held.iter().map(|event| event.id).collect(),
         "premise: the device holds ids of this routing"
     );
-    wait_until_after(above).await;
-    let before = pair.bob_epoch(&circle).await;
+    let before = pair.bob_epoch(&circle);
 
-    let _ = run_catchup_all_circles(&pair.bob, &RelayManager::new(), 60).await;
+    let _ = sweep(&pair.bob).await;
 
     assert_eq!(
-        pair.bob_epoch(&circle).await,
+        pair.bob_epoch(&circle),
         before + 1,
         "premise: the pass recovered the commit"
     );
@@ -520,14 +454,12 @@ async fn a_negentropy_session_advertises_nothing_the_device_holds() {
             );
         }
     }
-    assert_eq!(
-        by_id_asks(&wire_a),
-        vec![vec![commit.id.to_hex()]],
+    assert!(
+        by_id_asks(&wire_a) == [[commit.id.to_hex()]],
         "the relay that holds the commit is asked for it, and for nothing else"
     );
-    assert_eq!(
-        by_id_asks(&wire_b),
-        Vec::<Vec<String>>::new(),
+    assert!(
+        by_id_asks(&wire_b).is_empty(),
         "a relay is asked by id only for ids it reported itself"
     );
     let ask = wire_a
@@ -535,9 +467,8 @@ async fn a_negentropy_session_advertises_nothing_the_device_holds() {
         .into_iter()
         .find_map(|frame| frame.json().filter(|json| json[2].get("ids").is_some()))
         .unwrap();
-    assert_eq!(
-        ask[2]["#h"][0],
-        circle.hex(),
+    assert!(
+        ask[2]["#h"][0] == circle.hex(),
         "the by-id ask names its circle"
     );
 }
@@ -549,27 +480,18 @@ async fn a_negentropy_session_advertises_nothing_the_device_holds() {
 async fn the_ask_never_consults_what_another_circle_processed() {
     let probed = SeededRelay::run().await;
     let other_relay = SeededRelay::run().await;
-    let pair = pair().await;
+    let pair = pair();
     let other = pair.circle(std::slice::from_ref(&other_relay.url)).await;
-    let (theirs, _, _) = pair
-        .alice
-        .seal_location_for_test(&other.mls_group_id, &LocationMessage::new(48.85, 2.35))
-        .await
-        .expect("alice seals in the other circle");
-    pair.bob
-        .session()
-        .process_event(&theirs)
-        .await
-        .expect("bob processes it there");
+    let theirs = sealed_by(&pair.alice, &other.group, 48.85).await;
     assert!(
-        pair.bob.session().engine_processed(&theirs.id),
+        reads(&pair.bob, &theirs).await && took_in(&pair.bob, &other.group, &theirs.id).await,
         "premise: the id is processed on this device"
     );
     let wire =
         NegWire::in_front_of(&probed.url, NegPolicy::Answer(vec![theirs.id.to_bytes()])).await;
     let _probed_circle = pair.circle(std::slice::from_ref(&wire.url)).await;
 
-    let _ = run_catchup_all_circles(&pair.bob, &RelayManager::new(), 60).await;
+    let _ = sweep(&pair.bob).await;
 
     assert!(
         by_id_asks(&wire)
@@ -587,16 +509,16 @@ async fn the_ask_never_consults_what_another_circle_processed() {
 async fn negentropy_subscription_ids_are_not_stable_across_sessions() {
     let relay = SeededRelay::run().await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
-    let pair = pair().await;
+    let pair = pair();
     let first = pair.circle(std::slice::from_ref(&wire.url)).await;
     let second = pair.circle(std::slice::from_ref(&wire.url)).await;
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
-    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let _ = sweep_over(&pair.bob, &pool).await;
     step_pass_clock(&pair.bob, &mut at);
-    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let _ = sweep_over(&pair.bob, &pool).await;
     step_pass_clock(&pair.bob, &mut at);
-    let _ = run_catchup_all_circles(&pair.bob, &RelayManager::new(), 60).await;
+    let _ = sweep(&pair.bob).await;
 
     let opens = wire.frames_of(Dir::ToRelay, "NEG-OPEN");
     assert_eq!(
@@ -612,8 +534,8 @@ async fn negentropy_subscription_ids_are_not_stable_across_sessions() {
     let secrets = [
         first.hex(),
         second.hex(),
-        pair.bob_keys.public_key().to_hex(),
-        pair.alice_keys.public_key().to_hex(),
+        pair.bob.pubkey_hex(),
+        pair.alice.pubkey_hex(),
     ];
     for id in &ids {
         assert!(
@@ -655,7 +577,7 @@ async fn a_relay_that_declines_negentropy_is_asked_once_per_process() {
     )
     .await;
     let silent = NegWire::in_front_of(&relays[2].url, NegPolicy::Silent).await;
-    let pair = pair().await;
+    let pair = pair();
     let _circle = pair
         .circle(&[
             declining.url.clone(),
@@ -666,10 +588,10 @@ async fn a_relay_that_declines_negentropy_is_asked_once_per_process() {
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
     for _ in 0..3 {
-        let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+        let _ = sweep_over(&pair.bob, &pool).await;
         step_pass_clock(&pair.bob, &mut at);
     }
-    let _ = run_catchup_all_circles(&pair.bob, &RelayManager::new(), 60).await;
+    let _ = sweep(&pair.bob).await;
 
     assert_eq!(declining.frames_of(Dir::ToRelay, "NEG-OPEN").len(), 1);
     assert_eq!(old_version.frames_of(Dir::ToRelay, "NEG-OPEN").len(), 1);
@@ -687,25 +609,11 @@ async fn a_relay_that_declines_negentropy_is_asked_once_per_process() {
 async fn negentropy_runs_at_most_four_routes_per_quantum_and_only_inside_a_wake() {
     let relay = SeededRelay::run().await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
+    let pair = pair();
     let mut routes = Vec::new();
-    let mut dirs = Vec::new();
     for _ in 0..6 {
-        let (_member, _, package, dir) = mint_member(std::slice::from_ref(&relay.url)).await;
-        dirs.push(dir);
-        let result = alice
-            .create_circle(
-                &alice_keys,
-                vec![package],
-                &CircleConfig::new("Spaced").with_relays(vec![wire.url.clone()]),
-            )
-            .await
-            .expect("create circle");
-        routes.push(hex::encode(result.circle.nostr_group_id));
+        routes.push(pair.circle(std::slice::from_ref(&wire.url)).await.hex());
     }
-    let _ = alice.land_staged_for_test().await;
     routes.sort();
     let opened = |from: usize| -> Vec<String> {
         let mut seen: Vec<String> = wire.frames_of(Dir::ToRelay, "NEG-OPEN")[from..]
@@ -715,26 +623,26 @@ async fn negentropy_runs_at_most_four_routes_per_quantum_and_only_inside_a_wake(
         seen.sort();
         seen
     };
-    let mut at = start_clock(&alice);
+    let mut at = start_clock(&pair.bob);
+    // No routing id is past this one: the pass begins at the lowest, where a
+    // process's first would begin at a random one.
+    set_route_after_for_test(pair.bob.circle.receive_state(), [0xff; 32]);
     let pool = RelayManager::new();
 
-    let _ = run_catchup_all_circles(&alice, &pool, 60).await;
-    let first = opened(0);
-    assert_eq!(
-        first,
-        routes[..4].to_vec(),
+    let _ = sweep_over(&pair.bob, &pool).await;
+    assert!(
+        opened(0) == routes[..4],
         "the first pass takes the first four"
     );
 
-    let _ = run_catchup_all_circles(&alice, &pool, 60).await;
-    assert_eq!(
-        opened(4),
-        Vec::<String>::new(),
+    let _ = sweep_over(&pair.bob, &pool).await;
+    assert!(
+        opened(4).is_empty(),
         "a wake inside the spacing runs no pass"
     );
 
-    step_pass_clock(&alice, &mut at);
-    let _ = run_catchup_all_circles(&alice, &pool, 60).await;
+    step_pass_clock(&pair.bob, &mut at);
+    let _ = sweep_over(&pair.bob, &pool).await;
     let mut wrapped = vec![
         routes[4].clone(),
         routes[5].clone(),
@@ -742,16 +650,17 @@ async fn negentropy_runs_at_most_four_routes_per_quantum_and_only_inside_a_wake(
         routes[1].clone(),
     ];
     wrapped.sort();
-    assert_eq!(opened(4), wrapped, "the next pass takes the rest and wraps");
+    assert!(
+        opened(4) == wrapped,
+        "the next pass takes the rest and wraps"
+    );
 
-    step_pass_clock(&alice, &mut at);
-    let _ = run_refused_refetch(&alice, &pool, 60).await;
-    assert_eq!(
-        opened(8),
-        Vec::<String>::new(),
+    step_pass_clock(&pair.bob, &mut at);
+    let _ = run_refused_refetch(&pair.bob.circle, &pool, AMPLE_SECS).await;
+    assert!(
+        opened(8).is_empty(),
         "the refused-object refetch opened a session"
     );
-    drop(dirs);
 }
 
 /// A circle MDK holds unrecoverable takes nothing a relay brings: no plane
@@ -764,75 +673,52 @@ async fn negentropy_runs_at_most_four_routes_per_quantum_and_only_inside_a_wake(
 async fn no_plane_follows_an_unrecoverable_circle_and_its_absence_moves_nothing() {
     let relay = SeededRelay::run().await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
-    let dir = TempDir::new().unwrap();
-    let keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
-    let mut circles = Vec::new();
-    let mut member_dirs = Vec::new();
-    for _ in 0..2 {
-        let (_member, _, package, member_dir) = mint_member(std::slice::from_ref(&relay.url)).await;
-        member_dirs.push(member_dir);
-        let created = alice
-            .create_circle(
-                &keys,
-                vec![package],
-                &CircleConfig::new("Followed").with_relays(vec![wire.url.clone()]),
-            )
-            .await
-            .expect("create circle");
-        circles.push((
-            created.circle.mls_group_id,
-            hex::encode(created.circle.nostr_group_id),
-        ));
-    }
-    let _ = alice.land_staged_for_test().await;
-    let ((dead, dead_hex), (_live, live_hex)) = (circles[0].clone(), circles[1].clone());
+    let pair = pair();
+    let dead = pair.circle(std::slice::from_ref(&wire.url)).await;
+    let live = pair.circle(std::slice::from_ref(&wire.url)).await;
+    let Pair { bob, _loopback, .. } = pair;
     let pool = RelayManager::new();
-    let mut at = start_clock(&alice);
-    let _ = run_catchup_all_circles(&alice, &pool, 60).await;
-    let stream = group_cursor_stream(&dead_hex);
-    let cursor = alice.read_sync_cursor(&stream).expect("read");
-    assert!(
-        cursor.is_some(),
-        "premise: the first sweep left the circle a cursor"
-    );
-    let owed = junk(&dead_hex, 1, now_secs())[0].id;
-    alice.session().record_refused_for_test(&dead, &[owed]);
-    wait_until_after(now_secs()).await;
-
-    drop(Arc::try_unwrap(alice).unwrap_or_else(|_| panic!("alice's manager is shared")));
-    let halt = |halted| {
-        haven_core::nostr::mls::storage::set_group_unrecoverable_for_test(
-            &haven_core::nostr::mls::StorageConfig::new(dir.path()).database_path(),
-            &haven_core::nostr::mls::StorageConfig::test_sqlcipher_key().expect("test key"),
-            &dead,
-            halted,
-        )
-        .expect("the halt is written");
+    let stream = group_cursor_stream(&dead.hex());
+    // A minute old, so a plane that moves it moves it somewhere else.
+    let cursor = i64::try_from((now_secs() - 60) * 1_000).expect("a date");
+    bob.circle
+        .seed_sync_cursor_if_unset(&stream, cursor)
+        .expect("the cursor is written");
+    let stands = |member: &CircleMember| {
+        member.circle.read_sync_cursor(&stream).expect("read") == Some(cursor)
     };
-    halt(true);
-    let alice = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+    let owed = junk(&dead.hex(), 1, now_secs())[0].id;
+    owes_again(&bob, &dead.group, &[owed]);
+    let is_owed_it = |member: &CircleMember| {
+        member.circle.receive_state().refused_owes(&dead.group) == HashSet::from([owed])
+    };
+    assert!(
+        stands(&bob) && is_owed_it(&bob),
+        "premise: the circle stands at a cursor and is owed an id"
+    );
+
+    let bob = bob.halted(&dead.group);
     let names_dead = |from: usize| {
         wire.frames()[from..]
             .iter()
-            .filter(|frame| frame.dir == Dir::ToRelay && frame.text.contains(&dead_hex))
+            .filter(|frame| frame.dir == Dir::ToRelay && frame.text.contains(&dead.hex()))
             .count()
     };
 
     let from = wire.frames().len();
-    step_pass_clock(&alice, &mut at);
-    let swept = run_catchup_all_circles(&alice, &pool, 60).await;
+    let mut at = start_clock(&bob);
+    let swept = sweep_over(&bob, &pool).await;
     assert!(
         swept.circles_swept == 1 && names_dead(from) == 0,
         "the sweep asked a relay for an unrecoverable circle",
     );
 
     let from = wire.frames().len();
-    step_pass_clock(&alice, &mut at);
-    let core = LiveSyncCore::new_local(Arc::clone(&alice), Arc::new(RelayManager::new()));
+    step_pass_clock(&bob, &mut at);
+    let core = LiveSyncCore::new_local(Arc::clone(&bob.circle));
     core.start(
-        &[dead_hex.clone(), live_hex.clone()].map(|group_id_hex| CircleSpec {
-            group_id_hex,
+        &[&dead, &live].map(|circle| CircleSpec {
+            group_id_hex: circle.hex(),
             relays: vec![wire.url.clone()],
         }),
         &[],
@@ -842,33 +728,35 @@ async fn no_plane_follows_an_unrecoverable_circle_and_its_absence_moves_nothing(
     core.claim_foreground(Claim::Foreground).await;
     let _ = core.wait_backlog_settled().await;
     assert!(
-        core.processor()
-            .for_test()
-            .entry_pass_ended(Duration::from_secs(20))
-            .await,
+        entry_pass_ended(&core).await,
         "premise: the foreground entry's pass ran"
     );
     let live_asked = wire.frames()[from..]
         .iter()
-        .any(|frame| frame.dir == Dir::ToRelay && frame.text.contains(&live_hex));
+        .any(|frame| frame.dir == Dir::ToRelay && frame.text.contains(&live.hex()));
     assert!(
         live_asked && names_dead(from) == 0,
         "a live session listed an unrecoverable circle the app named, or ran a NIP-77 route for it",
     );
-    let _ = core.stop().await;
+    assert!(core.stop().await == StopOutcome::Drained, "premise");
     assert!(
-        alice.read_sync_cursor(&stream).expect("read") == cursor
-            && alice.session().refused_redeliveries(&dead, 16) == [owed],
+        stands(&bob) && is_owed_it(&bob),
         "an unrecoverable circle's absence moved its cursor or ended what it was owed",
     );
 
     drop(core);
-    drop(Arc::try_unwrap(alice).unwrap_or_else(|_| panic!("alice's manager is shared")));
-    halt(false);
-    let alice = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+    let bob = bob.closed();
+    let (db, key) = mls_db(bob.dir.path());
+    haven_core::nostr::mls::storage::set_group_unrecoverable_for_test(
+        &db,
+        &key,
+        &dead.group,
+        false,
+    )
+    .expect("the halt is lifted");
+    let bob = bob.opened();
     let from = wire.frames().len();
-    step_pass_clock(&alice, &mut at);
-    let swept = run_catchup_all_circles(&alice, &pool, 60).await;
+    let swept = sweep_over(&bob, &pool).await;
     let since = wire.frames()[from..]
         .iter()
         .filter(|frame| frame.dir == Dir::ToRelay && frame.verb().as_deref() == Some("REQ"))
@@ -879,20 +767,19 @@ async fn no_plane_follows_an_unrecoverable_circle_and_its_absence_moves_nothing(
                 .get("#h")?
                 .as_array()?
                 .iter()
-                .any(|h| h == &dead_hex)
+                .any(|h| h == &dead.hex())
                 .then(|| filter.get("since").and_then(serde_json::Value::as_i64))?
         })
         .min();
     assert!(
         swept.circles_swept == 2
-            && since.is_some_and(|since| since * 1_000 <= cursor.unwrap_or(i64::MAX))
+            && since.is_some_and(|since| since * 1_000 <= cursor)
             && by_id_asks(&wire)
                 .iter()
                 .any(|ask| ask.contains(&owed.to_hex())),
         "a circle routable again was not swept from where it stood, or what it was owed was \
          not asked for",
     );
-    drop(member_dirs);
 }
 
 /// A circle MDK held unrecoverable, which no plane follows, is followed
@@ -901,59 +788,29 @@ async fn no_plane_follows_an_unrecoverable_circle_and_its_absence_moves_nothing(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::too_many_lines)]
 async fn a_circle_a_welcome_repairs_in_place_is_followed_again_at_once() {
-    use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-    use haven_core::relay::fanout::{DriveMode, EvolutionStatus};
-    use helpers::drive::{through, ManualClock, Recorder};
-
     let relay = SeededRelay::run().await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
-    let inbox = vec!["wss://member-inbox.example.com".to_string()];
-    let alice_dir = TempDir::new().unwrap();
-    let alice_keys = Keys::generate();
-    let alice = Arc::new(CircleManager::new_unencrypted(alice_dir.path(), &alice_keys).unwrap());
-    let (bob, bob_keys, package, bob_dir) = mint_member(&inbox).await;
-    let created = alice
-        .create_circle(
-            &alice_keys,
-            vec![package],
-            &CircleConfig::new("Repaired").with_relays(vec![wire.url.clone()]),
-        )
-        .await
-        .expect("create circle");
-    let _ = alice.land_staged_for_test().await;
-    let group = created.circle.mls_group_id.clone();
-    let routing = hex::encode(created.circle.nostr_group_id);
-    let welcome = created
-        .welcome_events
-        .iter()
-        .find(|w| w.recipient_pubkey == bob_keys.public_key().to_hex())
-        .expect("welcome for bob");
-    bob.process_gift_wrapped_invitation(&bob_keys, &welcome.event)
-        .await
-        .expect("process welcome");
-    bob.accept_invitation(&welcome.event.id)
-        .await
-        .expect("accept");
-    drop(Arc::try_unwrap(bob).unwrap_or_else(|_| panic!("bob's manager is shared")));
-    haven_core::nostr::mls::storage::set_group_unrecoverable_for_test(
-        &haven_core::nostr::mls::StorageConfig::new(bob_dir.path()).database_path(),
-        &haven_core::nostr::mls::StorageConfig::test_sqlcipher_key().expect("test key"),
-        &group,
-        true,
-    )
-    .expect("the halt is written");
-    let bob = Arc::new(CircleManager::new_unencrypted(bob_dir.path(), &bob_keys).unwrap());
-    let names_it = |from: usize| {
-        wire.frames()[from..]
-            .iter()
-            .any(|frame| frame.dir == Dir::ToRelay && frame.text.contains(&routing))
+    let pair = pair();
+    let circle = pair.circle(std::slice::from_ref(&wire.url)).await;
+    let Pair {
+        alice,
+        bob,
+        _loopback,
+    } = pair;
+    let bob = bob.halted(&circle.group);
+    // Alice sends the relay changes of the circle, and asks it for nothing.
+    let asks_for_it = |from: usize| {
+        wire.frames()[from..].iter().any(|frame| {
+            frame.dir == Dir::ToRelay
+                && frame.verb().as_deref() == Some("REQ")
+                && frame.text.contains(&circle.hex())
+        })
     };
 
-    let from = wire.frames().len();
-    let core = LiveSyncCore::new_local(Arc::clone(&bob), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&bob.circle));
     core.start(
         &[CircleSpec {
-            group_id_hex: routing.clone(),
+            group_id_hex: circle.hex(),
             relays: vec![wire.url.clone()],
         }],
         &[],
@@ -961,61 +818,49 @@ async fn a_circle_a_welcome_repairs_in_place_is_followed_again_at_once() {
     .await
     .expect("bob's engine starts");
     assert!(
-        !names_it(from),
+        !asks_for_it(0),
         "premise: the halted circle is not followed"
     );
 
-    let clock = ManualClock::at(0);
-    let transport = ScriptedFanout::default();
-    transport.answer(&wire.url, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let removed = through(&transport, &outbox, &clock, &DriveMode::Full)
-        .remove_members(&alice, &group, &[bob_keys.public_key().to_hex()])
+    let removed = alice
+        .circle
+        .remove_members_driven(&circle.group, &[bob.pubkey_hex()])
         .await
         .expect("alice removes bob");
     assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
-    let package = package_of(&bob, &bob_keys, &inbox).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(&wire.url, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let _ = through(&transport, &outbox, &clock, &DriveMode::Full)
-        .add_members(&alice, &group, &[package])
+    let (_, welcomes) = alice
+        .circle
+        .add_members_for_test(&circle.group, &[invitable(&bob).await])
         .await
         .expect("alice invites bob again");
-    let wrap = outbox
-        .handed()
-        .into_iter()
-        .map(|(event, _)| event)
-        .find(|event| event.kind.as_u16() == 1059)
-        .expect("premise: the Welcome was sent");
 
     let seen = core.follows_for_test();
     let from = wire.frames().len();
-    bob.process_gift_wrapped_invitation(&bob_keys, &wrap)
-        .await
-        .expect("the invitation is held");
-    bob.accept_invitation(&wrap.id)
-        .await
-        .expect("the Welcome repairs the halted copy");
+    joins(&bob, &welcomes[0]).await;
+    within("the follow", core.follows_ended_for_test(seen)).await;
     assert!(
-        tokio::time::timeout(Duration::from_secs(20), core.follows_ended_for_test(seen))
-            .await
-            .is_ok()
-            && poll_until(|| names_it(from)).await,
+        poll_until(|| asks_for_it(from)).await,
         "a circle a Welcome repaired in place was not followed again until a later start",
     );
     let _ = core.stop().await;
-    drop(alice_dir);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // The live plane
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// Whether the pass the last foreground entry owed is over.
+async fn entry_pass_ended(core: &LiveSyncCore) -> bool {
+    core.processor()
+        .for_test()
+        .entry_pass_ended(Duration::from_secs(60))
+        .await
+}
+
 /// Bob's engine over `urls`, started and settled, then paused: the state a
 /// background wake finds.
 async fn paused_engine(pair: &Pair, circle: &Joined, urls: &[String]) -> LiveSyncCore {
-    let core = LiveSyncCore::new_local(Arc::clone(&pair.bob), Arc::new(RelayManager::new()));
+    let core = LiveSyncCore::new_local(Arc::clone(&pair.bob.circle));
     core.start(
         &[CircleSpec {
             group_id_hex: circle.hex(),
@@ -1038,7 +883,7 @@ async fn paused_engine(pair: &Pair, circle: &Joined, urls: &[String]) -> LiveSyn
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_commit_buried_past_the_relay_cap_is_recovered_by_reconciliation() {
     for speaks_nip77 in [true, false] {
-        let relay = SeededRelay::run().await;
+        let relay = capped_relay(CATCHUP_MAX_EVENTS_PER_PAGE).await;
         let policy = if speaks_nip77 {
             NegPolicy::Forward
         } else {
@@ -1046,17 +891,16 @@ async fn a_commit_buried_past_the_relay_cap_is_recovered_by_reconciliation() {
         };
         let wire = NegWire::in_front_of(&relay.url, policy).await;
         let urls = vec![wire.url.clone()];
-        let pair = pair().await;
+        let pair = pair();
         let circle = pair.circle(&urls).await;
         let core = paused_engine(&pair, &circle, &urls).await;
-        let before = pair.bob_epoch(&circle).await;
-        let commit = bury(&pair, &circle, &[&relay], &urls).await;
-        relay.seed(std::slice::from_ref(&commit)).await;
+        let before = pair.bob_epoch(&circle);
+        let _ = bury(&pair, &circle, &[&relay], &urls).await;
 
         core.open_background_burst().await.expect("burst opens");
         let _ = core.wait_backlog_settled().await;
 
-        let after = pair.bob_epoch(&circle).await;
+        let after = pair.bob_epoch(&circle);
         if speaks_nip77 {
             assert_eq!(
                 after,
@@ -1066,8 +910,9 @@ async fn a_commit_buried_past_the_relay_cap_is_recovered_by_reconciliation() {
             assert!(
                 !pair
                     .bob
-                    .session()
-                    .holds_unread_input_for_test(&circle.mls_group_id),
+                    .circle
+                    .receive_state()
+                    .holds_unread_input(pair.bob.host(), &circle.group),
                 "what the pass fetched is all taken in when the wait returns"
             );
         } else {
@@ -1085,32 +930,32 @@ async fn a_commit_buried_past_the_relay_cap_is_recovered_by_reconciliation() {
 /// the entry's one pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreground_entry_recovers_a_buried_commit_once() {
-    let relay = SeededRelay::run().await;
+    let relay = capped_relay(CATCHUP_MAX_EVENTS_PER_PAGE).await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let core = paused_engine(&pair, &circle, &urls).await;
-    let before = pair.bob_epoch(&circle).await;
+    let before = pair.bob_epoch(&circle);
     let commit = bury(&pair, &circle, &[&relay], &urls).await;
-    relay.seed(std::slice::from_ref(&commit)).await;
 
     core.resume_after_background(Claim::Foreground)
         .await
         .expect("foreground entry");
-    let bob = Arc::clone(&pair.bob);
-    let gid = circle.mls_group_id.clone();
-    let mut recovered = false;
-    for _ in 0..200 {
-        if bob.group_epoch(&gid).await.expect("epoch") == before + 1 {
-            recovered = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     assert!(
-        recovered,
+        entry_pass_ended(&core).await && took_in(&pair.bob, &circle.group, &commit.id).await,
         "the foreground entry's pass did not recover the commit"
+    );
+    resolve(&pair.bob, &circle.group).await;
+    assert_eq!(
+        pair.bob_epoch(&circle),
+        before + 1,
+        "the recovered commit was not applied"
+    );
+    assert_eq!(
+        wire.frames_of(Dir::ToRelay, "NEG-OPEN").len(),
+        1,
+        "the entry ran more than its one pass"
     );
     let _ = core.stop().await;
 }
@@ -1123,7 +968,7 @@ async fn a_steady_foreground_runs_no_pass_after_its_entrys() {
     let relay = SeededRelay::run().await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let core = paused_engine(&pair, &circle, &urls).await;
     let mut at = start_clock(&pair.bob);
@@ -1131,13 +976,13 @@ async fn a_steady_foreground_runs_no_pass_after_its_entrys() {
         .await
         .expect("foreground entry");
     assert!(
-        poll_until(|| wire.frames_of(Dir::ToRelay, "NEG-OPEN").len() == 1).await,
+        entry_pass_ended(&core).await && wire.frames_of(Dir::ToRelay, "NEG-OPEN").len() == 1,
         "premise: the entry ran its pass"
     );
     // Thirty minutes of a foreground's ticks, each past the spacing.
     for _ in 0..30 {
         at += 60_000;
-        pair.bob.session().set_legacy_clock_for_test(at);
+        set_pass_clock_for_test(pair.bob.circle.receive_state(), at);
         let _ = core.maintain_subscription_health(Claim::Foreground).await;
         core.processor().for_test().request_drive();
     }
@@ -1147,7 +992,7 @@ async fn a_steady_foreground_runs_no_pass_after_its_entrys() {
         .await
         .expect("the next entry");
     assert!(
-        poll_until(|| wire.frames_of(Dir::ToRelay, "NEG-OPEN").len() >= 2).await,
+        entry_pass_ended(&core).await && wire.frames_of(Dir::ToRelay, "NEG-OPEN").len() >= 2,
         "premise: the next entry ran its pass"
     );
     assert_eq!(
@@ -1161,9 +1006,8 @@ async fn a_steady_foreground_runs_no_pass_after_its_entrys() {
 /// Three relays: one completes its session, one never answers the opening
 /// message, one refuses it. By the time the burst's pause returns, every
 /// session it opened has ended — by NEG-CLOSE, by NEG-ERR, or by its socket's
-/// close (the pool sends no NEG-CLOSE for a session it gave up on) — and the
-/// drive pool the pass ran on holds no connected relay, the read the iOS
-/// background lane makes between bursts.
+/// close — and the drive pool the pass ran on holds no connected relay, the
+/// read the iOS background lane makes between bursts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_negentropy_session_of_a_burst_ends_before_the_pause_returns() {
     let relays = [
@@ -1179,7 +1023,7 @@ async fn every_negentropy_session_of_a_burst_ends_before_the_pause_returns() {
         stalled.url.clone(),
         refused.url.clone(),
     ];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let core = paused_engine(&pair, &circle, &urls).await;
 
@@ -1215,12 +1059,15 @@ async fn every_negentropy_session_of_a_burst_ends_before_the_pause_returns() {
         assert!(ended, "a session outlived the burst that opened it");
     }
     assert!(
-        !stalled
+        stalled
             .frames()
             .iter()
-            .any(|frame| frame.json().is_some_and(|json| json[0] == "NEG-CLOSE")),
-        "premise: the stalled session was never closed in band, so only its \
-         socket's close can have ended it"
+            .filter(|frame| frame.dir == Dir::ToClient)
+            .filter_map(Frame::json)
+            .all(|json| !json[0]
+                .as_str()
+                .is_some_and(|verb| verb.starts_with("NEG-"))),
+        "premise: the stalled relay never ended its session, so Haven did"
     );
     let _ = core.stop().await;
 }
@@ -1237,21 +1084,19 @@ async fn every_negentropy_session_of_a_burst_ends_before_the_pause_returns() {
 async fn a_flood_of_unscreenable_ids_is_judged_once_and_the_window_completes() {
     let relay = SeededRelay::run().await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(std::slice::from_ref(&wire.url)).await;
-    let old = now_secs() - 2 * 86_400;
+    let old = now_secs() - 2 * DAY;
     let flood = 300;
     relay.seed(&junk(&circle.hex(), flood, old)).await;
-    let above = now_secs() + 1;
-    relay.seed(&junk(&circle.hex(), 500, above)).await;
-    wait_until_after(above).await;
-    let stream = group_cursor_stream(&circle.hex());
+    let pile = junk(&circle.hex(), CATCHUP_MAX_EVENTS_PER_PAGE, now_secs() - 30);
+    relay.seed(&pile).await;
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
 
     let mut completed_on = None;
     for pass in 1..=5 {
-        let out = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+        let out = sweep_over(&pair.bob, &pool).await;
         if out.windows_truncated == 0 {
             completed_on = Some(pass);
             break;
@@ -1263,7 +1108,7 @@ async fn a_flood_of_unscreenable_ids_is_judged_once_and_the_window_completes() {
         completed_on > 1,
         "premise: one batch could not judge the whole flood"
     );
-    assert!(pair.bob.read_sync_cursor(&stream).unwrap().is_some());
+    assert!(pair.bob_cursor(&circle).is_some());
     let asked: Vec<String> = by_id_asks(&wire).into_iter().flatten().collect();
     let distinct: HashSet<&String> = asked.iter().collect();
     assert_eq!(
@@ -1283,36 +1128,56 @@ async fn a_flood_of_unscreenable_ids_is_judged_once_and_the_window_completes() {
 /// that relay's unserved id from then on, and the window completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_id_a_relay_reports_is_asked_once_and_holds_nothing() {
-    let relay = SeededRelay::run().await;
-    let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
-    let pair = pair().await;
+    let relay = ScriptedRelay::start();
+    let wire = NegWire::in_front_of(relay.url(), NegPolicy::Forward).await;
+    let pair = pair();
     let circle = pair.circle(std::slice::from_ref(&wire.url)).await;
-    // A relay refuses an event already past its expiration, so this one
-    // expires just after it is stored, as a peer's location does.
-    let expiry_secs = now_secs() + 2;
-    let expired = EventBuilder::new(Kind::Custom(445), "ZXhwaXJlZA")
-        .tags(vec![
-            Tag::parse(["h", &circle.hex()]).unwrap(),
-            Tag::expiration(Timestamp::from(expiry_secs)),
-        ])
-        .custom_created_at(Timestamp::from(now_secs() - 86_400 * 2))
-        .sign_with_keys(&Keys::generate())
-        .unwrap();
-    relay.seed(std::slice::from_ref(&expired)).await;
-    wait_until_after(expiry_secs).await;
-    let above = now_secs() + 1;
-    relay.seed(&junk(&circle.hex(), 500, above)).await;
-    wait_until_after(above).await;
+    let expired = expired_location(&circle.hex());
+    let above = now_secs() - 30;
+    let pile = junk(&circle.hex(), CATCHUP_MAX_EVENTS_PER_PAGE, above);
+    wire.set_policy(NegPolicy::Answer(
+        pile.iter()
+            .chain([&expired])
+            .map(|event| event.id.to_bytes())
+            .collect(),
+    ));
+    // A relay that holds both and does not apply NIP-40.
+    let served = || vec![Scripted::Event(expired.clone()), Scripted::Eose];
+    let id = expired.id;
+    relay.answer(
+        move |query| query.ids.as_ref().is_some_and(|ids| ids.contains(&id)),
+        served(),
+    );
+    relay.answer(
+        move |query| {
+            query.ids.is_none() && query.until.is_some_and(|until| until.as_secs() < above)
+        },
+        served(),
+    );
+    relay.answer(
+        move |query| {
+            query.ids.is_none() && query.until.is_none_or(|until| until.as_secs() >= above)
+        },
+        pile.into_iter()
+            .map(Scripted::Event)
+            .chain([Scripted::Eose])
+            .collect(),
+    );
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
 
-    let first = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let first = sweep_over(&pair.bob, &pool).await;
     step_pass_clock(&pair.bob, &mut at);
-    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let _ = sweep_over(&pair.bob, &pool).await;
 
-    assert_eq!(
-        by_id_asks(&wire),
-        vec![vec![expired.id.to_hex()]],
+    assert!(
+        wire.frames_of(Dir::ToClient, "EVENT")
+            .iter()
+            .any(|frame| frame.text.contains(&expired.id.to_hex())),
+        "premise: the relay served the expired event"
+    );
+    assert!(
+        by_id_asks(&wire) == [[expired.id.to_hex()]],
         "the expired id is asked for once, across two passes"
     );
     assert_eq!(
@@ -1356,8 +1221,8 @@ fn by_id_answers(wire: &NegWire) -> Vec<(HashSet<String>, String, HashSet<String
 /// One commit of Alice's, held by `relay` alone under `cap + 1` newer junk
 /// events in each of more seconds than one sweep's pages descend at that cap
 /// (two pages a second: the page, then the step below a repeat), so the pager
-/// does not reach it and NIP-77 alone can. Returns the commit and the pile,
-/// once the wall clock is past both.
+/// does not reach it and NIP-77 alone can. Returns the commit and the
+/// pile, dated inside what a burst asks for again.
 async fn bury_past_a_cap(
     pair: &Pair,
     circle: &Joined,
@@ -1365,15 +1230,14 @@ async fn bury_past_a_cap(
     urls: &[String],
     cap: usize,
 ) -> (Event, Vec<Event>) {
-    let commit = pair.commit(circle, urls).await;
+    let at = now_secs() - 30;
+    let commit = pair.commit_at(circle, urls, at).await;
     let seconds = u64::try_from(CATCHUP_MAX_PAGES_PER_CIRCLE).unwrap() / 2 + 2;
-    let top = commit.created_at.as_secs() + seconds;
-    let pile: Vec<Event> = (commit.created_at.as_secs() + 1..=top)
+    let pile: Vec<Event> = (at + 1..=at + seconds)
         .flat_map(|secs| junk(&circle.hex(), cap + 1, secs))
         .collect();
     relay.seed(&pile).await;
     relay.seed(std::slice::from_ref(&commit)).await;
-    wait_until_after(top).await;
     (commit, pile)
 }
 
@@ -1389,34 +1253,31 @@ async fn bury_past_a_cap(
 #[allow(clippy::too_many_lines)]
 async fn a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_nothing() {
     const CAP: usize = 10;
-    let capped = SeededRelay::capped(CAP).await;
+    let capped = capped_relay(CAP).await;
     let other = SeededRelay::run().await;
     let capped_wire = NegWire::in_front_of(&capped.url, NegPolicy::Forward).await;
     let other_wire = NegWire::in_front_of(&other.url, NegPolicy::Forward).await;
     let urls = vec![capped_wire.url.clone(), other_wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
-    // Stored just before it expires, as a peer's location is.
-    let expiry_secs = now_secs() + 2;
-    let expired = EventBuilder::new(Kind::Custom(445), "ZXhwaXJlZA")
-        .tags(vec![
-            Tag::parse(["h", &circle.hex()]).unwrap(),
-            Tag::expiration(Timestamp::from(expiry_secs)),
-        ])
-        .custom_created_at(Timestamp::from(now_secs() - 86_400 * 2))
-        .sign_with_keys(&Keys::generate())
-        .unwrap();
-    capped.seed(std::slice::from_ref(&expired)).await;
     let (commit, pile) = bury_past_a_cap(&pair, &circle, &capped, &urls, CAP).await;
-    wait_until_after(expiry_secs).await;
-    let before = pair.bob_epoch(&circle).await;
+    // A relay that purges what expired and still names it: no answer of its
+    // holds the event.
+    let expired = expired_location(&circle.hex());
+    capped_wire.set_policy(NegPolicy::Answer(
+        pile.iter()
+            .chain([&commit, &expired])
+            .map(|event| event.id.to_bytes())
+            .collect(),
+    ));
+    let before = pair.bob_epoch(&circle);
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
 
-    let first = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let first = sweep_over(&pair.bob, &pool).await;
 
     assert_eq!(
-        pair.bob_epoch(&circle).await,
+        pair.bob_epoch(&circle),
         before + 1,
         "a commit the relay still served was judged final because one answer \
          stopped at the relay's cap"
@@ -1441,33 +1302,25 @@ async fn a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_not
     let expired_hex = expired.id.to_hex();
     for pair_of in answers.windows(2) {
         let ((asked, _, served), (next, _, _)) = (&pair_of[0], &pair_of[1]);
-        // The pool drops the expired event the relay still sends.
-        let taken: HashSet<&String> = served.iter().filter(|id| **id != expired_hex).collect();
-        let left: HashSet<String> = asked
-            .iter()
-            .filter(|id| !taken.contains(id))
-            .cloned()
-            .collect();
+        let left: HashSet<String> = asked.difference(served).cloned().collect();
         assert!(
-            !taken.is_empty() && *next == left,
+            !served.is_empty() && *next == left,
             "a re-ask followed an answer that served nothing, or was not exactly \
              what that answer left out"
         );
     }
-    assert_eq!(
-        answers.last().map(|(asked, _, _)| asked.clone()),
-        Some(HashSet::from([expired_hex])),
+    assert!(
+        answers.last().map(|(asked, _, _)| asked.clone()) == Some(HashSet::from([expired_hex])),
         "the last ask is the expired id alone, final once an answer served none of it"
     );
-    assert_eq!(
-        by_id_asks(&other_wire),
-        Vec::<Vec<String>>::new(),
+    assert!(
+        by_id_asks(&other_wire).is_empty(),
         "the other relay was asked for an id it never reported"
     );
 
     let asks_before = answers.len();
     step_pass_clock(&pair.bob, &mut at);
-    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let _ = sweep_over(&pair.bob, &pool).await;
     assert_eq!(
         by_id_answers(&capped_wire).len(),
         asks_before,
@@ -1482,20 +1335,19 @@ async fn a_by_id_answer_cut_at_the_relays_cap_is_asked_again_until_it_serves_not
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_ask_left_unfinished_after_a_partial_answer_judges_nothing_final() {
     const CAP: usize = 10;
-    let capped = SeededRelay::capped(CAP).await;
+    let capped = capped_relay(CAP).await;
     let wire = NegWire::in_front_of(&capped.url, NegPolicy::Forward).await;
     let _never = wire.hold_by_id_answer_end(2);
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let (commit, _) = bury_past_a_cap(&pair, &circle, &capped, &urls, CAP).await;
-    let stream = group_cursor_stream(&circle.hex());
-    let cursor = pair.bob.read_sync_cursor(&stream).expect("read");
-    let before = pair.bob_epoch(&circle).await;
+    let cursor = pair.bob_cursor(&circle);
+    let before = pair.bob_epoch(&circle);
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
 
-    let first = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let first = sweep_over(&pair.bob, &pool).await;
 
     let commit_hex = commit.id.to_hex();
     let answers = by_id_answers(&wire);
@@ -1511,14 +1363,14 @@ async fn a_re_ask_left_unfinished_after_a_partial_answer_judges_nothing_final() 
         "a re-ask that never finished judged what it named final and claimed the window"
     );
     assert_eq!(
-        pair.bob.read_sync_cursor(&stream).expect("read"),
+        pair.bob_cursor(&circle),
         cursor,
         "the cursor passed a commit no finished answer showed final"
     );
-    assert_eq!(pair.bob_epoch(&circle).await, before, "premise");
+    assert_eq!(pair.bob_epoch(&circle), before, "premise");
 
     step_pass_clock(&pair.bob, &mut at);
-    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let _ = sweep_over(&pair.bob, &pool).await;
     assert!(
         by_id_answers(&wire)[2..]
             .iter()
@@ -1526,7 +1378,7 @@ async fn a_re_ask_left_unfinished_after_a_partial_answer_judges_nothing_final() 
         "the next pass did not ask for the commit again"
     );
     assert_eq!(
-        pair.bob_epoch(&circle).await,
+        pair.bob_epoch(&circle),
         before + 1,
         "the next pass did not take the commit in"
     );
@@ -1538,10 +1390,10 @@ async fn a_re_ask_left_unfinished_after_a_partial_answer_judges_nothing_final() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pause_between_a_partial_answer_and_its_re_ask_sends_no_re_ask() {
     const CAP: usize = 10;
-    let capped = SeededRelay::capped(CAP).await;
+    let capped = capped_relay(CAP).await;
     let wire = NegWire::in_front_of(&capped.url, NegPolicy::Forward).await;
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let core = paused_engine(&pair, &circle, &urls).await;
     let _ = bury_past_a_cap(&pair, &circle, &capped, &urls, CAP).await;
@@ -1607,12 +1459,11 @@ async fn negentropy_logs_no_identifier() {
         refuses.url.clone(),
         answers.url.clone(),
     ];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let core = paused_engine(&pair, &circle, &urls).await;
-    let before = pair.bob_epoch(&circle).await;
+    let before = pair.bob_epoch(&circle);
     let commit = bury(&pair, &circle, &[&relays[0]], &urls).await;
-    relays[0].seed(std::slice::from_ref(&commit)).await;
 
     let lines = capture_haven_log(async {
         core.open_background_burst().await.expect("burst opens");
@@ -1621,11 +1472,7 @@ async fn negentropy_logs_no_identifier() {
     })
     .await;
 
-    assert_eq!(
-        pair.bob_epoch(&circle).await,
-        before + 1,
-        "premise: the pass ran"
-    );
+    assert_eq!(pair.bob_epoch(&circle), before + 1, "premise: the pass ran");
     assert!(
         !refuses.frames_of(Dir::ToClient, "NEG-ERR").is_empty(),
         "premise: the refusal was sent"
@@ -1658,29 +1505,26 @@ async fn negentropy_logs_no_identifier() {
 async fn a_screen_refusal_fetched_for_one_circle_is_still_asked_for_by_another() {
     let (relay_a, relay_b) = (SeededRelay::run().await, SeededRelay::run().await);
     let wire_b = NegWire::in_front_of(&relay_b.url, NegPolicy::Silent).await;
-    let pair = pair().await;
+    let pair = pair();
     let a = pair.circle(std::slice::from_ref(&relay_a.url)).await;
     let b = pair.circle(std::slice::from_ref(&wire_b.url)).await;
-    let both = EventBuilder::new(Kind::Custom(445), "Ym90aA")
-        .tags(vec![
-            Tag::parse(["h", &a.hex()]).unwrap(),
-            Tag::parse(["h", &b.hex()]).unwrap(),
-        ])
-        .custom_created_at(Timestamp::from(now_secs() - 60))
-        .sign_with_keys(&Keys::generate())
-        .unwrap();
+    let both = signed(
+        "Ym90aA",
+        vec![h_tag(&a.hex()), h_tag(&b.hex())],
+        now_secs() - 60,
+    );
     relay_a.seed(std::slice::from_ref(&both)).await;
     let mut at = start_clock(&pair.bob);
     let pool = RelayManager::new();
 
-    let first = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let first = sweep_over(&pair.bob, &pool).await;
     assert!(
         first.events_rejected_pre_auth >= 1,
         "premise: circle A's pager fetched the event and the screen refused it"
     );
     wire_b.set_policy(NegPolicy::Answer(vec![both.id.to_bytes()]));
     step_pass_clock(&pair.bob, &mut at);
-    let _ = run_catchup_all_circles(&pair.bob, &pool, 60).await;
+    let _ = sweep_over(&pair.bob, &pool).await;
 
     assert!(
         by_id_asks(&wire_b)
@@ -1722,10 +1566,10 @@ async fn entry_waiting_for_its_replay(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreground_pass_the_pause_overtakes_dials_nothing_after_it() {
     let (open, held) = tokio::sync::watch::channel(true);
-    let relay = SeededRelay::held(held).await;
+    let relay = held_relay(held).await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let _ = start_clock(&pair.bob);
     let core = entry_waiting_for_its_replay(&pair, &circle, &urls, &open).await;
@@ -1766,10 +1610,10 @@ async fn a_foreground_pass_the_pause_overtakes_dials_nothing_after_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_pass_is_reported_ended_only_once_it_has_run() {
     let (open, held) = tokio::sync::watch::channel(true);
-    let relay = SeededRelay::held(held).await;
+    let relay = held_relay(held).await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let _ = start_clock(&pair.bob);
     let core = entry_waiting_for_its_replay(&pair, &circle, &urls, &open).await;
@@ -1800,10 +1644,10 @@ async fn an_entry_pass_is_reported_ended_only_once_it_has_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_during_a_foreground_pass_drains_and_dials_nothing() {
     let (open, held) = tokio::sync::watch::channel(true);
-    let relay = SeededRelay::held(held).await;
+    let relay = held_relay(held).await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let _ = start_clock(&pair.bob);
     let core = entry_waiting_for_its_replay(&pair, &circle, &urls, &open).await;
@@ -1814,7 +1658,7 @@ async fn a_stop_during_a_foreground_pass_drains_and_dials_nothing() {
 
     assert_eq!(
         stopped,
-        haven_core::relay::live_sync::StopOutcome::Drained,
+        StopOutcome::Drained,
         "a foreground pass kept the session's tasks past its stop"
     );
     assert_eq!(
@@ -1846,10 +1690,10 @@ async fn a_stop_during_a_foreground_pass_drains_and_dials_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_while_a_foreground_pass_dials_opens_no_session_after_it() {
     let (open, held) = tokio::sync::watch::channel(true);
-    let relay = SeededRelay::held(held).await;
+    let relay = held_relay(held).await;
     let wire = NegWire::in_front_of(&relay.url, NegPolicy::Forward).await;
     let urls = vec![wire.url.clone()];
-    let pair = pair().await;
+    let pair = pair();
     let circle = pair.circle(&urls).await;
     let _ = start_clock(&pair.bob);
     let core = entry_waiting_for_its_replay(&pair, &circle, &urls, &open).await;
@@ -1872,7 +1716,7 @@ async fn a_stop_while_a_foreground_pass_dials_opens_no_session_after_it() {
 
     assert_eq!(
         stopped,
-        haven_core::relay::live_sync::StopOutcome::Drained,
+        StopOutcome::Drained,
         "a foreground pass kept the session's tasks past its stop"
     );
     assert_eq!(
