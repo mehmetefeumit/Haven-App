@@ -2498,11 +2498,11 @@ fn newest_commit_id(member: &CircleMember, group: &GroupId) -> Vec<u8> {
 }
 
 /// A kill between the engine's staging of an eviction and its record. The
-/// next open gives the staged commit no record. Nothing leaves the next
-/// process without its durable record, and the killed commit, which never had
-/// one, is never sent, however long the foreground drives (Security Rule
-/// 13.1). The other remaining member's eviction for the same departure, taken
-/// in by the live plane like any event, heals the circle.
+/// next open gives the staged commit no record. A foreground drive an hour
+/// later sends nothing that has no durable record, and not the killed commit,
+/// which never had one (Security Rule 13.1). The other remaining member's
+/// eviction for the same departure, taken in by the live plane like any
+/// event, heals the circle.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_eviction_killed_between_its_staging_and_its_record_is_healed_through_the_live_plane() {
     for the_peer_evicts in [true, false] {
