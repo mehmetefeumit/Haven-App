@@ -1,758 +1,683 @@
-//! The fanout driver's finish-only mode (Security Rule 13).
+//! What a hold that may not begin a change does with one (Security Rule 13).
 //!
-//! A call in [`DriveMode::FinishOnly`] begins nothing: it sends the frozen
-//! bytes of a pending commit a relay may already hold to each relay it has
-//! been sent to before that is due, stores what each answered, and — with a
-//! whole fold's budget left
-//! — confirms a commit whose stored record holds an acknowledgement, unless
-//! the commit changes the circle's relays. Each thing it must never do has
-//! a test here that fails when the mode is ignored at that site; what a
-//! death around its confirm costs is measured first.
+//! Away from the foreground a hold sends for a first time only what its
+//! caller was permitted to send. One that was not, one whose window has no
+//! room for a first send, and one whose permission was withdrawn finish what
+//! a relay was already sent, and begin nothing: no commit of the engine's own
+//! leaves, and a change the user asked for waits. Each thing such a hold must
+//! never do has a test here that fails when its gate is ignored at that site.
 
 mod helpers;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
-use haven_core::circle::{CircleError, DecryptedIngest};
+use cgka_traits::engine::GroupEvent;
+use cgka_traits::{FanoutTargetStatus, MemberId};
+use haven_core::circle::{CircleError, CircleManager, MemberKeyPackage};
 use haven_core::location::LocationMessage;
-use haven_core::nostr::mls::storage::set_epoch_anchor_write_fault_for_test;
-use haven_core::nostr::mls::types::{
-    FanoutMls, FanoutTargetStatus, GroupId, LocationMessageResult, ScreenedIngest,
+use haven_core::nostr::mls::storage::{
+    set_epoch_anchor_write_fault_for_test, set_stored_message_write_fault_naming_for_test,
 };
-use haven_core::nostr::mls::{ChangeNote, StorageConfig, StoreFault};
-use haven_core::relay::fanout::scripted::{Answer, ScriptedFanout};
-use haven_core::relay::fanout::FanoutClock as _;
+use haven_core::nostr::mls::types::{GroupId, LocationMessageResult};
+use haven_core::nostr::mls::{ChangeNote, Receive};
 use haven_core::relay::fanout::{
-    drive_one, DriveMode, EvolutionStatus, FanoutSend, FanoutStatus, FanoutTargetOutcome,
-    LocationSeal, ModeSource, Publishing, SendHeld, Taken, FANOUT_BOUND_MS, FOLD_BUDGET_MS,
-    ROW_BUDGET_MS,
+    CircleRows, EvolutionStatus, LocationSeal, Publishing, ResumeOutcome, RoutingClaim, RowsUnread,
+    SendHeld,
 };
-use haven_core::relay::live_sync::{EngineProcessor, EventBus};
+use haven_core::relay::runtime_transport::{
+    BackgroundSends, DriveMode, SendsLatch, FIRST_SEND_ROOM,
+};
+use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::{set_discovery_relays_for_test, RelayManager, VerifiedEvent};
+use nostr::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, Tag, Timestamp};
+use tokio::sync::watch;
+
 use helpers::drive::{
-    epoch, has_fix, leave_of, newest_commit_row, reads, records_of, roster, sealed_by, staged_ref,
-    stored_fix, through, wait_out_the_engine, within, ManualClock, NarrowsWhenHeld, Recorder,
-    HOUR_MS, SECOND_MS,
+    epoch, eviction_due_in, has_fix, lands_while_waiting, leave_of, make_a_departure_due, reads,
+    records_of, roster, sealed_by, settle, staged, stored_fix, takes_in, MemberClocks, HOUR_MS,
+    MINUTE_MS, SECOND_MS,
 };
+use helpers::stranded::{mls_db, parks, split, unopenable};
 use helpers::{
-    assert_no_needles, capture_haven_log_here, setup_circle, CircleFixture, CircleMember,
+    create_key_package_event, found_circle, joins, setup_circle_of, CircleFixture, CircleMember,
 };
 
-const ONE: &str = "wss://one.finishonly-canary5b9e.example.com";
-const TWO: &str = "wss://two.finishonly-canary5b9e.example.com";
-const CANARY: &str = "finishonly-canary5b9e";
+// ── The relays ───────────────────────────────────────────────────────────────
 
-const FULL: DriveMode = DriveMode::Full;
-const FINISH_ONLY: DriveMode = DriveMode::FinishOnly;
-/// Room for two rows: a finish-only call begins a row only inside a budget.
-const ROOM_MS: u64 = 2 * ROW_BUDGET_MS;
-
-fn split(fx: CircleFixture) -> (CircleMember, Vec<CircleMember>, GroupId) {
-    let mut members = fx.members;
-    let admin = members.remove(0);
-    (admin, members, fx.group)
+/// What a relay does with a commit or a proposal; a location it keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    /// `OK false`, final.
+    Refused,
+    /// Read, and never answered: the connection ends.
+    Silent,
+    /// No connection comes about.
+    Unreachable,
 }
 
-fn db_of(member: &CircleMember) -> (std::path::PathBuf, storage_sqlite::SqlCipherKey) {
-    (
-        StorageConfig::new(member.dir.path()).database_path(),
-        StorageConfig::test_sqlcipher_key().expect("test key"),
-    )
+/// A loopback relay behind a door: shut, every dial meets a closed socket.
+/// It tells every group message it was handed, whatever it answered.
+struct Relay {
+    behind: ScriptedRelay,
+    way: String,
+    open: watch::Sender<bool>,
+    handed: Arc<Mutex<Vec<Event>>>,
 }
 
-async fn queued(member: &CircleMember, group: &GroupId) -> usize {
-    member
-        .session()
-        .queued_intent_count_for_test(group)
-        .await
-        .expect("the queue is read")
-}
-
-/// A circle of three whose admin has just handed over to its last member: a
-/// change that removes nobody, recorded for `relays`, its first call to each
-/// answered with `first` in the full mode, and still awaiting them.
-async fn a_hand_over_awaiting(
-    relays: &[&str],
-    first: Answer,
-) -> (
-    CircleMember,
-    Vec<CircleMember>,
-    GroupId,
-    ScriptedFanout,
-    u64,
-) {
-    let answered: Vec<(&str, Answer)> = relays.iter().map(|relay| (*relay, first)).collect();
-    a_hand_over_answered(&answered).await
-}
-
-/// [`a_hand_over_awaiting`], with each relay's first answer its own.
-async fn a_hand_over_answered(
-    answered: &[(&str, Answer)],
-) -> (
-    CircleMember,
-    Vec<CircleMember>,
-    GroupId,
-    ScriptedFanout,
-    u64,
-) {
-    let relays: Vec<&str> = answered.iter().map(|(relay, _)| *relay).collect();
-    let fx = setup_circle(3, &relays).await;
-    let (admin, others, group) = split(fx);
-    // Read before the change is staged: the engine reports the epoch a
-    // staged commit leads to.
-    let source = epoch(&admin, &group).await;
-    let transport = ScriptedFanout::default();
-    for (relay, first) in answered {
-        transport.answer(relay, [*first]);
-    }
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let staged = through(&transport, &outbox, &clock, &FULL)
-        .admin_handoff(&admin.circle, &group, &others[1].keys.public_key())
-        .await
-        .expect("the hand-over is accepted");
-    assert_eq!(staged.status, EvolutionStatus::Unresolved, "premise");
-    transport.calls();
-    (admin, others, group, transport, source)
-}
-
-// ── What a death around a confirm costs ──────────────────────────────────────
-
-/// What a process death between a confirm's transaction and the engine's
-/// replay costs, measured on the real engine. A peer's fix arrives while this
-/// device's commit is pending, and the engine parks it unread — as it parks
-/// every `kind:445` of the circle then, a commit or a proposal as much as a
-/// fix. A relay then acknowledges the commit; the confirm's transaction
-/// lands — the commit is applied and its record says so — and the process
-/// dies before the engine has replayed what it had parked.
-///
-/// The parked fix is then STRANDED, not lost. The engine delivers it by
-/// nothing of its own: not the next open, not the outputs the open hands
-/// back, not a later event of the same peer, and not the very same event
-/// delivered again — that redelivery is answered `Buffered`, never "seen".
-/// It is delivered when this device next confirms a commit of its own in
-/// that circle, because that is when the engine replays what it holds parked
-/// (a rollback and a re-join are the other two:
-/// `stranded_input_measured_e2e.rs`, with every other way a row is stranded).
-/// A device that makes no commit never drains it. That is MDK's behaviour,
-/// in every mode (`docs/MDK_UPSTREAM_TRACKER.md` T-PARKED-REPLAY) — measured
-/// here on the engine opened with no circle store behind it, which is what
-/// Haven opens less what it then does about such a row: it tells the circle
-/// and hands the row back to the engine (`stranded_input_e2e.rs`).
-///
-/// If the first half fails because the fix IS delivered after the reopen,
-/// MDK replays what it parked at hydrate; if the second fails, a stranded
-/// row is not drained by a later confirm either. Either way the tracker row
-/// and what Haven does about it change.
-#[tokio::test]
-async fn a_fix_parked_behind_a_pending_commit_is_stranded_by_a_kill_until_this_devices_next_confirm(
-) {
-    use helpers::stranded::{bare, fixes, parks, stage_relays};
-
-    let (admin, others, group, transport, source) =
-        a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-    let (db, key) = db_of(&admin);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(31 * SECOND_MS);
-
-    let parked = sealed_by(&others[0], &group, 48.25).await;
-    let held = admin
-        .circle
-        .ingest_for_test(&parked)
-        .await
-        .expect("the ingest runs");
-    assert!(held.is_empty(), "premise: the engine parks the fix unread");
-
-    // The confirm's transaction lands; the write right after it fails, so
-    // the engine never reaches its replay; and the process ends there.
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, true).expect("arm");
-    transport.answer(ONE, [Answer::Accepted]);
-    let resumed = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, false).expect("disarm");
-    assert!(resumed.errored, "premise: the confirm ended on an error");
-    assert_eq!(
-        records_of(&admin, &group).await[0].mls,
-        FanoutMls::Confirmed,
-        "premise: the transaction landed",
-    );
-    let engine = bare(admin);
-    assert_eq!(
-        engine.session.epoch(&group).await.expect("epoch"),
-        source + 1,
-        "premise: applied",
-    );
-
-    let handed_back_at_the_open = fixes(&engine.session.drain().await);
-    let later = sealed_by(&others[0], &group, 49.5).await;
-    let ScreenedIngest::Ingested(fresh) = engine
-        .session
-        .process_event_settled_for_test(&later)
-        .await
-        .expect("a later event is ingested")
-    else {
-        panic!("a genuine envelope passes the pre-auth screen");
-    };
-    assert!(
-        has_fix(&fixes(&fresh.effects), &others[0], 49.5),
-        "premise: a receive plane works"
-    );
-    assert!(
-        !has_fix(&handed_back_at_the_open, &others[0], 48.25)
-            && !has_fix(&fixes(&fresh.effects), &others[0], 48.25),
-        "the fix parked behind the commit was delivered after the kill with no confirm \
-         of this device's in between: MDK replays what it parked by itself — update \
-         T-PARKED-REPLAY",
-    );
-    assert!(
-        parks(&engine.session, &parked).await,
-        "the engine no longer answers the redelivery of a stranded event `Buffered`: \
-         update T-PARKED-REPLAY, and the rule in `relay::catchup::cursor_verdict`",
-    );
-
-    // A later commit of this device's own in that circle, confirmed: the
-    // engine replays what it still holds parked.
-    let (_, pending) = stage_relays(&engine.session, &group, &[ONE, TWO]).await;
-    let confirmed = engine
-        .session
-        .confirm_published(pending)
-        .await
-        .expect("a later commit of this device's own is confirmed");
-    assert!(
-        engine.session.epoch(&group).await.expect("epoch") == source + 2
-            && has_fix(&fixes(&confirmed), &others[0], 48.25),
-        "the stranded fix was not delivered by this device's next own confirm: nothing \
-         drains a parked row a kill left behind — update T-PARKED-REPLAY",
-    );
-}
-
-/// A confirm whose transaction landed and whose engine half did not — the
-/// write after the merge failed — is finished by a finish-only call in the
-/// same process, whichever mode's confirm it was. The commit is already
-/// applied and on record, so nothing is decided; what the engine had parked
-/// is replayed while the process still lives (a death first strands it: the
-/// test above, and `stranded_input_e2e.rs` for what Haven then does). No
-/// relay is called.
-#[tokio::test]
-async fn a_confirm_the_engine_stored_and_did_not_finish_is_finished_by_a_finish_only_call() {
-    for confirming in [FULL, FINISH_ONLY] {
-        let (admin, others, group, transport, source) =
-            a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-        let (db, key) = db_of(&admin);
-        let outbox = Recorder::acking(true);
-        let clock = ManualClock::at(31 * SECOND_MS);
-        let parked = sealed_by(&others[0], &group, 48.25).await;
-        let held = admin
-            .circle
-            .ingest_for_test(&parked)
+impl Relay {
+    async fn start(answer: Answer) -> Self {
+        let behind = ScriptedRelay::start();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("the ingest runs");
-        assert!(held.is_empty(), "premise: the engine parks the fix unread");
-        set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, true).expect("arm");
-        transport.answer(ONE, [Answer::Accepted]);
-        let resumed = within(&transport, &outbox, &clock, &confirming, ROOM_MS)
-            .resume(&admin.circle)
-            .await;
-        set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, false).expect("disarm");
-        assert!(
-            resumed.errored && records_of(&admin, &group).await[0].mls == FanoutMls::Confirmed,
-            "premise: the transaction landed and the confirm ended on an error",
-        );
-        assert!(
-            staged_ref(&admin, &group).await.is_some(),
-            "a confirm that ended on an error after its transaction was rolled back or \
-             retried: the engine still holds what it has to finish",
-        );
-        transport.calls();
+            .expect("a loopback port");
+        let way = format!("ws://{}", listener.local_addr().expect("its address"));
+        let to = behind.url().trim_start_matches("ws://").to_owned();
+        let (open, opened) = watch::channel(true);
+        tokio::spawn(async move {
+            while let Ok((mut caller, _)) = listener.accept().await {
+                if !*opened.borrow() {
+                    continue;
+                }
+                let (to, mut opened) = (to.clone(), opened.clone());
+                tokio::spawn(async move {
+                    let Ok(mut relay) = tokio::net::TcpStream::connect(to).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut caller, &mut relay) => {}
+                        _ = opened.wait_for(|open| !open) => {}
+                    }
+                });
+            }
+        });
+        let relay = Self {
+            behind,
+            way,
+            open,
+            handed: Arc::default(),
+        };
+        relay.answers(answer);
+        relay
+    }
 
-        let finished = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-            .resume(&admin.circle)
-            .await;
-        assert!(
-            has_fix(&finished.replayed, &others[0], 48.25)
-                && stored_fix(&admin, &group, &others[0], 48.25).await,
-            "the fix parked behind the commit was not replayed by the finish-only call that \
-             finished its confirm",
-        );
-        assert!(
-            transport.calls().is_empty() && outbox.handed().is_empty(),
-            "finishing a stored confirm called a relay or published something",
-        );
-        assert_eq!(epoch(&admin, &group).await, source + 1);
+    fn answers(&self, answer: Answer) {
+        self.answers_after(answer, || ());
+    }
+
+    /// Answers every commit and every proposal with `answer`, once `first`
+    /// was called: what lands while the relay holds the event.
+    fn answers_after(&self, answer: Answer, first: impl Fn() + Send + Sync + 'static) {
+        let _ = self.open.send(answer != Answer::Unreachable);
+        let handed = Arc::clone(&self.handed);
+        self.behind.on_publish(move |event| {
+            if event.kind != Kind::MlsGroupMessage {
+                return Verdict::Keep;
+            }
+            handed.lock().expect("the record").push(event.clone());
+            if !is_a_change(event) {
+                return Verdict::Keep;
+            }
+            first();
+            match answer {
+                Answer::Accepted => Verdict::Keep,
+                Answer::Refused => Verdict::Refuse("blocked: not here".to_owned()),
+                Answer::Silent | Answer::Unreachable => Verdict::HangUp,
+            }
+        });
+    }
+
+    /// The group messages it was handed since this was last asked.
+    fn taken(&self) -> Vec<Event> {
+        std::mem::take(&mut *self.handed.lock().expect("the record"))
+    }
+
+    /// [`Self::taken`], the locations left out.
+    fn changes(&self) -> Vec<Event> {
+        let mut taken = self.taken();
+        taken.retain(is_a_change);
+        taken
     }
 }
 
-/// A process that dies inside a finish-only call's confirm — the transaction
-/// landed, the engine's replay never ran — loses nothing silently. The next
-/// process finds the commit applied and its record saying so, and its circle
-/// told that a location waits unread; the next finish-only call for the
-/// circle hands that fix back ahead of the event it was called with, and the
-/// note ends. No relay is called and nothing is published on the way.
-#[tokio::test]
-async fn a_death_inside_a_finish_only_confirm_leaves_what_was_parked_told_and_handed_back() {
-    let (admin, others, group, transport, source) =
-        a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-    let (db, key) = db_of(&admin);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(31 * SECOND_MS);
-    let parked = sealed_by(&others[0], &group, 48.25).await;
-    let held = admin
+/// Whether `event` is a commit or a proposal: `h` and no other tag.
+fn is_a_change(event: &Event) -> bool {
+    event
+        .tags
+        .iter()
+        .map(|tag| tag.kind().to_string())
+        .eq(["h".to_owned()])
+}
+
+/// The process's discovery plane, a loopback relay: a foreground drive looks
+/// an invitee's inbox up there.
+static DISCOVERY: LazyLock<ScriptedRelay> = LazyLock::new(|| {
+    let relay = ScriptedRelay::start();
+    relay.serve_kept();
+    set_discovery_relays_for_test(vec![relay.url().to_owned()]).expect("installed once");
+    relay
+});
+
+// ── The members and their holds ──────────────────────────────────────────────
+
+/// A member whose background sends `latch` ends, as a user's choice does.
+fn ended_by(latch: &Arc<SendsLatch>) -> CircleMember {
+    let (keys, dir) = (
+        Keys::generate(),
+        tempfile::TempDir::new().expect("temp dir"),
+    );
+    let clocks = MemberClocks::held();
+    let circle = CircleManager::new_on_clocks_for_test(
+        dir.path(),
+        &keys,
+        Arc::new(RelayManager::new()),
+        Arc::clone(latch),
+        clocks.options(),
+    )
+    .expect("the member's stores open");
+    CircleMember {
+        circle: Arc::new(circle),
+        keys,
+        dir,
+        clocks,
+    }
+}
+
+/// A circle of `size` on `relays`, and the latch on its admin's sends.
+async fn circle_on(size: usize, relays: &[&Relay]) -> (CircleFixture, Arc<SendsLatch>) {
+    LazyLock::force(&DISCOVERY);
+    let latch = Arc::new(SendsLatch::default());
+    let mut members = vec![ended_by(&latch)];
+    members.extend((1..size).map(|_| CircleMember::new()));
+    let ways: Vec<&str> = relays.iter().map(|relay| relay.way.as_str()).collect();
+    (setup_circle_of(members, &ways).await, latch)
+}
+
+/// Why a background hold may not begin a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum May {
+    /// Its caller was not permitted to send.
+    NotPermitted,
+    /// The window the operating system leaves it has no room for a first send.
+    NoRoom,
+}
+
+const MAY_NOT: [May; 2] = [May::NotPermitted, May::NoRoom];
+
+fn sends(may: May) -> BackgroundSends {
+    BackgroundSends {
+        permitted: may == May::NoRoom,
+        window: (may == May::NoRoom)
+            .then(|| FIRST_SEND_ROOM.saturating_sub(Duration::from_secs(1))),
+        epoch: 0,
+    }
+}
+
+/// What a caller the user permitted hands its hold, under the token `latch`
+/// gives now.
+fn permitted(latch: &SendsLatch) -> BackgroundSends {
+    BackgroundSends {
+        permitted: true,
+        window: None,
+        epoch: latch.epoch(),
+    }
+}
+
+/// One background drive.
+async fn wakes(member: &CircleMember, sends: BackgroundSends) -> ResumeOutcome {
+    member.circle.drive_background(sends).await.expect("a hold")
+}
+
+fn passes(member: &CircleMember, by_ms: u64) {
+    member.clocks.advance(Duration::from_millis(by_ms));
+}
+
+/// `by_ms` passes, and the app comes to the front.
+async fn comes_back(member: &CircleMember, by_ms: u64) {
+    passes(member, by_ms);
+    let drive = member.circle.drive_foreground(0).await.expect("a hold");
+    assert!(!drive.resumed.errored, "the foreground's drive was refused");
+}
+
+/// What a send of `mode`, asked under the token `sends_epoch`, made of a
+/// location.
+async fn seals(
+    member: &CircleMember,
+    group: &GroupId,
+    mode: DriveMode,
+    sends_epoch: u64,
+) -> LocationSeal {
+    member
         .circle
-        .ingest_for_test(&parked)
+        .seal_location_driven(group, &LocationMessage::new(51.5, -0.12), mode, sends_epoch)
         .await
-        .expect("the ingest runs");
-    assert!(held.is_empty(), "premise: the engine parks the fix unread");
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, true).expect("arm");
-    transport.answer(ONE, [Answer::Accepted]);
-    let dying = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, false).expect("disarm");
-    assert!(
-        dying.errored && dying.replayed.is_empty(),
-        "premise: the finish-only confirm ended on an error before the replay",
-    );
-    transport.calls();
-
-    let admin = admin.reopen();
-    assert!(
-        epoch(&admin, &group).await == source + 1
-            && records_of(&admin, &group).await[0].mls == FanoutMls::Confirmed,
-        "a confirm cut after its transaction did not land whole: the commit is not applied, \
-         or its record does not say so",
-    );
-    assert_eq!(
-        admin.session().peek_change_notes(&group),
-        [ChangeNote::UnreadLocation],
-        "the circle was not told that a location waits unread behind the cut confirm",
-    );
-
-    // Another member's: the store keeps one fix a member, the freshest by
-    // the second, so which of two fixes of ONE member it holds would turn on
-    // where a second's boundary fell between their seals.
-    let fresh = sealed_by(&others[1], &group, 48.5).await;
-    let polled = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .ingest_for_poll(&admin.circle, &fresh)
-        .await
-        .expect("the next finish-only call runs");
-    assert!(
-        polled.replayed.len() == 2
-            && has_fix(&polled.replayed[..1], &others[0], 48.25)
-            && has_fix(&polled.replayed[1..], &others[1], 48.5),
-        "the fix parked behind the cut confirm was not handed back ahead of the event the \
-         next finish-only call was made with",
-    );
-    assert!(
-        admin.session().peek_change_notes(&group).is_empty()
-            && stored_fix(&admin, &group, &others[0], 48.25).await
-            && stored_fix(&admin, &group, &others[1], 48.5).await,
-        "the note still stands after the hand-back, or a fix the call handed back or took \
-         is not stored",
-    );
-    assert!(
-        transport.calls().is_empty() && outbox.handed().is_empty(),
-        "telling of, or handing back, what a cut confirm left called a relay or published \
-         something",
-    );
+        .expect("the send is answered")
+        .seal
 }
 
-// ── What a finish-only call does ───────────────────────────────────────────────
-
-/// The same bytes go to a relay that is due, its acknowledgement is stored,
-/// and — the call having a whole fold's budget left — the commit is
-/// confirmed in that call: applied, its record saying so, nothing handed to
-/// any other publisher. What is left of the record is a full drive's: a
-/// later finish-only call does nothing with it.
-#[tokio::test]
-async fn a_finish_only_call_confirms_a_commit_its_own_send_was_acknowledged_for() {
-    let (admin, _others, group, transport, before) =
-        a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-    let frozen = records_of(&admin, &group).await.remove(0);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(31 * SECOND_MS);
-    transport.answer(ONE, [Answer::Accepted]);
-
-    let resumed = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    let calls = transport.calls();
-    assert_eq!(calls.len(), 1, "the due relay was not called once");
-    assert!(calls[0].event_id == frozen.event_id && calls[0].payload == frozen.payload);
-    let record = records_of(&admin, &group).await.remove(0);
-    assert_eq!(
-        (
-            record.mls,
-            record.statuses.as_slice(),
-            staged_ref(&admin, &group).await.is_some(),
-            epoch(&admin, &group).await,
-            resumed.errored,
-        ),
-        (
-            FanoutMls::Confirmed,
-            &[FanoutTargetStatus::Accepted][..],
-            false,
-            before + 1,
-            false,
-        ),
-        "a finish-only call with a fold's budget left did not confirm the commit its relay \
-         had just acknowledged",
-    );
-    assert!(
-        outbox.handed().is_empty(),
-        "a finish-only confirm published something that has no record",
-    );
-
-    let again = standing(&admin, &group).await;
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        transport.calls().is_empty() && standing(&admin, &group).await == again,
-        "a finish-only call went on with an applied commit's record",
-    );
+/// What holds a location `member` asks to send from the background.
+async fn held_away(member: &CircleMember, group: &GroupId) -> Option<SendHeld> {
+    match seals(member, group, DriveMode::FinishOnly, 0).await {
+        LocationSeal::Sealed { .. } => None,
+        LocationSeal::Deferred(held) => Some(held),
+        LocationSeal::Stopped => panic!("nothing stopped the send"),
+    }
 }
 
-/// An acknowledgement that came back with less than a fold's budget left is
-/// stored and nothing is confirmed: the call asks to be driven again at
-/// once, and a send meanwhile is told what it waits for. The stored record
-/// is then all a confirm needs — in the same process or after its death, by
-/// the next finish-only call that has a fold's budget, one millisecond less
-/// being too little — and no relay is called for it again.
-#[tokio::test]
-async fn a_stored_acknowledgement_is_confirmed_by_a_finish_only_call_with_a_folds_budget_left() {
-    for dies in [false, true] {
-        let (mut admin, _others, group, transport, before) =
-            a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-        let outbox = Recorder::acking(true);
-        let clock = ManualClock::at(31 * SECOND_MS);
-        transport.answer(ONE, [Answer::Accepted]);
-        transport.park();
-        // The relay answers when the wake has one millisecond less than a
-        // fold left.
-        let driver = within(&transport, &outbox, &clock, &FINISH_ONLY, ROW_BUDGET_MS);
-        let (resumed, ()) = tokio::join!(driver.resume(&admin.circle), async {
-            transport.parked().await;
-            clock.set(31 * SECOND_MS + ROW_BUDGET_MS - FOLD_BUDGET_MS + 1);
-            transport.unpark();
-        });
-        assert_eq!(transport.calls().len(), 1, "premise: the relay was called");
-        let record = records_of(&admin, &group).await.remove(0);
-        assert_eq!(
-            (
-                record.mls,
-                record.statuses.as_slice(),
-                staged_ref(&admin, &group).await.is_some(),
-                resumed.retry_after_ms,
-            ),
-            (
-                FanoutMls::Pending,
-                &[FanoutTargetStatus::Accepted][..],
-                true,
-                Some(0),
-            ),
-            "a finish-only call began a confirm it had no fold's budget for, did not store \
-             the relay's answer, or did not ask to be driven again",
-        );
-        // A send meanwhile is told what it waits for: no longer a relay.
-        let held = within(
-            &transport,
-            &outbox,
-            &clock,
-            &FINISH_ONLY,
-            FOLD_BUDGET_MS - 1,
+/// A change of `group`'s that removes nobody: its last member an admin too.
+async fn hands_over(fx: &CircleFixture) -> EvolutionStatus {
+    fx.admin()
+        .circle
+        .admin_handoff_driven(
+            &fx.group,
+            &fx.members.last().expect("a member").keys.public_key(),
         )
-        .seal_location(&admin.circle, &group, &LocationMessage::new(51.5, -0.12))
         .await
-        .expect("the call runs");
+        .expect("the change is asked for")
+        .status
+}
+
+/// A circle of three on `relays`, each answering as it says, whose admin has
+/// handed over to its last member and still awaits them.
+async fn a_hand_over_awaiting(
+    answers: &[Answer],
+) -> (
+    CircleMember,
+    Vec<CircleMember>,
+    GroupId,
+    Vec<Relay>,
+    Arc<SendsLatch>,
+) {
+    let mut relays = Vec::new();
+    for answer in answers {
+        relays.push(Relay::start(*answer).await);
+    }
+    let (fx, latch) = circle_on(3, &relays.iter().collect::<Vec<_>>()).await;
+    for relay in &relays {
+        let _ = relay.taken();
+    }
+    assert_eq!(
+        hands_over(&fx).await,
+        EvolutionStatus::Unresolved,
+        "premise: no relay acknowledged it"
+    );
+    let (admin, others, group) = split(fx);
+    (admin, others, group, relays, latch)
+}
+
+/// What a commit stands as: whether it is staged, and of each record the
+/// bytes, each relay's answer, when one was first asked, and whether one may
+/// hold it. A record a hold kept back counts as asked about, not as asked.
+async fn standing(
+    member: &CircleMember,
+    group: &GroupId,
+) -> (
+    bool,
+    Vec<(Vec<u8>, Vec<FanoutTargetStatus>, Option<u64>, bool)>,
+) {
+    let records = records_of(member, group)
+        .await
+        .iter()
+        .map(|record| {
+            (
+                record.request().message.payload.clone(),
+                record.target_statuses().to_vec(),
+                record.first_attempt_at_ms(),
+                record.possible_exposure(),
+            )
+        })
+        .collect();
+    (staged(member, group).await.is_some(), records)
+}
+
+/// What the circle has not been told.
+fn told(member: &CircleMember, group: &GroupId) -> Vec<ChangeNote> {
+    member.circle.change_notice(group).notes
+}
+
+fn verified(event: Event) -> VerifiedEvent {
+    VerifiedEvent::verify(event).expect("a genuine event")
+}
+
+/// Nothing of a commit is left: none is staged, and no record holds one.
+async fn nothing_is_left(member: &CircleMember, group: &GroupId) -> bool {
+    staged(member, group).await.is_none() && records_of(member, group).await.is_empty()
+}
+
+/// Whether `result` is a location, and not word of a change.
+fn is_a_fix(result: &LocationMessageResult) -> bool {
+    matches!(result, LocationMessageResult::Location { .. })
+}
+
+/// Two locations of one peer's read alike but for their place.
+fn latitude_of(index: u32) -> f64 {
+    f64::from(index) + 10.125
+}
+
+// ── What a hold that may not begin a change finishes ─────────────────────────
+
+/// The same bytes go to the relay that is due, and its acknowledgement
+/// applies the commit in that call: nothing of it is left, and a later hold
+/// asks no relay for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_only_call_confirms_a_commit_its_own_send_was_acknowledged_for() {
+    for may in MAY_NOT {
+        let (admin, _others, group, relays, _) = a_hand_over_awaiting(&[Answer::Silent]).await;
+        let before = epoch(&admin, &group);
+        let first = relays[0].taken();
+        assert_eq!(first.len(), 1, "premise: sent once");
+        relays[0].answers(Answer::Accepted);
+        passes(&admin, MINUTE_MS);
+
+        assert!(!wakes(&admin, sends(may)).await.errored);
         assert!(
-            matches!(held.seal, LocationSeal::Deferred(SendHeld::Acknowledged)),
-            "a send held by an acknowledged commit was told it awaits its relays",
+            relays[0].taken() == first,
+            "{may:?}: the relay that was due was not sent the same bytes once"
         );
         assert!(
-            staged_ref(&admin, &group).await.is_some(),
-            "a finish-only call one millisecond short of a fold's budget confirmed",
+            epoch(&admin, &group) == before + 1 && nothing_is_left(&admin, &group).await,
+            "{may:?}: a commit its relay had just acknowledged was not confirmed"
+        );
+
+        passes(&admin, HOUR_MS);
+        let _ = wakes(&admin, sends(may)).await;
+        assert!(
+            relays[0].taken().is_empty(),
+            "{may:?}: a relay was asked again for an applied commit"
+        );
+    }
+}
+
+/// A commit a relay acknowledged and whose confirm failed is told as that,
+/// not as awaiting its relays. The stored record is all the confirm needs: in
+/// the same process or after its death, the next send from the background
+/// confirms it with no relay asked again, and is itself made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_acknowledgement_is_confirmed_by_a_finish_only_call_with_no_relay_asked_again() {
+    for dies in [false, true] {
+        let (mut admin, _others, group, relays, _) = a_hand_over_awaiting(&[Answer::Silent]).await;
+        let before = epoch(&admin, &group);
+        let (db, key) = mls_db(admin.dir.path());
+        relays[0].answers(Answer::Accepted);
+        let _ = relays[0].taken();
+        passes(&admin, MINUTE_MS);
+        set_epoch_anchor_write_fault_for_test(&db, &key, before + 1, true).expect("arm");
+        let _ = wakes(&admin, sends(May::NotPermitted)).await;
+        assert_eq!(relays[0].taken().len(), 1, "premise: the relay was asked");
+        let (pending, records) = standing(&admin, &group).await;
+        assert!(
+            pending && records.len() == 1 && records[0].1 == [FanoutTargetStatus::Accepted],
+            "a confirm that failed was taken for a failed publish, or lost the answer"
         );
         if dies {
             admin = admin.reopen();
         }
-
-        let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, FOLD_BUDGET_MS)
-            .resume(&admin.circle)
-            .await;
-        assert!(
-            transport.calls().is_empty() && outbox.handed().is_empty(),
-            "confirming a stored acknowledgement called a relay again, or published",
-        );
         assert_eq!(
-            (
-                epoch(&admin, &group).await,
-                staged_ref(&admin, &group).await.is_some(),
-                records_of(&admin, &group).await[0].mls,
-            ),
-            (before + 1, false, FanoutMls::Confirmed),
-            "a stored acknowledgement was not confirmed by the next finish-only call with a \
-             fold's budget left",
+            held_away(&admin, &group).await,
+            Some(SendHeld::Acknowledged),
+            "a send held by an acknowledged commit was told something else"
         );
-        // And the send it held goes out.
-        let sent = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-            .seal_location(&admin.circle, &group, &LocationMessage::new(51.5, -0.12))
-            .await
-            .expect("the call runs");
+        set_epoch_anchor_write_fault_for_test(&db, &key, before + 1, false).expect("disarm");
+
+        assert_eq!(held_away(&admin, &group).await, None, "dies: {dies}");
         assert!(
-            matches!(sent.seal, LocationSeal::Sealed { .. }),
-            "a location was still held after its circle's commit was confirmed",
+            epoch(&admin, &group) == before + 1 && nothing_is_left(&admin, &group).await,
+            "a stored acknowledgement was not confirmed by the next finish-only call"
+        );
+        let handed = relays[0].taken();
+        assert!(
+            handed.len() == 1 && !is_a_change(&handed[0]),
+            "confirming a stored acknowledgement asked a relay again"
         );
     }
 }
 
-/// The one change of relays a finish-only call does finish is one already
-/// applied: a confirm whose transaction landed and that the engine did not
-/// complete. Nothing is decided by finishing it, and the circle's row
-/// follows the engine in that call.
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn a_change_of_relays_already_applied_is_finished_and_the_circles_row_follows() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let source = epoch(&admin, &group).await;
-    let (db, key) = db_of(&admin);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    transport.answer(TWO, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let relays = [ONE.to_string(), TWO.to_string()];
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, true).expect("arm");
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .update_relays(&admin.circle, &group, &relays)
-        .await;
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, false).expect("disarm");
-    assert!(
-        records_of(&admin, &group).await[0].mls == FanoutMls::Confirmed
-            && staged_ref(&admin, &group).await.is_some(),
-        "premise: the transaction landed and the engine did not finish",
-    );
-    transport.calls();
+/// What a peer sent behind a commit whose confirm failed is read by the
+/// finish-only call that finishes the confirm — whichever mode's confirm it
+/// was, in the same process or after its death — ahead of the event that call
+/// was made with. No relay is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waited_behind_a_failed_confirm_is_read_by_the_finish_only_call_that_finishes_it() {
+    for (in_front, dies) in [(true, false), (false, false), (false, true)] {
+        let (mut admin, others, group, relays, _) = a_hand_over_awaiting(&[Answer::Silent]).await;
+        let before = epoch(&admin, &group);
+        let (db, key) = mls_db(admin.dir.path());
+        let waiting = sealed_by(&others[0], &group, 48.25).await;
+        assert!(
+            parks(&admin, &waiting).await,
+            "premise: kept unread behind the pending commit"
+        );
+        relays[0].answers(Answer::Accepted);
+        passes(&admin, MINUTE_MS);
+        set_epoch_anchor_write_fault_for_test(&db, &key, before + 1, true).expect("arm");
+        let _ = relays[0].taken();
+        if in_front {
+            let _ = admin.circle.drive_foreground(0).await.expect("a hold");
+        } else {
+            let _ = wakes(&admin, sends(May::NotPermitted)).await;
+        }
+        set_epoch_anchor_write_fault_for_test(&db, &key, before + 1, false).expect("disarm");
+        assert!(
+            relays[0].taken().len() == 1 && staged(&admin, &group).await.is_some(),
+            "premise: acknowledged, and the confirm failed"
+        );
+        assert!(!stored_fix(&admin, &group, &others[0], 48.25), "premise");
+        if dies {
+            admin = admin.reopen();
+        }
 
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    let stored = admin
+        let fresh = sealed_by(&others[1], &group, 48.5).await;
+        let _ = relays[0].taken();
+        let handed = admin
+            .circle
+            .ingest_for_test(&fresh)
+            .await
+            .expect("the next finish-only call runs");
+        let mut handed = handed;
+        handed.extend(settle(&admin, &group).await);
+        handed.retain(is_a_fix);
+        assert!(
+            handed.len() == 2
+                && has_fix(&handed[..1], &others[0], 48.25)
+                && has_fix(&handed[1..], &others[1], 48.5),
+            "in_front {in_front}, dies {dies}: what waited behind the commit was not read \
+             ahead of the event the call was made with"
+        );
+        assert!(
+            epoch(&admin, &group) == before + 1
+                && stored_fix(&admin, &group, &others[0], 48.25)
+                && stored_fix(&admin, &group, &others[1], 48.5),
+        );
+        assert!(
+            relays[0].taken().is_empty(),
+            "finishing a stored confirm asked a relay"
+        );
+    }
+}
+
+/// What a confirm's replay leaves stranded is all handed on by the next call,
+/// however much of it there is: the replay ends on an error at the first of
+/// twenty-one fixes, and the next wake hands on every one behind it, once
+/// and in the order it came. The one it failed at is stored by the next
+/// process at the latest.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_confirms_replay_left_stranded_is_all_handed_back_by_the_next_call() {
+    const BEHIND: u32 = 20;
+    for in_front in [false, true] {
+        let (admin, others, group, relays, _) = a_hand_over_awaiting(&[Answer::Silent]).await;
+        let before = epoch(&admin, &group);
+        let (db, key) = mls_db(admin.dir.path());
+        let struck = sealed_by(&others[0], &group, 48.25).await;
+        assert!(parks(&admin, &struck).await, "premise: kept unread");
+        for index in 0..BEHIND {
+            let fix = sealed_by(&others[1], &group, latitude_of(index)).await;
+            assert!(parks(&admin, &fix).await, "premise: kept unread");
+        }
+        set_stored_message_write_fault_naming_for_test(&db, &key, struck.id.as_bytes(), true)
+            .expect("arm");
+        relays[0].answers(Answer::Accepted);
+        passes(&admin, MINUTE_MS);
+        let resumed = if in_front {
+            let drive = admin.circle.drive_foreground(0).await.expect("a hold");
+            drive.resumed
+        } else {
+            wakes(&admin, sends(May::NotPermitted)).await
+        };
+        set_stored_message_write_fault_naming_for_test(&db, &key, struck.id.as_bytes(), false)
+            .expect("disarm");
+        assert!(
+            resumed.errored && epoch(&admin, &group) == before + 1,
+            "premise: the commit was applied and its replay ended on an error"
+        );
+        let mut handed = resumed.replayed;
+        handed.extend(wakes(&admin, sends(May::NotPermitted)).await.replayed);
+        handed
+            .retain(|one| is_a_fix(one) && !has_fix(std::slice::from_ref(one), &others[0], 48.25));
+        assert!(
+            handed.len() == BEHIND as usize
+                && (0..BEHIND).zip(&handed).all(|(index, one)| has_fix(
+                    std::slice::from_ref(one),
+                    &others[1],
+                    latitude_of(index)
+                )),
+            "in_front {in_front}: what a confirm's replay left stranded was not all handed on \
+             by the next call, once each, in the order it came"
+        );
+
+        let admin = admin.reopen();
+        let _ = settle(&admin, &group).await;
+        assert!(
+            stored_fix(&admin, &group, &others[0], 48.25),
+            "in_front {in_front}: the fix the replay failed at was lost"
+        );
+        assert!(
+            told(&admin, &group)
+                .iter()
+                .all(|note| !matches!(note, ChangeNote::UnreadLocation | ChangeNote::UnreadChange)),
+            "a circle whose input was all handed on is still told it holds some"
+        );
+    }
+}
+
+// ── A change of the circle's relays ──────────────────────────────────────────
+
+fn row_of(member: &CircleMember, group: &GroupId) -> Vec<String> {
+    member
         .circle
-        .get_circle(&group)
-        .await
+        .get_circle(group)
         .expect("the circle store is read")
         .expect("the circle exists")
         .circle
-        .relays;
-    assert!(
-        staged_ref(&admin, &group).await.is_none() && stored == relays,
-        "a change of relays already applied was not finished, or the circle's row did not \
-         follow",
-    );
-    assert!(transport.calls().is_empty() && outbox.handed().is_empty());
+        .relays
+}
 
-    // Finished from the background, the circle is sealed for at its new
-    // relays while this device still listens on the old ones: it could miss
-    // a removal there. So nothing is sealed for it except by a claimed
-    // foreground, said typed, until a full drive has completed in one.
-    let location = LocationMessage::new(51.5, -0.12);
-    let held = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .seal_location(&admin.circle, &group, &location)
+/// A circle of two whose admin asked to move it to a second relay, the first
+/// one's answer outstanding.
+async fn a_move_awaiting() -> (
+    CircleMember,
+    Vec<CircleMember>,
+    GroupId,
+    [Relay; 2],
+    Arc<SendsLatch>,
+) {
+    let old = Relay::start(Answer::Accepted).await;
+    let (fx, latch) = circle_on(2, &[&old]).await;
+    let new = Relay::start(Answer::Accepted).await;
+    old.answers(Answer::Silent);
+    let moved = fx
+        .admin()
+        .circle
+        .update_circle_relays_driven(&fx.group, std::slice::from_ref(&new.way))
         .await
-        .expect("the send is answered");
-    assert!(
-        matches!(
-            held.seal,
-            LocationSeal::Deferred(SendHeld::AwaitsForeground)
-        ) && admin
-            .session()
-            .peek_change_notes(&group)
-            .contains(&ChangeNote::AwaitsForeground),
-        "a location was sealed from the background for a circle whose change of relays was \
-         finished there, or the hold was not said typed",
-    );
-    admin
-        .session()
-        .acknowledge_change_notice(&group, &admin.session().change_notice(&group));
-    assert!(
-        admin
-            .session()
-            .peek_change_notes(&group)
-            .contains(&ChangeNote::AwaitsForeground),
-        "the hold was acknowledged away: it says what is, and ends when a full drive runs",
-    );
+        .expect("the change is asked for");
+    assert_eq!(moved.status, EvolutionStatus::Unresolved, "premise");
+    old.answers(Answer::Accepted);
+    let _ = old.taken();
+    let (admin, others, group) = split(fx);
+    (admin, others, group, [old, new], latch)
+}
 
-    // A full drive in a process nobody has claimed the foreground for ends
-    // nothing: what the circle waits for is a foreground.
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
+/// A change of relays that a finish-only call confirms is applied, and the
+/// circle's row follows. Nothing is then sealed for the circle away from the
+/// foreground, where this device may not yet listen at its new relays: the
+/// hold is said typed, is not acknowledged away by a shown notice, outlives
+/// a restart, and no drive away from the foreground ends it — one permitted
+/// to send included, and one in front whose turn is never reached. The app
+/// coming back ends it, and the next location goes to the new relay alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_relays_already_applied_is_finished_and_the_circles_row_follows() {
+    let (admin, _others, group, [old, new], latch) = a_move_awaiting().await;
+    let before = epoch(&admin, &group);
+    passes(&admin, MINUTE_MS);
+    let _ = wakes(&admin, sends(May::NotPermitted)).await;
     assert!(
-        admin
-            .session()
-            .peek_change_notes(&group)
-            .contains(&ChangeNote::AwaitsForeground),
-        "a full drive that was nobody's foreground ended the hold",
+        epoch(&admin, &group) == before + 1
+            && nothing_is_left(&admin, &group).await
+            && row_of(&admin, &group) == [new.way.clone()],
+        "an acknowledged change of relays was not finished, or the circle's row did not follow"
     );
-    // A send in the full mode, as a caller that says the app is in front of
-    // its user makes one.
-    let seal_full = || async {
-        through(&transport, &outbox, &clock, &FULL)
-            .seal_location(&admin.circle, &group, &location)
-            .await
-            .expect("the send is answered")
-            .seal
-    };
-    // A process with no live plane says nothing about whether it is in front
-    // of its user, and on Android the one that shares in the background is
-    // such a process: its own send is deferred too.
-    assert!(
-        matches!(
-            seal_full().await,
-            LocationSeal::Deferred(SendHeld::AwaitsForeground)
-        ),
-        "a process with no live plane sealed for a circle whose change of relays was \
-         finished away from the foreground",
+    assert_eq!(old.taken().len(), 1, "premise: the commit was sent again");
+
+    let waits =
+        |member: &CircleMember| told(member, &group).contains(&ChangeNote::AwaitsForeground);
+    assert_eq!(
+        held_away(&admin, &group).await,
+        Some(SendHeld::AwaitsForeground)
     );
-    // A session that has only been started reads the hold as a burst does:
-    // a background wake that cold-launched the process is one. Its own send
-    // in the full mode is deferred.
-    let plane = EngineProcessor::new(std::sync::Arc::clone(&admin.circle), EventBus::new());
-    plane.for_test().note_launched();
+    let notice = admin.circle.change_notice(&group);
+    let _ = admin
+        .circle
+        .acknowledge_change_notice(&group, &notice)
+        .await
+        .expect("the notice is acknowledged");
     assert!(
-        matches!(
-            seal_full().await,
-            LocationSeal::Deferred(SendHeld::AwaitsForeground)
-        ),
-        "a session only started sealed for a circle whose change of relays was finished \
-         away from the foreground",
+        waits(&admin),
+        "the hold was acknowledged away: it says what is, until the app is back"
+    );
+    let _ = wakes(&admin, sends(May::NotPermitted)).await;
+    assert!(waits(&admin), "a wake ended the hold");
+
+    // A drive whose permission ended as it waited for the session.
+    let asked = permitted(&latch);
+    let _ = lands_while_waiting(admin.host(), admin.circle.drive_background(asked), || {
+        latch.end();
+    })
+    .await
+    .expect("a hold");
+    assert!(
+        waits(&admin),
+        "a drive ended while it waited ended the hold"
     );
 
-    // Claimed for the foreground, its own sends are made — and its full
-    // drive, once it has run to its end, ends the hold.
-    assert!(plane.for_test().prove_foreground(), "the claim is taken");
-    assert!(
-        matches!(seal_full().await, LocationSeal::Sealed { .. }),
-        "a claimed foreground's own send was held",
+    let admin = admin.reopen();
+    assert_eq!(
+        held_away(&admin, &group).await,
+        Some(SendHeld::AwaitsForeground),
+        "a restart ended the hold"
     );
-    // A send that foreground decided on and that is made behind a wait in
-    // which it ended — for the engine, then for a hand-back — is no longer
-    // a claimed foreground's: it reads the hold, and seals nothing.
-    let ended = NarrowsWhenHeld::after(&admin, 1);
-    let late = through(&transport, &outbox, &clock, &ended)
-        .seal_location(&admin.circle, &group, &location)
-        .await
-        .expect("the send is answered");
     assert!(
-        ended.narrowed()
-            && matches!(
-                late.seal,
-                LocationSeal::Deferred(SendHeld::AwaitsForeground)
-            ),
-        "a send made after its foreground had ended in the hand-back was sealed for a circle \
-         left waiting for one, or the hold was not said typed",
+        old.taken().is_empty() && new.taken().is_empty(),
+        "something was sent for a circle held until the app is back"
     );
-    // A pause that lands while that drive waits for the engine ends
-    // nothing: the drive asks again once it has it.
-    let paused = NarrowsWhenHeld::after(&admin, 0);
-    let _ = through(&transport, &outbox, &clock, &paused)
-        .resume(&admin.circle)
-        .await;
+
+    comes_back(&admin, MINUTE_MS).await;
+    assert!(!waits(&admin), "the app came back and the hold stands");
+    assert_eq!(held_away(&admin, &group).await, None);
     assert!(
-        paused.narrowed()
-            && admin
-                .session()
-                .peek_change_notes(&group)
-                .contains(&ChangeNote::AwaitsForeground),
-        "a full drive whose foreground ended while it waited for the engine ended the hold",
-    );
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    plane.for_test().leave_foreground();
-    let sent = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .seal_location(&admin.circle, &group, &location)
-        .await
-        .expect("the send is answered");
-    assert!(
-        matches!(sent.seal, LocationSeal::Sealed { .. })
-            && !admin
-                .session()
-                .peek_change_notes(&group)
-                .contains(&ChangeNote::AwaitsForeground),
-        "the hold did not end with a full drive completed in a claimed foreground",
-    );
-    // Ended, it is ended for a process with no live plane as well.
-    drop(plane);
-    assert!(
-        admin
-            .circle
-            .seal_location_for_test(&group, &location)
-            .await
-            .is_ok(),
-        "a process with no live plane was still held after the hold had ended",
+        new.taken().len() == 1 && old.taken().is_empty(),
+        "the location did not go to the new relay alone"
     );
 }
 
-/// A change of relays is not finished from the background while its circle
-/// cannot be marked as waiting for the foreground. That mark is what holds
-/// the circle's background sends once the change is applied; finished
-/// without it, the device would seal for the new relays, unattended, while
-/// it still listens on the old ones. The confirm stays as it is stored, and
-/// is finished by the first call that can write the mark.
-#[tokio::test]
-async fn a_change_of_relays_is_not_finished_narrow_while_its_circle_cannot_be_marked() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let source = epoch(&admin, &group).await;
-    let (db, key) = db_of(&admin);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    transport.answer(TWO, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let relays = [ONE.to_string(), TWO.to_string()];
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, true).expect("arm");
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .update_relays(&admin.circle, &group, &relays)
-        .await;
-    set_epoch_anchor_write_fault_for_test(&db, &key, source + 1, false).expect("disarm");
-    assert!(
-        records_of(&admin, &group).await[0].mls == FanoutMls::Confirmed
-            && staged_ref(&admin, &group).await.is_some(),
-        "premise: the transaction landed and the engine did not finish",
-    );
-    transport.calls();
-    let marked = || {
-        admin
-            .session()
-            .peek_change_notes(&group)
-            .contains(&ChangeNote::AwaitsForeground)
-    };
-    let row = |member: &CircleMember| {
-        let circle = std::sync::Arc::clone(&member.circle);
-        let group = group.clone();
-        async move {
-            circle
-                .get_circle(&group)
-                .await
-                .expect("the circle store is read")
-                .expect("the circle exists")
-                .circle
-                .relays
-        }
-    };
-
-    // The circle store refuses every write of a circle's notes.
-    haven_core::sqlcipher_init::ensure().expect("SQLite initialises");
-    let store = rusqlite::Connection::open(
-        admin
-            .dir
-            .path()
-            .join(haven_core::circle::CIRCLES_DB_FILENAME),
-    )
-    .expect("the circle store opens");
+/// The hold of a circle moved away from the foreground does not rest on its
+/// mark: with the store refusing it, nothing is sealed there either, and
+/// nothing is sent to either relay, until the app is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_relays_finished_while_its_circle_cannot_be_marked_holds_it_all_the_same() {
+    let (admin, _others, group, [old, new], _) = a_move_awaiting().await;
+    let before = epoch(&admin, &group);
+    let store = helpers::removals::store(&admin);
     store
         .execute_batch(
             "CREATE TRIGGER mark_fault BEFORE INSERT ON commit_notes
@@ -761,1752 +686,1202 @@ async fn a_change_of_relays_is_not_finished_narrow_while_its_circle_cannot_be_ma
              BEGIN SELECT RAISE(FAIL, 'fault'); END;",
         )
         .expect("the fault is armed");
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
+    passes(&admin, MINUTE_MS);
+    let _ = wakes(&admin, sends(May::NotPermitted)).await;
     assert!(
-        staged_ref(&admin, &group).await.is_some()
-            && row(&admin).await == [ONE.to_string()]
-            && !marked(),
-        "a change of relays was finished from the background though its circle could not \
-         be marked as waiting for the foreground: nothing holds its background sends",
+        epoch(&admin, &group) == before + 1
+            && !told(&admin, &group).contains(&ChangeNote::AwaitsForeground),
+        "premise: applied, and the mark could not be written"
     );
+    let _ = old.taken();
+    for _ in 0..2 {
+        assert_eq!(
+            held_away(&admin, &group).await,
+            Some(SendHeld::AwaitsForeground),
+            "a location was sealed away from the foreground for a moved circle with no mark"
+        );
+        let _ = wakes(&admin, sends(May::NotPermitted)).await;
+    }
+    assert!(old.taken().is_empty() && new.taken().is_empty());
 
     store
         .execute_batch("DROP TRIGGER mark_fault; DROP TRIGGER mark_fault_update;")
         .expect("the fault is lifted");
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
+    comes_back(&admin, MINUTE_MS).await;
     assert!(
-        staged_ref(&admin, &group).await.is_none() && row(&admin).await == relays && marked(),
-        "once the mark could be written the change was not finished, or was finished \
-         unmarked",
+        row_of(&admin, &group) == [new.way.clone()],
+        "the circle's row did not follow"
+    );
+    assert_eq!(held_away(&admin, &group).await, None, "the app came back");
+    assert!(new.taken().len() == 1 && old.taken().is_empty());
+}
+
+// ── What it never undoes, and never sends first ──────────────────────────────
+
+/// A commit one relay may hold stays pending whatever the relays prove to a
+/// call that only finishes, before ten minutes and after them: it is sent
+/// again, byte for byte, and the one that takes it ends it applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_only_call_never_rolls_back_a_commit_a_relay_may_hold() {
+    let (admin, _others, group, relays, _) =
+        a_hand_over_awaiting(&[Answer::Silent, Answer::Refused]).await;
+    let before = epoch(&admin, &group);
+    let first = relays[0].taken();
+    let _ = relays[1].taken();
+    for relay in &relays {
+        relay.answers(Answer::Refused);
+    }
+    let mut asked = 0;
+    for by_ms in [MINUTE_MS, 11 * MINUTE_MS, HOUR_MS] {
+        passes(&admin, by_ms);
+        let _ = wakes(&admin, sends(May::NotPermitted)).await;
+        let again = relays[0].taken();
+        assert!(
+            again.iter().all(|event| *event == first[0]),
+            "other bytes were sent"
+        );
+        asked += again.len();
+        assert!(
+            staged(&admin, &group).await.is_some() && told(&admin, &group).is_empty(),
+            "a finish-only call undid a commit a relay may hold"
+        );
+    }
+    assert!(asked > 0, "premise: the relay refused it in such a call");
+
+    relays[0].answers(Answer::Accepted);
+    passes(&admin, 2 * HOUR_MS);
+    let _ = wakes(&admin, sends(May::NotPermitted)).await;
+    assert!(
+        epoch(&admin, &group) == before + 1,
+        "a commit a relay took after refusing it was not applied"
     );
 }
 
-/// What a confirm's replay leaves stranded is handed back in the same call,
-/// however much of it there is: the replay ended on an error at the first of
-/// twenty-one parked fixes, and every one behind it is in what the call
-/// replayed, in the order it arrived, with its circle told nothing — in the
-/// full mode, whose fold hands a circle's stranded input back whole, and in
-/// the mode that only finishes, whose fold hands back sixteen and whose
-/// drive then serves the circle once more while the wake has a fold's budget
-/// left.
-#[tokio::test]
-async fn what_a_confirms_replay_left_stranded_is_handed_back_in_the_same_call() {
-    use haven_core::nostr::mls::storage::set_stored_message_write_fault_naming_for_test;
-    const BEHIND: u32 = 20;
-    // No one of these reads as part of another.
-    let latitude_of = |index: u32| f64::from(index) + 10.125;
-    for mode in [FINISH_ONLY, FULL] {
-        let (admin, others, group, transport, source) =
-            a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-        let (db, key) = db_of(&admin);
-        let outbox = Recorder::acking(true);
-        let clock = ManualClock::at(31 * SECOND_MS);
-        let struck = sealed_by(&others[0], &group, 48.25).await;
-        assert!(helpers::stranded::parks(admin.session(), &struck).await);
-        for index in 0..BEHIND {
-            let fix = sealed_by(&others[1], &group, latitude_of(index)).await;
+/// A change no relay was ever sent is kept by a call that only finishes,
+/// however long no relay could be reached: nothing is undone, no record ends
+/// and no relay is asked, the one that would now refuse it included. The app
+/// coming back asks, and its refusal undoes the change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_only_call_undoes_no_change_however_long_no_relay_was_reached() {
+    for may in MAY_NOT {
+        let (admin, _others, group, relays, _) = a_hand_over_awaiting(&[Answer::Unreachable]).await;
+        let stored = standing(&admin, &group).await;
+        relays[0].answers(Answer::Refused);
+        for by_ms in [11 * MINUTE_MS, 25 * HOUR_MS] {
+            passes(&admin, by_ms);
+            let _ = wakes(&admin, sends(may)).await;
             assert!(
-                helpers::stranded::parks(admin.session(), &fix).await,
-                "premise: the engine parks what arrives behind its pending commit unread",
+                standing(&admin, &group).await == stored && relays[0].taken().is_empty(),
+                "{may:?}: a finish-only call undid a change, or sent one no relay was ever sent"
             );
         }
-        set_stored_message_write_fault_naming_for_test(&db, &key, struck.id.as_bytes(), true)
-            .expect("arm");
-        transport.answer(ONE, [Answer::Accepted]);
-        let resumed = within(&transport, &outbox, &clock, &mode, ROOM_MS)
-            .resume(&admin.circle)
-            .await;
-        set_stored_message_write_fault_naming_for_test(&db, &key, struck.id.as_bytes(), false)
-            .expect("disarm");
+        comes_back(&admin, HOUR_MS).await;
         assert!(
-            resumed.errored && epoch(&admin, &group).await == source + 1,
-            "premise: the commit was applied and its replay ended on an error",
-        );
-        let behind: Vec<_> = resumed
-            .replayed
-            .iter()
-            .filter(|result| {
-                matches!(
-                    result,
-                    LocationMessageResult::Location { sender_pubkey, .. }
-                        if *sender_pubkey == others[1].pubkey_hex()
-                )
-            })
-            .collect();
-        assert!(
-            behind.len() == BEHIND as usize
-                && (0..BEHIND).zip(&behind).all(|(index, result)| {
-                    has_fix(
-                        std::slice::from_ref(*result),
-                        &others[1],
-                        latitude_of(index),
-                    )
-                }),
-            "what a confirm's replay left stranded was not all handed back in that call, in \
-             the order it arrived",
-        );
-        assert!(
-            admin
-                .session()
-                .peek_change_notes(&group)
-                .iter()
-                .all(|note| !matches!(note, ChangeNote::UnreadLocation | ChangeNote::UnreadChange)),
-            "a circle whose stranded input was all handed back is still told it holds some",
+            relays[0].taken().len() == 1 && nothing_is_left(&admin, &group).await,
+            "{may:?}, control: the foreground asks, and the refusal undoes it"
         );
     }
 }
 
-/// Every relay proves it refused the commit, and none was ever possibly
-/// exposed: a full drive rolls it back. A pass that had narrowed by the time
-/// its relay answered stores the refusal and rolls nothing back, and a
-/// finish-only call then leaves the record exactly as it is stored — it does
-/// not so much as take up a record no relay may hold — for the full drive
-/// that follows.
-#[tokio::test]
-async fn a_finish_only_call_never_rolls_back_whatever_the_relays_prove() {
-    let (admin, _others, group, transport, _) =
-        a_hand_over_awaiting(&[ONE], Answer::Unreachable).await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(6 * SECOND_MS);
-    transport.answer(ONE, [Answer::Refused]);
-    let id = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("the store is read")
-        .remove(0);
-
-    // Full where its attempt is marked, finish-only from the next read on:
-    // the foreground ended while the relay was answering.
-    let mut reads = 0;
-    loop {
-        let mode = NarrowsAfter::reads(reads);
-        let _ = drive_one(&admin.circle, &transport, clock.as_ref(), &id, &mode)
-            .await
-            .expect("the drive returns");
-        if !transport.calls().is_empty() {
-            break;
-        }
-        reads += 1;
-        assert!(
-            reads < 16,
-            "premise: the relay is called by a pass that is full"
-        );
-    }
-    let stored = standing(&admin, &group).await;
-    assert_eq!(
-        (stored[0].2, stored[0].3.as_slice()),
-        (FanoutMls::Pending, &[FanoutTargetStatus::Failed][..]),
-        "premise: the refusal is stored and nothing was decided",
-    );
-
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        staged_ref(&admin, &group).await.is_some()
-            && admin.session().peek_change_notes(&group).is_empty()
-            && standing(&admin, &group).await == stored
-            && transport.calls().is_empty(),
-        "a finish-only call rolled a commit back, or touched a record no relay may hold",
-    );
-
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(staged_ref(&admin, &group).await.is_none());
-    assert_eq!(
-        admin.session().peek_change_notes(&group),
-        vec![ChangeNote::ChangeUndone],
-        "premise: a full drive undoes it, and says so",
-    );
-}
-
-/// A change that removes nobody and that no relay could be reached for in a
-/// day is undone by a full drive. A finish-only call past that day undoes
-/// nothing, and calls nothing either: no relay may hold the commit, and its
-/// next transmission would be the first that leaves this device.
-#[tokio::test]
-async fn a_finish_only_call_never_applies_the_bound() {
-    let (admin, _others, group, transport, _) =
-        a_hand_over_awaiting(&[ONE], Answer::Unreachable).await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(FANOUT_BOUND_MS + HOUR_MS);
-    let stored = standing(&admin, &group).await;
-
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        staged_ref(&admin, &group).await.is_some()
-            && standing(&admin, &group).await == stored
-            && transport.calls().is_empty(),
-        "a finish-only call undid a commit at its bound, or sent one no relay may hold",
-    );
-
-    clock.set(FANOUT_BOUND_MS + 4 * HOUR_MS);
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        staged_ref(&admin, &group).await.is_none(),
-        "premise: a full drive past the bound undoes it",
-    );
-}
-
-/// A finish-only call re-sends only what a relay may already hold. A record
-/// whose every attempt found its relay unreachable left the device nowhere:
-/// its next transmission is a first one, and a full drive's. And of a record
-/// one relay may hold, a relay that was never attempted is not attempted
-/// from here either: the call goes to the relay that was sent it before, and
-/// to no other. A first transmission the operating system cut would leave a
-/// commit nobody held stored as possibly exposed for good.
-#[tokio::test]
+/// A commit whose every attempt found its relay unreachable left the device
+/// nowhere: its next transmission is a first one, and no finish-only call
+/// makes it at any relay, nor marks an attempt. The app coming back does.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_finish_only_call_makes_no_first_transmission_to_any_relay() {
-    // Attempted, and unreachable: nothing left the device.
-    let (admin, _others, group, transport, _) =
-        a_hand_over_awaiting(&[ONE], Answer::Unreachable).await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(HOUR_MS);
-    transport.answer(ONE, [Answer::Accepted]);
-    let stored = standing(&admin, &group).await;
-    assert_eq!(
-        (stored[0].3.as_slice(), stored[0].4.as_slice()),
-        (&[FanoutTargetStatus::RetryableUnavailable][..], &[1][..]),
-        "premise: one attempt, which found the relay unreachable",
-    );
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        transport.calls().is_empty() && standing(&admin, &group).await == stored,
-        "a finish-only call made the first transmission of a commit no relay may hold",
-    );
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert_eq!(transport.calls().len(), 1, "control: a full drive sends it");
+    for may in MAY_NOT {
+        let (admin, _others, group, relays, _) =
+            a_hand_over_awaiting(&[Answer::Unreachable, Answer::Unreachable]).await;
+        let before = epoch(&admin, &group);
+        for relay in &relays {
+            relay.answers(Answer::Accepted);
+        }
+        passes(&admin, HOUR_MS);
+        let stored = standing(&admin, &group).await;
+        assert!(stored.0 && stored.1.len() == 1, "premise: it stands");
+        let _ = wakes(&admin, sends(may)).await;
+        assert_eq!(
+            held_away(&admin, &group).await,
+            Some(SendHeld::AwaitingRelays),
+            "{may:?}"
+        );
+        assert!(
+            relays.iter().all(|relay| relay.taken().is_empty())
+                && standing(&admin, &group).await == stored,
+            "{may:?}: a finish-only call made a commit's first transmission, or marked one"
+        );
 
-    // One relay may hold it; the other was never attempted.
-    let (admin, _others, group, transport, _) =
-        a_hand_over_answered(&[(ONE, Answer::Silent), (TWO, Answer::Busy)]).await;
-    let clock = ManualClock::at(HOUR_MS);
-    transport.answer(ONE, [Answer::Silent]);
-    transport.answer(TWO, [Answer::Accepted]);
-    assert_eq!(
-        standing(&admin, &group).await[0].3,
-        [
-            FanoutTargetStatus::PossiblyExposed,
-            FanoutTargetStatus::NotAttempted
-        ],
-        "premise: one relay may hold the commit, the other was never attempted",
-    );
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    let calls = transport.calls();
-    assert!(
-        calls.len() == 1
-            && calls[0].target == ONE
-            && standing(&admin, &group).await[0].3[1] == FanoutTargetStatus::NotAttempted,
-        "a finish-only call gave a relay its first attempt, or did not send again to the \
-         relay that may hold the commit",
-    );
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        transport.calls().iter().any(|call| call.target == TWO),
-        "control: a full drive gives the other relay its attempt",
-    );
+        comes_back(&admin, HOUR_MS).await;
+        assert!(
+            relays.iter().any(|relay| !relay.taken().is_empty())
+                && epoch(&admin, &group) == before + 1,
+            "{may:?}, control: the foreground sends it"
+        );
+    }
 }
 
-/// A pass decides, and then waits for the engine — which a whole hand-back
-/// of stranded input can be holding. The lifecycle it decided under can end
-/// in that wait, so each act that may not outlive it reads the mode again
-/// with the engine held, and is not made when the foreground has ended: a
-/// rollback, the bound, a confirm, a Welcome's hand-over. The record is then
-/// exactly as it was stored, and the full drive that follows does what was
-/// left.
-#[tokio::test]
-async fn an_act_decided_before_the_foreground_ended_is_not_made_once_the_engine_is_had() {
-    let outbox = Recorder::acking(true);
-
-    // A rollback: the relay proves its refusal to a pass that is full, and
-    // the foreground ends while that pass waits for the engine to undo it.
-    let (admin, _others, group, transport, _) =
-        a_hand_over_awaiting(&[ONE], Answer::Unreachable).await;
-    let clock = ManualClock::at(6 * SECOND_MS);
-    transport.answer(ONE, [Answer::Refused]);
-    let id = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("the store is read")
-        .remove(0);
-    let mode = NarrowsWhenHeld::after(&admin, 1);
-    let _ = drive_one(&admin.circle, &transport, clock.as_ref(), &id, &mode).await;
-    let stored = standing(&admin, &group).await;
-    assert!(
-        transport.calls().len() == 1
-            && stored[0].2 == FanoutMls::Pending
-            && stored[0].3 == [FanoutTargetStatus::Failed]
-            && staged_ref(&admin, &group).await.is_some()
-            && admin.session().peek_change_notes(&group).is_empty(),
-        "a commit was rolled back after the foreground had ended, by a pass that decided \
-         before it did",
-    );
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(staged_ref(&admin, &group).await.is_none(), "control");
-
-    // The bound, likewise.
-    let (admin, _others, group, transport, _) =
-        a_hand_over_awaiting(&[ONE], Answer::Unreachable).await;
-    let clock = ManualClock::at(FANOUT_BOUND_MS + HOUR_MS);
-    transport.answer(ONE, [Answer::Unreachable]);
-    let id = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("the store is read")
-        .remove(0);
-    let mode = NarrowsWhenHeld::after(&admin, 1);
-    let _ = drive_one(&admin.circle, &transport, clock.as_ref(), &id, &mode).await;
-    let stored = standing(&admin, &group).await;
-    assert!(
-        transport.calls().len() == 1
-            && stored[0].2 == FanoutMls::Pending
-            && stored[0].3 == [FanoutTargetStatus::RetryableUnavailable]
-            && staged_ref(&admin, &group).await.is_some(),
-        "the bound was applied after the foreground had ended",
-    );
-    clock.set(FANOUT_BOUND_MS + 4 * HOUR_MS);
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(staged_ref(&admin, &group).await.is_none(), "control");
-
-    // A confirm: the acknowledgement is stored, and is the next pass's.
-    let (admin, _others, group, transport, source) =
-        a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-    let clock = ManualClock::at(31 * SECOND_MS);
-    transport.answer(ONE, [Answer::Accepted]);
-    let id = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("the store is read")
-        .remove(0);
-    let mode = NarrowsWhenHeld::after(&admin, 1);
-    let _ = drive_one(&admin.circle, &transport, clock.as_ref(), &id, &mode).await;
-    let stored = standing(&admin, &group).await;
-    assert!(
-        transport.calls().len() == 1
-            && stored[0].2 == FanoutMls::Pending
-            && stored[0].3 == [FanoutTargetStatus::Accepted]
-            && staged_ref(&admin, &group).await.is_some(),
-        "a commit was confirmed after the foreground had ended, by a pass that decided \
-         before it did",
-    );
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        epoch(&admin, &group).await == source + 1 && transport.calls().is_empty(),
-        "control: the next full drive confirms the stored acknowledgement, with no relay \
-         called",
-    );
-}
-
-/// The same for a Welcome: an invite's commit is applied, and the foreground
-/// ends while the pass that would hand its Welcome over waits for the
-/// engine. Nothing is handed to the publisher; the Welcome stays on its
-/// record, and the next full drive delivers it.
-#[tokio::test]
-async fn a_welcome_is_not_handed_over_once_the_engine_is_had_after_the_foreground_ended() {
-    let fx = setup_circle(2, &[ONE]).await;
+/// A permitted call begins a first send only with room for one in its
+/// window: short of it, a change never attempted stays so; with it, the
+/// change is sent and applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_call_begins_a_first_send_only_with_room_for_it_in_its_window() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, latch) = circle_on(3, &[&relay]).await;
+    let _ = relay.taken();
+    relay.answers(Answer::Unreachable);
+    // The relay is waited on from here, so the change is not even dialled.
+    let _ = seals(fx.admin(), &fx.group, DriveMode::FinishOnly, latch.epoch()).await;
+    assert_eq!(hands_over(&fx).await, EvolutionStatus::Unresolved);
+    relay.answers(Answer::Accepted);
     let (admin, _others, group) = split(fx);
-    let joiner = CircleMember::new();
-    let inbox = vec!["wss://inbox.finishonly-canary5b9e.example.com".to_string()];
-    let invited = haven_core::circle::MemberKeyPackage {
-        key_package_event: helpers::create_key_package_event(
-            joiner.session(),
-            &joiner.keys,
-            &inbox,
-        )
-        .await,
-        inbox_relays: inbox.clone(),
-        nip65_relays: Vec::new(),
-        nip65_write_relays: Vec::new(),
-    };
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .add_members(&admin.circle, &group, &[invited])
-        .await
-        .expect("the invite is accepted");
-    clock.set(31 * SECOND_MS);
-    transport.answer(ONE, [Answer::Accepted]);
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        staged_ref(&admin, &group).await.is_none() && outbox.handed().is_empty(),
-        "premise: the invite is applied and its Welcome is still on its record",
-    );
-    transport.calls();
+    let before = epoch(&admin, &group);
+    let stored = standing(&admin, &group).await;
+    passes(&admin, MINUTE_MS);
 
-    let id = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("the store is read")
-        .remove(0);
-    let mode = NarrowsWhenHeld::after(&admin, 0);
-    let _ = drive_one(&admin.circle, &transport, clock.as_ref(), &id, &mode)
-        .await
-        .expect("the drive runs");
+    let within = |window| BackgroundSends {
+        window: Some(window),
+        ..permitted(&latch)
+    };
+    let _ = wakes(
+        &admin,
+        within(FIRST_SEND_ROOM.saturating_sub(Duration::from_secs(1))),
+    )
+    .await;
     assert!(
-        outbox.handed().is_empty()
-            && admin
-                .session()
-                .fanout_probe_for_test(&id)
-                .await
-                .expect("the store is read")
-                .is_some_and(|row| row.held_welcomes == 1),
-        "a Welcome was handed over after the foreground had ended",
+        relay.taken().is_empty() && standing(&admin, &group).await == stored,
+        "a first send was begun with no room for it"
     );
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
+    passes(&admin, HOUR_MS);
+    let _ = wakes(&admin, within(2 * FIRST_SEND_ROOM)).await;
     assert!(
-        outbox
-            .handed()
-            .iter()
-            .any(|(event, relays)| event.kind.as_u16() == 1059 && relays == &inbox),
-        "the Welcome a narrowed pass left on its record was not delivered by the next full \
-         drive",
+        relay.taken().len() == 1 && epoch(&admin, &group) == before + 1,
+        "a permitted call with room did not send the change"
     );
 }
 
-/// A record no relay has been sent is silent in this mode: its first send is
-/// a full drive's. And a call with no known budget, or with less than a whole
-/// row of it left, begins nothing.
-#[tokio::test]
-async fn a_finish_only_call_makes_no_first_send_and_begins_nothing_without_a_rows_budget() {
-    // Never sent: the relay could not be had when the change was made.
-    let (admin, _others, group, transport, _) = a_hand_over_awaiting(&[ONE], Answer::Busy).await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(HOUR_MS);
-    transport.answer(ONE, [Answer::Accepted]);
-    let unsent = records_of(&admin, &group).await.remove(0);
+// ── Nothing is begun once the permission to send has ended ───────────────────
+
+/// A call reads its permission and then waits for the session, which another
+/// plane can be holding. Ended in that wait, it makes none of the acts it was
+/// permitted: no first send, no re-send, no confirm, no undo. The record is
+/// exactly as it was stored, and the app coming back does what was left.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_act_decided_before_the_foreground_ended_is_not_made_once_the_engine_is_had() {
+    for (first, then) in [
+        (Answer::Unreachable, Answer::Accepted),
+        (Answer::Unreachable, Answer::Refused),
+        (Answer::Silent, Answer::Accepted),
+    ] {
+        let (admin, _others, group, relays, latch) = a_hand_over_awaiting(&[first]).await;
+        let before = epoch(&admin, &group);
+        relays[0].answers(then);
+        let _ = relays[0].taken();
+        // Past every bound a refusal could undo it at.
+        passes(&admin, HOUR_MS);
+        let stored = standing(&admin, &group).await;
+        assert!(stored.0, "premise: it stands");
+
+        let asked = permitted(&latch);
+        let resumed =
+            lands_while_waiting(admin.host(), admin.circle.drive_background(asked), || {
+                latch.end();
+            })
+            .await
+            .expect("a hold");
+        assert!(resumed.cut_short, "premise: the call found itself ended");
+        assert!(
+            relays[0].taken().is_empty() && standing(&admin, &group).await == stored,
+            "{first:?}, {then:?}: a call ended as it waited acted on a commit"
+        );
+
+        comes_back(&admin, SECOND_MS).await;
+        assert!(
+            relays[0].taken().len() == 1 && nothing_is_left(&admin, &group).await,
+            "{first:?}, {then:?}, control: the foreground did not finish it"
+        );
+        assert_eq!(
+            epoch(&admin, &group),
+            before + u64::from(then == Answer::Accepted)
+        );
+    }
+}
+
+/// The permission ends while one circle's relay holds its event: the other
+/// circle's commit is then begun by nobody in that call, its record untouched
+/// and no attempt marked, and the next permitted call sends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_send_is_begun_only_if_the_permission_still_stands_where_its_attempt_is_marked() {
+    for first in [Answer::Unreachable, Answer::Silent] {
+        let (one, two) = (
+            Relay::start(Answer::Accepted).await,
+            Relay::start(Answer::Accepted).await,
+        );
+        let (fx, latch) = circle_on(2, &[&one]).await;
+        let (admin, other) = (fx.admin(), &fx.members[1]);
+        let beside = found_circle(admin, &[other], &[&two.way]).await;
+        let circles = [(&one, &fx.group), (&two, &beside)];
+        for (relay, group) in circles {
+            relay.answers(first);
+            let made = admin
+                .circle
+                .admin_handoff_driven(group, &other.keys.public_key())
+                .await
+                .expect("the change is asked for");
+            assert_eq!(made.status, EvolutionStatus::Unresolved, "premise");
+            let ending = Arc::clone(&latch);
+            relay.answers_after(Answer::Accepted, move || ending.end());
+            let _ = relay.taken();
+        }
+        passes(admin, HOUR_MS);
+        let stored = [
+            standing(admin, circles[0].1).await,
+            standing(admin, circles[1].1).await,
+        ];
+
+        let resumed = wakes(admin, permitted(&latch)).await;
+        assert!(
+            resumed.cut_short,
+            "premise: it ended while a relay held one"
+        );
+        let sent = [one.taken().len(), two.taken().len()];
+        assert_eq!(
+            sent[0] + sent[1],
+            1,
+            "{first:?}: a send was begun once the permission had ended"
+        );
+        let left = usize::from(sent[0] == 1);
+        assert!(
+            standing(admin, circles[left].1).await == stored[left],
+            "{first:?}: an attempt was marked once the permission had ended"
+        );
+
+        // The relay lets nothing end this time.
+        circles[left].0.answers(Answer::Accepted);
+        passes(admin, MINUTE_MS);
+        let _ = wakes(admin, permitted(&latch)).await;
+        assert!(
+            circles[left].0.taken().len() == 1 && nothing_is_left(admin, circles[left].1).await,
+            "{first:?}: what was left was not sent by the next permitted call"
+        );
+    }
+}
+
+// ── Welcomes ─────────────────────────────────────────────────────────────────
+
+/// Someone who can be invited, and the relay its Welcomes go to.
+struct Invitee {
+    member: CircleMember,
+    inbox: ScriptedRelay,
+}
+
+impl Invitee {
+    async fn new() -> Self {
+        let invitee = Self {
+            member: CircleMember::new(),
+            inbox: ScriptedRelay::start(),
+        };
+        let list = EventBuilder::new(Kind::InboxRelays, "")
+            .tag(Tag::custom("relay", [invitee.inbox.url().to_owned()]))
+            .finalize(&invitee.member.keys)
+            .expect("the list is signed");
+        RelayManager::new()
+            .publish_event(&list, &[DISCOVERY.url().to_owned()])
+            .await
+            .expect("the discovery plane takes it");
+        invitee
+    }
+
+    /// `admin`'s invitation of it, as it stands when the call returns.
+    async fn is_invited_by(&self, admin: &CircleMember, group: &GroupId) -> EvolutionStatus {
+        let inboxes = vec![self.inbox.url().to_owned()];
+        let invited = MemberKeyPackage {
+            key_package_event: create_key_package_event(
+                self.member.host(),
+                &self.member.keys,
+                &inboxes,
+            )
+            .await,
+            inbox_relays: inboxes,
+            nip65_relays: Vec::new(),
+            nip65_write_relays: Vec::new(),
+        };
+        admin
+            .circle
+            .add_members_driven(group, &[invited])
+            .await
+            .expect("the invite is asked for")
+            .status
+    }
+
+    fn wraps(&self) -> usize {
+        self.inbox.offers()
+    }
+
+    /// It joins by the one Welcome it was sent, and reads what `admin` seals.
+    async fn joins_and_reads(&self, admin: &CircleMember, group: &GroupId) {
+        let [welcome] = <[Event; 1]>::try_from(self.inbox.published()).expect("one Welcome");
+        joins(&self.member, &welcome).await;
+        let sealed = sealed_by(admin, group, 12.5).await;
+        assert!(
+            reads(&self.member, &sealed).await,
+            "the invitee cannot read the circle it joined"
+        );
+    }
+}
+
+/// A circle of two whose admin has invited a third, the circle's relay still
+/// silent about the commit but ready to take it.
+async fn an_invite_awaiting() -> (CircleMember, GroupId, Relay, Arc<SendsLatch>, Invitee) {
+    let relay = Relay::start(Answer::Silent).await;
+    let (fx, latch) = circle_on(2, &[&relay]).await;
+    let invitee = Invitee::new().await;
     assert_eq!(
-        unsent.statuses,
-        [FanoutTargetStatus::NotAttempted],
+        invitee.is_invited_by(fx.admin(), &fx.group).await,
+        EvolutionStatus::Unresolved,
         "premise"
     );
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        transport.calls().is_empty() && records_of(&admin, &group).await[0].attempts == [0],
-        "a finish-only call made a record's first send",
-    );
-
-    // Sent before, and due: begun only inside a budget with a row left.
-    let (admin, _others, group, transport, _) = a_hand_over_awaiting(&[ONE], Answer::Silent).await;
-    let clock = ManualClock::at(31 * SECOND_MS);
-    let _ = through(&transport, &outbox, &clock, &FINISH_ONLY)
-        .resume(&admin.circle)
-        .await;
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROW_BUDGET_MS - 1)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        transport.calls().is_empty() && records_of(&admin, &group).await[0].attempts == [1],
-        "a finish-only call began a row it had no whole budget for",
-    );
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROW_BUDGET_MS)
-        .resume(&admin.circle)
-        .await;
-    assert_eq!(transport.calls().len(), 1);
+    relay.answers(Answer::Accepted);
+    let _ = relay.taken();
+    let (admin, _, group) = split(fx);
+    (admin, group, relay, latch, invitee)
 }
 
-/// A mode that reads full for its first `left` reads and finish-only from then
-/// on, for good: a foreground that ends at a chosen point of a call.
-struct NarrowsAfter(AtomicU64);
-
-impl NarrowsAfter {
-    const fn reads(left: u64) -> Self {
-        Self(AtomicU64::new(left))
-    }
-
-    fn narrow(&self) {
-        self.0.store(0, Ordering::SeqCst);
-    }
-}
-
-impl ModeSource for NarrowsAfter {
-    fn mode(&self) -> DriveMode {
-        let full = self
-            .0
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok();
-        if full {
-            DriveMode::Full
-        } else {
-            DriveMode::FinishOnly
-        }
-    }
-}
-
-/// A transport whose relays are had only when the test lets them go.
-struct HeldAtTheTake<'a> {
-    inner: &'a ScriptedFanout,
-    waiting: tokio::sync::Notify,
-    free: tokio::sync::Notify,
-}
-
-#[async_trait::async_trait]
-impl FanoutSend for HeldAtTheTake<'_> {
-    async fn take(&self, target: &str) -> Option<Taken> {
-        self.waiting.notify_one();
-        self.free.notified().await;
-        self.inner.take(target).await
-    }
-
-    async fn publish(
-        &self,
-        target: &str,
-        message: &haven_core::nostr::mls::types::TransportMessage,
-        taken: Taken,
-    ) -> FanoutTargetOutcome {
-        self.inner.publish(target, message, taken).await
-    }
-
-    async fn publish_location(
-        &self,
-        event: &nostr::prelude::Event,
-        targets: &[String],
-    ) -> haven_core::relay::RelayResult<haven_core::relay::PublishResult> {
-        self.inner.publish_location(event, targets).await
-    }
-}
-
-/// What a record is, for "nothing touched it".
-async fn standing(
-    member: &CircleMember,
-    group: &GroupId,
-) -> Vec<(
-    nostr::prelude::EventId,
-    Vec<u8>,
-    FanoutMls,
-    Vec<FanoutTargetStatus>,
-    Vec<u32>,
-)> {
-    records_of(member, group)
-        .await
-        .into_iter()
-        .map(|record| {
-            (
-                record.event_id,
-                record.payload,
-                record.mls,
-                record.statuses,
-                record.attempts,
-            )
-        })
-        .collect()
-}
-
-/// A drive that began full and is waiting for a relay when the foreground
-/// ends makes no first send with the relay it then gets: nothing is marked
-/// as begun, nothing is called, the record is byte for byte what it was, and
-/// the relay is free for the next drive. A first send the operating system
-/// cut would leave a commit nobody may hold stored as possibly exposed for
-/// good.
-#[tokio::test]
-async fn a_relay_had_after_the_foreground_ended_is_given_back_and_no_first_send_is_made() {
-    let (admin, _others, group, scripted, _) = a_hand_over_awaiting(&[ONE], Answer::Busy).await;
-    scripted.answer(ONE, [Answer::Accepted]);
-    let before = standing(&admin, &group).await;
-    assert_eq!(
-        before[0].3,
-        [FanoutTargetStatus::NotAttempted],
-        "premise: never sent"
-    );
-    let id = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("the store is read")
-        .remove(0);
-    let clock = ManualClock::at(HOUR_MS);
-    let transport = HeldAtTheTake {
-        inner: &scripted,
-        waiting: tokio::sync::Notify::new(),
-        free: tokio::sync::Notify::new(),
-    };
-    let mode = NarrowsAfter::reads(u64::MAX);
-    {
-        let drive = drive_one(&admin.circle, &transport, clock.as_ref(), &id, &mode);
-        tokio::pin!(drive);
-        tokio::select! {
-            biased;
-            _ = &mut drive => panic!("the drive ended before it had its relay"),
-            () = transport.waiting.notified() => {}
-        }
-        mode.narrow();
-        transport.free.notify_one();
-        let out = drive.await.expect("the drive returns");
-        assert_eq!(out.status, FanoutStatus::Unresolved);
-    }
-    assert!(
-        scripted.calls().is_empty(),
-        "a first send was made after the foreground ended",
-    );
-    assert_eq!(
-        standing(&admin, &group).await,
-        before,
-        "an attempt was stored for a record a narrowed pass may not send first",
-    );
-
-    // The relay was given back: the next full drive has it at once.
-    transport.free.notify_one();
-    let out = drive_one(&admin.circle, &transport, clock.as_ref(), &id, &FULL)
-        .await
-        .expect("the drive returns");
-    assert_eq!(
-        (out.status, scripted.calls().len()),
-        (FanoutStatus::Confirmed, 1)
-    );
-}
-
-/// The same promise at each point a drive reads its mode before a record's
-/// first call. It reads four times before it marks the attempt — taking the
-/// record up, before its first settlement, once it has its relays, and in
-/// the very hold that marks — and a foreground that ends before any of them
-/// leaves the record untouched and uncalled. One that ends after the mark
-/// ends a call that was already begun, which is made.
-#[tokio::test]
-async fn a_first_send_is_begun_only_if_the_mode_is_still_full_where_its_attempt_is_marked() {
-    let (admin, _others, group, scripted, _) = a_hand_over_awaiting(&[ONE], Answer::Busy).await;
-    scripted.answer(ONE, [Answer::Silent]);
-    let before = standing(&admin, &group).await;
-    let id = admin
-        .session()
-        .fanout_ids_for_test(&group)
-        .await
-        .expect("the store is read")
-        .remove(0);
-    let clock = ManualClock::at(HOUR_MS);
-    for reads in 0..4 {
-        let mode = NarrowsAfter::reads(reads);
-        let _ = drive_one(&admin.circle, &scripted, clock.as_ref(), &id, &mode)
-            .await
-            .expect("the drive returns");
-        assert!(
-            scripted.calls().is_empty() && standing(&admin, &group).await == before,
-            "a first send was begun by a pass that narrowed after {reads} read(s) of its mode",
-        );
-    }
-    let mode = NarrowsAfter::reads(4);
-    let _ = drive_one(&admin.circle, &scripted, clock.as_ref(), &id, &mode)
-        .await
-        .expect("the drive returns");
-    assert_eq!(
-        (
-            scripted.calls().len(),
-            records_of(&admin, &group).await[0].attempts.as_slice()
-        ),
-        (1, &[1][..]),
-        "control: a pass still full where its attempt is marked makes the call",
-    );
-}
-
-/// A Welcome whose send was not begun after its route was taken — the
-/// foreground ended between the driver's read of its mode and the
-/// publisher's own — keeps its route: wherever in a pass the foreground
-/// ends, a later full drive still delivers the Welcome. Without the route
-/// put back it would be spent with nothing sent, and its invitee locked out
-/// until invited again.
-#[tokio::test]
-async fn a_welcome_whose_send_was_not_begun_keeps_its_route_wherever_the_foreground_ends() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let joiner = CircleMember::new();
-    let inbox = vec!["wss://inbox.finishonly-canary5b9e.example.com".to_string()];
-    let invited = haven_core::circle::MemberKeyPackage {
-        key_package_event: helpers::create_key_package_event(
-            joiner.session(),
-            &joiner.keys,
-            &inbox,
-        )
-        .await,
-        inbox_relays: inbox.clone(),
-        nip65_relays: Vec::new(),
-        nip65_write_relays: Vec::new(),
-    };
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let invite = within(&transport, &outbox, &clock, &FULL, ROW_BUDGET_MS)
-        .add_members(&admin.circle, &group, &[invited])
-        .await
-        .expect("the invite is accepted");
-    assert_eq!(
-        (invite.status, invite.welcomes_sent, outbox.handed().len()),
-        (EvolutionStatus::Confirmed, 0, 0),
-        "premise: applied, and its Welcome not yet handed over",
-    );
-    clock.set(HOUR_MS);
-
-    let delivered = || {
-        outbox
-            .handed()
-            .iter()
-            .any(|(event, relays)| event.kind.as_u16() == 1059 && relays == &inbox)
-    };
-    let mut narrowed_passes = 0_u64;
-    while !delivered() {
-        assert!(
-            narrowed_passes < 64,
-            "the Welcome's route was spent by a pass that sent nothing: no later drive \
-             delivers it",
-        );
-        let mode = NarrowsAfter::reads(narrowed_passes);
-        let pass = Publishing {
-            fanout: &transport,
-            publisher: &outbox,
-            clock: clock.as_ref(),
-            deadline_ms: None,
-            mode: &mode,
-        };
-        let _ = pass.resume(&admin.circle).await;
-        narrowed_passes += 1;
-    }
-    assert!(
-        narrowed_passes > 1,
-        "premise: at least one pass narrowed before the Welcome was handed over",
-    );
-}
-
-/// Nothing without a record is published in this mode: not a Welcome an
-/// applied invite still owes, and not a proposal no record could be written
-/// for. A full drive sends both.
-#[tokio::test]
-async fn a_finish_only_call_delivers_no_welcome_and_publishes_nothing_unrecorded() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let joiner = CircleMember::new();
-    let inbox = vec!["wss://inbox.finishonly-canary5b9e.example.com".to_string()];
-    let invited = haven_core::circle::MemberKeyPackage {
-        key_package_event: helpers::create_key_package_event(
-            joiner.session(),
-            &joiner.keys,
-            &inbox,
-        )
-        .await,
-        inbox_relays: inbox.clone(),
-        nip65_relays: Vec::new(),
-        nip65_write_relays: Vec::new(),
-    };
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    // The invite is applied in a wake with room for its commit and none for
-    // its Welcome, which keeps its route and waits for the next drive.
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let invite = within(&transport, &outbox, &clock, &FULL, ROW_BUDGET_MS)
-        .add_members(&admin.circle, &group, &[invited])
-        .await
-        .expect("the invite is accepted");
-    assert_eq!(
-        (invite.status, invite.welcomes_sent, outbox.handed().len()),
-        (EvolutionStatus::Confirmed, 0, 0),
-        "premise: applied, and its Welcome not yet handed over",
-    );
-
-    let leave = sealed_by(&admin, &group, 1.0).await;
-    let unrecorded = || DecryptedIngest {
-        proposals: vec![leave.clone()],
-        ..DecryptedIngest::default()
-    };
-    clock.set(HOUR_MS);
-    let finish_only = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    let _ = finish_only.resume(&admin.circle).await;
-    let _ = finish_only
-        .settle_staged(&admin.circle, Vec::new(), unrecorded())
-        .await;
-    assert!(
-        outbox.handed().is_empty(),
-        "a finish-only call published something that has no record",
-    );
-
-    let full = through(&transport, &outbox, &clock, &FULL);
-    let _ = full.resume(&admin.circle).await;
-    let _ = full
-        .settle_staged(&admin.circle, Vec::new(), unrecorded())
-        .await;
-    let handed = outbox.handed();
-    assert!(
-        handed
-            .iter()
-            .any(|(event, relays)| event.kind.as_u16() == 1059 && relays == &inbox)
-            && handed.iter().any(|(event, _)| event.id == leave.id),
-        "premise: a full drive delivers the Welcome and publishes the proposal",
-    );
-}
-
-/// An invite a finish-only call confirms keeps its Welcome on its record:
-/// the commit is applied on the stored acknowledgement — the joiner is in the
-/// roster — and nothing is handed to the publisher of what has no record.
-/// The full drive that follows delivers the Welcome.
-#[tokio::test]
+/// An invite a finish-only call confirms is applied on the relay's word, and
+/// its Welcome waits for the app to come back: no finish-only call hands it
+/// over, a restart loses nothing, and then it goes out once.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_invite_a_finish_only_call_confirms_keeps_its_welcome_for_a_full_drive() {
-    let fx = setup_circle(2, &[ONE]).await;
-    let (admin, _others, group) = split(fx);
-    let before = epoch(&admin, &group).await;
-    let joiner = CircleMember::new();
-    let inbox = vec!["wss://inbox.finishonly-canary5b9e.example.com".to_string()];
-    let invited = haven_core::circle::MemberKeyPackage {
-        key_package_event: helpers::create_key_package_event(
-            joiner.session(),
-            &joiner.keys,
-            &inbox,
-        )
-        .await,
-        inbox_relays: inbox.clone(),
-        nip65_relays: Vec::new(),
-        nip65_write_relays: Vec::new(),
-    };
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let invite = through(&transport, &outbox, &clock, &FULL)
-        .add_members(&admin.circle, &group, &[invited])
-        .await
-        .expect("the invite is accepted");
-    assert_eq!(invite.status, EvolutionStatus::Unresolved, "premise");
-    transport.calls();
+    for may in MAY_NOT {
+        let (admin, group, relay, _, invitee) = an_invite_awaiting().await;
+        let before = epoch(&admin, &group);
+        passes(&admin, MINUTE_MS);
+        let _ = wakes(&admin, sends(may)).await;
+        assert!(
+            relay.taken().len() == 1
+                && epoch(&admin, &group) == before + 1
+                && roster(&admin, &group).contains(&invitee.member.pubkey_hex()),
+            "{may:?}: an acknowledged invite was not applied"
+        );
+        passes(&admin, MINUTE_MS);
+        let _ = wakes(&admin, sends(may)).await;
+        let admin = admin.reopen();
+        let _ = wakes(&admin, sends(may)).await;
+        assert_eq!(
+            invitee.wraps(),
+            0,
+            "{may:?}: a finish-only call sent a Welcome"
+        );
 
-    clock.set(31 * SECOND_MS);
-    transport.answer(ONE, [Answer::Accepted]);
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        staged_ref(&admin, &group).await.is_none()
-            && epoch(&admin, &group).await == before + 1
-            && roster(&admin, &group).await.contains(&joiner.pubkey_hex()),
-        "a finish-only call did not confirm an invite its relay acknowledged",
-    );
-    assert!(
-        outbox.handed().is_empty(),
-        "a finish-only confirm handed over a Welcome",
-    );
-
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        outbox
-            .handed()
-            .iter()
-            .any(|(event, relays)| event.kind.as_u16() == 1059 && relays == &inbox),
-        "the Welcome a finish-only confirm left on its record was not delivered by the full \
-         drive that followed",
-    );
+        comes_back(&admin, MINUTE_MS).await;
+        assert_eq!(invitee.wraps(), 1, "{may:?}: the Welcome was not delivered");
+        invitee.joins_and_reads(&admin, &group).await;
+    }
 }
 
-/// A change asked of a finish-only call is refused, typed, before anything is
-/// staged or queued: such a call makes no new commit.
-#[tokio::test]
-async fn a_change_asked_of_a_finish_only_call_is_refused_typed_and_nothing_is_staged() {
-    let fx = setup_circle(3, &[ONE]).await;
-    let (admin, others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let finish_only = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    let member = others[0].pubkey_hex();
+/// A Welcome is not handed over by a call whose permission ended, wherever it
+/// did: while the call waited for the session, or while the circle's relay
+/// was taking the invite's commit. It keeps its route, so the next permitted
+/// call delivers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_welcome_is_not_handed_over_once_the_engine_is_had_after_the_foreground_ended() {
+    // Ended while the circle's relay holds the commit.
+    let (admin, group, relay, latch, invitee) = an_invite_awaiting().await;
+    let before = epoch(&admin, &group);
+    let ending = Arc::clone(&latch);
+    relay.answers_after(Answer::Accepted, move || ending.end());
+    passes(&admin, MINUTE_MS);
+    let asked = permitted(&latch);
+    let _ = wakes(&admin, asked).await;
+    assert!(
+        latch.epoch() != asked.epoch && epoch(&admin, &group) == before + 1,
+        "premise: the permission ended and the commit was applied"
+    );
+    assert_eq!(
+        invitee.wraps(),
+        0,
+        "a Welcome was sent once the permission had ended"
+    );
 
-    let refused = [
-        finish_only
-            .remove_members(&admin.circle, &group, std::slice::from_ref(&member))
+    // Ended while the call waits for the session.
+    passes(&admin, MINUTE_MS);
+    let asked = permitted(&latch);
+    let _ = lands_while_waiting(admin.host(), admin.circle.drive_background(asked), || {
+        latch.end();
+    })
+    .await
+    .expect("a hold");
+    assert_eq!(
+        invitee.wraps(),
+        0,
+        "a Welcome was sent by a call ended as it waited"
+    );
+
+    passes(&admin, MINUTE_MS);
+    let _ = wakes(&admin, permitted(&latch)).await;
+    assert_eq!(
+        invitee.wraps(),
+        1,
+        "the Welcome's route was spent with nothing sent"
+    );
+    invitee.joins_and_reads(&admin, &group).await;
+}
+
+/// A proposal no relay was ever sent waits as a commit does: a finish-only
+/// call does not send it and leaves it to the app coming back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_only_call_makes_no_proposals_first_transmission() {
+    for may in MAY_NOT {
+        // The member's leave, which its relay could not be reached for.
+        let relay = Relay::start(Answer::Accepted).await;
+        let (fx, _) = circle_on(2, &[&relay]).await;
+        let leaver = &fx.members[1];
+        relay.answers(Answer::Unreachable);
+        let now_ms = Timestamp::now().as_secs() * SECOND_MS;
+        let _ = leaver
+            .circle
+            .leave_circle_driven(&fx.group, now_ms)
             .await
-            .err(),
-        finish_only
-            .update_relays(&admin.circle, &group, &[TWO.to_string()])
-            .await
-            .err(),
-        finish_only
-            .admin_handoff(&admin.circle, &group, &others[0].keys.public_key())
-            .await
-            .err(),
-        finish_only.self_demote(&admin.circle, &group).await.err(),
-        finish_only
-            .repair_rotation(&admin.circle, &group)
-            .await
-            .err(),
-        finish_only
-            .add_members(&admin.circle, &group, &[])
-            .await
-            .err(),
-    ];
-    for answer in refused {
+            .expect("the leave is asked for");
+        relay.answers(Answer::Accepted);
+        let _ = relay.taken();
+        passes(leaver, MINUTE_MS);
+        let stored = standing(leaver, &fx.group).await;
         assert!(
-            matches!(answer, Some(CircleError::ForegroundOnly)),
-            "a change asked of a finish-only call was not refused as foreground-only",
+            !stored.0 && stored.1.len() == 1,
+            "premise: a proposal stands, and no commit"
+        );
+        let _ = wakes(leaver, sends(may)).await;
+        assert!(
+            relay.taken().is_empty() && standing(leaver, &fx.group).await == stored,
+            "{may:?}: a finish-only call made a proposal's first transmission, or marked one"
+        );
+        comes_back(leaver, SECOND_MS).await;
+        assert_eq!(
+            relay.changes().len(),
+            1,
+            "{may:?}, control: the foreground sends it"
         );
     }
+}
+
+// ── What is asked of such a hold ─────────────────────────────────────────────
+
+/// Circle rows that say nothing: a change is refused before one is read.
+struct NoRows;
+
+impl CircleRows for NoRows {
+    fn persist(&self, _: &mut Receive<'_>, _: &[GroupEvent]) -> Vec<LocationMessageResult> {
+        Vec::new()
+    }
+
+    fn leave_asked_at(&self, _: &GroupId) -> Result<Option<u64>, RowsUnread> {
+        Ok(None)
+    }
+
+    fn mark_leave(&self, _: &GroupId, _: u64, _: Option<[u8; 32]>) -> Result<(), RowsUnread> {
+        Ok(())
+    }
+
+    fn end_leave(&self, _: &GroupId) -> Result<(), RowsUnread> {
+        Ok(())
+    }
+
+    fn routing_claims(&self) -> Result<Vec<RoutingClaim>, RowsUnread> {
+        Ok(Vec::new())
+    }
+}
+
+/// Every change asked of a hold that may not begin one is refused, typed,
+/// with nothing staged, queued or sent: not permitted, no room, or ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_asked_of_a_finish_only_call_is_refused_typed_and_nothing_is_staged() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, latch) = circle_on(3, &[&relay]).await;
+    // Another admin, so that stepping down is a change the admin could make.
+    assert_eq!(hands_over(&fx).await, EvolutionStatus::Confirmed, "premise");
+    let _ = relay.taken();
+    let (admin, group) = (fx.admin(), &fx.group);
+    let ended = permitted(&latch);
+    latch.end();
+    let publishing = Publishing {
+        host: admin.host(),
+        state: admin.circle.receive_state(),
+        circles: &NoRows,
+    };
+    let other = fx.members[1].keys.public_key().to_bytes();
+    for sends in [sends(May::NotPermitted), sends(May::NoRoom), ended] {
+        let mut hold = admin.host().drive_background(sends).await.expect("a hold");
+        let refused = [
+            publishing
+                .remove_members(&mut hold, group, vec![MemberId::new(other.to_vec())])
+                .await
+                .err(),
+            publishing
+                .update_relays(&mut hold, group, vec![relay.way.clone()])
+                .await
+                .err(),
+            publishing
+                .admin_handoff(&mut hold, group, other)
+                .await
+                .err(),
+            publishing.self_demote(&mut hold, group).await.err(),
+            publishing
+                .add_members(&mut hold, group, Vec::new())
+                .await
+                .err(),
+            publishing.leave(&mut hold, group, 0).await.err(),
+        ];
+        drop(hold);
+        for (asked, answer) in refused.iter().enumerate() {
+            assert!(
+                matches!(answer, Some(CircleError::ForegroundOnly)),
+                "change {asked} asked of a finish-only call was not refused as foreground-only"
+            );
+        }
+    }
     assert!(
-        records_of(&admin, &group).await.is_empty()
-            && staged_ref(&admin, &group).await.is_none()
-            && queued(&admin, &group).await == 0
-            && transport.calls().is_empty(),
-        "a refused change left something staged, queued or sent",
+        nothing_is_left(admin, group).await && relay.taken().is_empty(),
+        "a refused change left something staged or sent"
+    );
+    comes_back(admin, MINUTE_MS).await;
+    assert!(
+        relay.taken().is_empty() && roster(admin, group).len() == 3,
+        "a refused change was queued, and made later"
     );
 }
 
-// ── The receive and send entries in this mode ────────────────────────────────
+// ── A member's departure ─────────────────────────────────────────────────────
 
-/// A three-member circle whose admin has ingested a member's leave through a
-/// finish-only poll and whose eviction of that member is now due: no commit of
-/// its own was staged on the way, not even to be undone.
-async fn a_departure_due_in_a_finish_only_plane(
-) -> (CircleMember, Vec<CircleMember>, GroupId, ScriptedFanout) {
-    let (admin, others, group, transport, _) = a_departure_due_with_its_leave().await;
-    (admin, others, group, transport)
-}
-
-/// [`a_departure_due_in_a_finish_only_plane`], with the leave.
-async fn a_departure_due_with_its_leave() -> (
+/// A circle of three whose second member asked to leave, and whose admin took
+/// that in away from the foreground until its eviction came due.
+async fn a_departure_due() -> (
     CircleMember,
     Vec<CircleMember>,
     GroupId,
-    ScriptedFanout,
-    nostr::prelude::Event,
+    Relay,
+    Arc<SendsLatch>,
+    Event,
 ) {
-    let fx = setup_circle(3, &[ONE]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, latch) = circle_on(3, &[&relay]).await;
     let leave = leave_of(&fx, 1).await;
+    make_a_departure_due(fx.admin(), &fx.group, &leave).await;
+    let _ = relay.taken();
     let (admin, others, group) = split(fx);
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let finish_only = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    let _ = finish_only
-        .ingest_for_poll(&admin.circle, &leave)
-        .await
-        .expect("the leave is ingested");
-    for tick in 0..6_u32 {
-        wait_out_the_engine(&admin, &group).await;
-        let latitude = f64::from(tick).mul_add(0.25, 10.0);
-        let fix = sealed_by(&others[1], &group, latitude).await;
-        let polled = finish_only
-            .ingest_for_poll(&admin.circle, &fix)
-            .await
-            .expect("a polled fix is ingested");
-        assert!(
-            has_fix(&polled.replayed, &others[1], latitude),
-            "a finish-only poll did not hand back the fix it ingested",
-        );
-    }
-    assert!(
-        outbox.handed().is_empty() && newest_commit_row(&admin, &group).await.is_none(),
-        "a finish-only poll staged a commit, or published something",
-    );
-    (admin, others, group, transport, leave)
+    (admin, others, group, relay, latch, leave)
 }
 
-/// [`a_departure_due_with_its_leave`], once another member's app has made
-/// the eviction and this device has applied it from the background: the
-/// engine still announces the eviction as due
-/// (`docs/MDK_UPSTREAM_TRACKER.md` T-STALE-DEPARTURE-TIMER).
-async fn a_departure_another_member_committed(
-) -> (CircleMember, Vec<CircleMember>, GroupId, ScriptedFanout) {
-    use helpers::stranded::{answer, staged};
-
-    let (admin, others, group, transport, leave) = a_departure_due_with_its_leave().await;
-    let (leaver, committer) = (&others[0], &others[1]);
-    let source = epoch(&admin, &group).await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let finish_only = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    let location = LocationMessage::new(51.5, -0.12);
-    let held = finish_only
-        .seal_location(&admin.circle, &group, &location)
-        .await
-        .expect("the send is answered");
-    assert!(
-        matches!(held.seal, LocationSeal::Deferred(SendHeld::DepartureDue)),
-        "premise: with the departure uncommitted, a background send is held",
-    );
-
-    // Another member's app is open: it makes the eviction.
-    assert!(matches!(
-        answer(committer.session(), &leave).await,
-        haven_core::nostr::mls::types::IngestOutcome::Processed
-    ));
-    wait_out_the_engine(committer, &group).await;
-    let advanced = committer
-        .session()
-        .stage_unrecorded_for_test(&group)
-        .await
-        .expect("the other member's advance runs");
-    let (eviction, pending) = staged(&advanced);
-    committer
-        .session()
-        .confirm_published(pending)
-        .await
-        .expect("the eviction is confirmed");
-
-    // This device applies it, still in the background.
-    let _ = finish_only
-        .ingest_for_poll(&admin.circle, &eviction)
-        .await
-        .expect("the eviction is ingested");
-    for tick in 0..6_u32 {
-        if epoch(&admin, &group).await > source {
-            break;
-        }
-        wait_out_the_engine(&admin, &group).await;
-        let fix = sealed_by(committer, &group, f64::from(tick).mul_add(0.25, 30.0)).await;
-        let _ = finish_only
-            .ingest_for_poll(&admin.circle, &fix)
-            .await
-            .expect("a polled fix is ingested");
-    }
-    assert!(
-        epoch(&admin, &group).await == source + 1
-            && !roster(&admin, &group).await.contains(&leaver.pubkey_hex())
-            && admin
-                .session()
-                .eviction_due_after_for_test(&group)
-                .await
-                .is_some(),
-        "premise: the eviction is applied, and the engine still announces one as due",
-    );
-
-    assert!(
-        outbox.handed().is_empty(),
-        "premise: nothing was published from the background",
-    );
-    (admin, others, group, transport)
+/// Nothing was made of the departure of `leaver`: no commit is staged or
+/// recorded, no relay was sent one, and it is still in the circle.
+async fn nothing_was_made_of_it(
+    admin: &CircleMember,
+    group: &GroupId,
+    relay: &Relay,
+    leaver: &CircleMember,
+) -> bool {
+    nothing_is_left(admin, group).await
+        && relay.changes().is_empty()
+        && roster(admin, group).contains(&leaver.pubkey_hex())
 }
 
-/// A departure another member has already committed holds no send. A leave
-/// arrives in the background and this device's sends for the circle are
-/// held, since it may not make the eviction there; then a member whose app
-/// is open makes it, and this device applies that commit — still in the
-/// background. Its next send is sealed, at the new epoch, where the member
-/// who left reads nothing.
-///
-/// The engine goes on announcing the eviction as due after that: its timer
-/// is dropped where it applies a commit directly and not where a
-/// convergence pass does, and only a full advance or a send's preflight
-/// makes it look (`docs/MDK_UPSTREAM_TRACKER.md` T-STALE-DEPARTURE-TIMER). A
-/// hold read from the timer alone would keep this device silent until its
-/// own app was next opened.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_departure_another_member_has_committed_holds_no_background_send() {
-    let (admin, others, group, transport) = a_departure_another_member_committed().await;
+/// The app comes back, and makes the eviction that was left due: the commit.
+async fn comes_back_and_evicts(
+    admin: &CircleMember,
+    group: &GroupId,
+    relay: &Relay,
+    leaver: &CircleMember,
+) -> Event {
+    admin
+        .circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(group));
+    comes_back(admin, MINUTE_MS).await;
+    let mut sent = relay.changes();
+    assert!(
+        sent.len() == 1 && !roster(admin, group).contains(&leaver.pubkey_hex()),
+        "control: the foreground did not make the eviction that was left due"
+    );
+    sent.remove(0)
+}
+
+/// [`a_departure_due`], then the eviction, made by the third member's app
+/// and applied by this device in the background while MDK still announced
+/// one of its own as due.
+async fn a_departure_another_member_committed() -> (CircleMember, Vec<CircleMember>, GroupId, Relay)
+{
+    let (admin, others, group, relay, _, leave) = a_departure_due().await;
     let (leaver, committer) = (&others[0], &others[1]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let finish_only = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    let location = LocationMessage::new(51.5, -0.12);
-
-    // A store that cannot say whether a departure still stands is read as
-    // one in which it does: nothing is sealed for a member who may still
-    // hold the epoch's keys. (The fault is injected: `test-utils` only.)
-    wait_out_the_engine(&admin, &group).await;
-    admin
-        .session()
-        .fail_store_for_test(StoreFault::Departure, true);
-    let unsure = finish_only
-        .seal_location(&admin.circle, &group, &location)
-        .await
-        .expect("the send is answered");
-    admin
-        .session()
-        .fail_store_for_test(StoreFault::Departure, false);
-    assert!(
-        matches!(unsure.seal, LocationSeal::Deferred(SendHeld::DepartureDue)),
-        "a location was sealed from the background while the store could not say whether a \
-         departure still stood",
+    let before = epoch(&admin, &group);
+    assert_eq!(
+        held_away(&admin, &group).await,
+        Some(SendHeld::DepartureDue),
+        "premise: with the departure uncommitted, a background send is held"
     );
 
-    // Nor is one whose rows the read counts outnumber what it is bounded to:
-    // past the bound it answers as that store does. A co-member's messages
-    // for a future epoch are such rows — buffered on their header, never
-    // decrypted (mdk#757). (The bound is set to one row: `test-utils` only.)
-    let tip = epoch(&admin, &group).await;
-    for ahead in [3_u64, 5] {
-        let forged = committer
-            .session()
-            .forge_future_header_445_for_test(&group, tip + ahead)
-            .await
-            .expect("a co-member seals a message for a future epoch");
-        let _ = finish_only
-            .ingest_for_poll(&admin.circle, &forged)
-            .await
-            .expect("the message is ingested");
-    }
-    admin.session().cap_proposal_scan_for_test(1);
-    let unread = finish_only
-        .seal_location(&admin.circle, &group, &location)
+    make_a_departure_due(committer, &group, &leave).await;
+    let eviction = comes_back_and_evicts(committer, &group, &relay, leaver).await;
+    let _ = admin
+        .circle
+        .ingest_for_test(&eviction)
         .await
-        .expect("the send is answered");
-    admin.session().cap_proposal_scan_for_test(usize::MAX);
+        .expect("the eviction is taken in");
     assert!(
-        matches!(unread.seal, LocationSeal::Deferred(SendHeld::DepartureDue)),
-        "a location was sealed from the background on a read of the circle's rows cut short \
-         at its bound",
+        eviction_due_in(&admin, &group).await.is_some(),
+        "premise: MDK still announces an eviction"
     );
+    let _ = settle(&admin, &group).await;
+    assert!(
+        epoch(&admin, &group) == before + 1
+            && !roster(&admin, &group).contains(&leaver.pubkey_hex()),
+        "premise: the eviction was applied in the background"
+    );
+    (admin, others, group, relay)
+}
 
-    let sent = finish_only
-        .seal_location(&admin.circle, &group, &location)
-        .await
-        .expect("the send is answered");
-    let LocationSeal::Sealed { event, .. } = sent.seal else {
-        panic!(
-            "a departure another member had already committed held this device's \
-             background send"
-        );
+/// Whether `admin`'s next background send is made, at an epoch `committer`
+/// reads and `leaver` does not.
+async fn sends_past(
+    admin: &CircleMember,
+    group: &GroupId,
+    committer: &CircleMember,
+    leaver: &CircleMember,
+) -> bool {
+    let LocationSeal::Sealed {
+        event: Some(event), ..
+    } = seals(admin, group, DriveMode::FinishOnly, 0).await
+    else {
+        return false;
     };
+    reads(committer, &event).await && !reads(leaver, &event).await
+}
+
+/// A departure another member has already committed holds no send: a member
+/// whose app is open made the eviction, this device applied that commit in
+/// the background, and its next send there is sealed at the new epoch, which
+/// the member who left does not read. MDK's own word that an eviction is due
+/// is gone by then, with nothing staged or sent for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_departure_another_member_has_committed_holds_no_background_send() {
+    let (admin, others, group, relay) = a_departure_another_member_committed().await;
     assert!(
-        reads(committer, &event).await && !reads(leaver, &event).await,
-        "the send after the eviction is not sealed at the circle's new epoch",
+        sends_past(&admin, &group, &others[1], &others[0]).await,
+        "a departure another member had committed held this device's background send"
     );
     assert!(
-        staged_ref(&admin, &group).await.is_none() && outbox.handed().is_empty(),
-        "sealing after another member's eviction staged or published something",
+        eviction_due_in(&admin, &group).await.is_none()
+            && nothing_is_left(&admin, &group).await
+            && relay.changes().is_empty(),
+        "sending after another member's eviction staged or sent something"
+    );
+}
+
+/// Nor does one hold anything with this device's own proposal standing
+/// unacknowledged: its user asked to leave too, and no relay could be
+/// reached. Its sends are then held by that leave and by nothing else, from
+/// before the other member's commit to after it, and neither departure has
+/// anything staged or sent from the background.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_departure_is_owed_no_more_once_this_devices_own_proposal_stands() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, _) = circle_on(4, &[&relay]).await;
+    let (admin, device, leaver) = (fx.admin(), &fx.members[1], &fx.members[2]);
+    let leave = leave_of(&fx, 2).await;
+    let _ = device
+        .circle
+        .ingest_for_test(&leave)
+        .await
+        .expect("the leave is taken in");
+    assert!(
+        eviction_due_in(device, &fx.group).await.is_some(),
+        "premise: this device owes the eviction"
+    );
+    relay.answers(Answer::Unreachable);
+    let now_ms = Timestamp::now().as_secs() * SECOND_MS;
+    let _ = device
+        .circle
+        .leave_circle_driven(&fx.group, now_ms)
+        .await
+        .expect("the leave is asked for");
+    relay.answers(Answer::Accepted);
+    let own = standing(device, &fx.group).await;
+    assert!(
+        !own.0 && own.1.len() == 1,
+        "premise: its own proposal stands alone, unacknowledged"
+    );
+    assert_eq!(eviction_due_in(device, &fx.group).await, None);
+    assert_eq!(held_away(device, &fx.group).await, Some(SendHeld::Leaving));
+
+    make_a_departure_due(admin, &fx.group, &leave).await;
+    let eviction = comes_back_and_evicts(admin, &fx.group, &relay, leaver).await;
+    let before = epoch(device, &fx.group);
+    let _ = takes_in(device, &fx.group, &[eviction]).await;
+    assert!(
+        epoch(device, &fx.group) == before + 1,
+        "premise: the eviction was applied in the background"
+    );
+    assert_eq!(eviction_due_in(device, &fx.group).await, None);
+    assert_eq!(held_away(device, &fx.group).await, Some(SendHeld::Leaving));
+    assert!(
+        standing(device, &fx.group).await == own && relay.taken().is_empty(),
+        "something was made or sent of a departure from the background"
+    );
+    comes_back(device, HOUR_MS).await;
+    assert!(
+        !relay.changes().is_empty(),
+        "control: the app is back and its leave goes out"
     );
 }
 
 /// A busy circle's locations hold no background send behind a departure
-/// another member has committed (`OWNER_ITEMS` 178/186): however many arrive
-/// at the circle's epoch, the read that looks for a departure counts none of
-/// them. (The bound is set to one row: `test-utils` only.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// another member has committed, however many arrive.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_busy_circles_locations_hold_no_background_send_behind_a_committed_departure() {
-    let (admin, others, group, transport) = a_departure_another_member_committed().await;
-    let (leaver, committer) = (&others[0], &others[1]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let finish_only = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    for tick in 0..3_u32 {
-        let fix = sealed_by(committer, &group, f64::from(tick).mul_add(0.25, 40.0)).await;
-        let polled = finish_only
-            .ingest_for_poll(&admin.circle, &fix)
+    const MANY: u32 = 40;
+    let (admin, others, group, _) = a_departure_another_member_committed().await;
+    for index in 0..MANY {
+        let fix = sealed_by(&others[1], &group, latitude_of(index)).await;
+        let handed = admin
+            .circle
+            .ingest_for_test(&fix)
             .await
-            .expect("a polled fix is ingested");
+            .expect("the fix is taken in");
         assert!(
-            has_fix(
-                &polled.replayed,
-                committer,
-                f64::from(tick).mul_add(0.25, 40.0)
-            ),
-            "premise: the fix is delivered at the circle's epoch",
+            has_fix(&handed, &others[1], latitude_of(index)),
+            "premise: it is delivered"
         );
     }
-    admin.session().cap_proposal_scan_for_test(1);
-    wait_out_the_engine(&admin, &group).await;
-    let sent = finish_only
-        .seal_location(&admin.circle, &group, &LocationMessage::new(51.5, -0.12))
-        .await
-        .expect("the send is answered");
-    let LocationSeal::Sealed { event, .. } = sent.seal else {
-        panic!(
-            "a busy circle's locations held a background send behind a departure another \
-             member had already committed"
-        );
-    };
     assert!(
-        reads(committer, &event).await && !reads(leaver, &event).await,
-        "the send is not sealed at the circle's new epoch",
+        sends_past(&admin, &group, &others[1], &others[0]).await,
+        "a busy circle's locations held a background send"
     );
 }
 
-/// Nor does an outsider's flood on the circle's routing tag: what no epoch
-/// key opens is not a row the read counts, however much of it arrives.
-/// (The bound is set to one row: `test-utils` only.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// Nor does an outsider's flood on the circle's routing tag, which no epoch
+/// key opens.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_outsiders_flood_on_the_routing_tag_holds_no_background_send() {
-    let (admin, others, group, transport) = a_departure_another_member_committed().await;
-    let (leaver, committer) = (&others[0], &others[1]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let finish_only = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-    let routing = hex::encode(helpers::drive::ngid(&admin, &group).await);
-    for _ in 0..3 {
-        // Valid base64 of more than a nonce and a tag, sealed by no key the
-        // circle holds.
-        let junk =
-            nostr::prelude::EventBuilder::new(nostr::prelude::Kind::Custom(445), "A".repeat(40))
-                .tags([nostr::prelude::Tag::custom(
-                    nostr::TagKind::SingleLetter(nostr::SingleLetterTag::lowercase(
-                        nostr::Alphabet::H,
-                    )),
-                    [routing.clone()],
-                )])
-                .sign_with_keys(&nostr::prelude::Keys::generate())
-                .expect("sign");
-        let _ = finish_only
-            .ingest_for_poll(&admin.circle, &junk)
-            .await
-            .expect("the junk is taken");
+    const MANY: u32 = 40;
+    let (admin, others, group, _) = a_departure_another_member_committed().await;
+    let like = sealed_by(&others[1], &group, 40.25).await;
+    for index in 0..MANY {
+        let junk = unopenable(&like, index);
+        assert!(!reads(&admin, &junk).await, "premise: nothing opens it");
     }
-    admin.session().cap_proposal_scan_for_test(1);
-    wait_out_the_engine(&admin, &group).await;
-    let sent = finish_only
-        .seal_location(&admin.circle, &group, &LocationMessage::new(51.5, -0.12))
-        .await
-        .expect("the send is answered");
-    let LocationSeal::Sealed { event, .. } = sent.seal else {
-        panic!("an outsider's junk on the routing tag held a background send");
-    };
     assert!(
-        reads(committer, &event).await && !reads(leaver, &event).await,
-        "the send is not sealed at the circle's new epoch",
+        sends_past(&admin, &group, &others[1], &others[0]).await,
+        "an outsider's junk on the routing tag held a background send"
     );
 }
 
 /// A departure that still stands holds a background send after a restart:
-/// the leave is unconsumed at the circle's epoch in the engine's store, and
-/// nothing is sealed for the member who asked to leave.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// nothing is sealed for the member who asked to leave, and nothing is
+/// staged, sent or left queued.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_departure_that_stands_holds_a_background_send_after_a_restart() {
-    let (admin, others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
+    let (admin, others, group, relay, _, _) = a_departure_due().await;
     let admin = admin.reopen();
-    wait_out_the_engine(&admin, &group).await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let held = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .seal_location(&admin.circle, &group, &LocationMessage::new(51.5, -0.12))
-        .await
-        .expect("the send is answered");
-    assert!(
-        matches!(held.seal, LocationSeal::Deferred(SendHeld::DepartureDue)),
-        "a background send was not held by a departure still standing after a restart",
-    );
-    assert!(
-        roster(&admin, &group)
-            .await
-            .contains(&others[0].pubkey_hex())
-            && staged_ref(&admin, &group).await.is_none()
-            && newest_commit_row(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && queued(&admin, &group).await == 0
-            && outbox.handed().is_empty()
-            && transport.calls().is_empty(),
-        "a background send after a restart staged, sent or applied the eviction, or left \
-         its fix queued",
-    );
-}
-
-/// A finish-only poll applies what it ingests and makes nothing: a due
-/// eviction is not staged, no record is written, nothing is owed the legacy
-/// way and no relay is called, however many events it takes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_finish_only_poll_applies_what_it_ingests_and_stages_no_eviction() {
-    let (admin, others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
-    assert_eq!(
-        admin
-            .session()
-            .eviction_due_after_for_test(&group)
-            .await
-            .map(|due| due.as_millis() < 60),
-        Some(true),
-        "premise: the eviction is due, or about to be",
-    );
-    assert!(
-        records_of(&admin, &group).await.is_empty()
-            && staged_ref(&admin, &group).await.is_none()
-            && transport.calls().is_empty()
-            && roster(&admin, &group)
-                .await
-                .contains(&others[0].pubkey_hex()),
-        "a finish-only poll staged, recorded, owed or sent an eviction",
-    );
-}
-
-/// A finish-only send is not made while an eviction is due: nothing is staged
-/// — not even to be undone — and the answer says what holds the circle. The
-/// full send that follows records the eviction, sends it, and the one after
-/// is sealed at the epoch the member who left cannot read.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_finish_only_send_is_not_made_while_an_eviction_is_due_and_stages_nothing() {
-    let (admin, others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let fix = LocationMessage::new(51.5, -0.12);
-
     for _ in 0..3 {
-        wait_out_the_engine(&admin, &group).await;
-        let sent = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-            .seal_location(&admin.circle, &group, &fix)
-            .await
-            .expect("the call runs");
-        assert!(
-            matches!(sent.seal, LocationSeal::Deferred(SendHeld::DepartureDue)),
-            "a finish-only send with an eviction due was not answered as held by it",
+        assert_eq!(
+            held_away(&admin, &group).await,
+            Some(SendHeld::DepartureDue)
         );
-        assert!(staged_ref(&admin, &group).await.is_none());
+        passes(&admin, MINUTE_MS);
+    }
+    assert!(nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await);
+    let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
+}
+
+/// A finish-only poll applies what it ingests and makes nothing: with an
+/// eviction due, every location is handed on, the next member's leave is taken
+/// in, and no commit is recorded or sent, however many events it takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_only_poll_applies_what_it_ingests_and_stages_no_eviction() {
+    for may in MAY_NOT {
+        let (admin, others, group, relay, _, _) = a_departure_due().await;
+        for index in 0..6 {
+            admin.clocks.pass_the_window();
+            let fix = sealed_by(&others[1], &group, latitude_of(index)).await;
+            let polled = admin
+                .circle
+                .ingest_polled(sends(may), &verified(fix))
+                .await
+                .expect("the poll runs");
+            assert!(
+                has_fix(&polled.replayed, &others[1], latitude_of(index)),
+                "{may:?}: a poll did not hand on what it took in"
+            );
+        }
+        let next = others[1]
+            .circle
+            .propose_leave(&group)
+            .await
+            .expect("the next member proposes its leave")
+            .expect("a first leave proposes");
+        let _ = admin
+            .circle
+            .ingest_polled(sends(may), &verified(next))
+            .await
+            .expect("the poll runs");
+        assert!(
+            eviction_due_in(&admin, &group).await.is_some()
+                && nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
+            "{may:?}: a finish-only poll made the eviction, or dropped it"
+        );
+        let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
+        assert_eq!(
+            roster(&admin, &group).len(),
+            1,
+            "{may:?}: the polled leave was lost"
+        );
+    }
+}
+
+/// A finish-only send is not made while an eviction is due: the answer says
+/// what holds the circle, and nothing is staged, sent or queued. A full send
+/// makes the eviction first, and what is then sealed the member who left
+/// cannot read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_only_send_is_not_made_while_an_eviction_is_due_and_stages_nothing() {
+    let (admin, others, group, relay, latch, _) = a_departure_due().await;
+    for _ in 0..3 {
+        assert_eq!(
+            held_away(&admin, &group).await,
+            Some(SendHeld::DepartureDue)
+        );
+        passes(&admin, MINUTE_MS);
     }
     assert!(
-        newest_commit_row(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && transport.calls().is_empty()
-            && queued(&admin, &group).await == 0,
-        "a finish-only send staged the eviction, left a fix queued, or called a relay",
+        nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
+        "a finish-only send staged the eviction, or sent something"
     );
 
-    // The full mode makes the eviction: recorded in the send's own hold,
-    // sent, applied on the relay's word.
-    let full = through(&transport, &outbox, &clock, &FULL);
-    let made = full
-        .seal_location(&admin.circle, &group, &fix)
-        .await
-        .expect("the call runs");
-    assert!(matches!(
-        made.seal,
-        LocationSeal::Deferred(SendHeld::Nothing)
-    ));
-    assert_eq!(transport.calls().len(), 1);
-    assert!(!roster(&admin, &group)
-        .await
-        .contains(&others[0].pubkey_hex()));
-    let sealed = full
-        .seal_location(&admin.circle, &group, &fix)
-        .await
-        .expect("the call runs");
-    let LocationSeal::Sealed { event, .. } = sealed.seal else {
-        panic!("the send after the eviction was applied is not sealed");
-    };
+    let mut sealed = None;
+    for _ in 0..3 {
+        if let LocationSeal::Sealed { event, .. } =
+            seals(&admin, &group, DriveMode::Full, latch.epoch()).await
+        {
+            sealed = event;
+            break;
+        }
+        passes(&admin, MINUTE_MS);
+    }
+    let sealed = sealed.expect("the full send is made once the eviction is");
     assert!(
-        !helpers::drive::reads(&others[0], &event).await,
-        "the member who left reads a location sealed after its eviction",
+        !roster(&admin, &group).contains(&others[0].pubkey_hex()),
+        "a full send was made with the eviction still due"
+    );
+    let sent = relay.taken();
+    assert!(
+        sent.len() == 2 && is_a_change(&sent[0]) && sent[1] == *sealed,
+        "the eviction did not leave before the location, or a held one was kept and sent"
+    );
+    assert!(
+        !reads(&others[0], &sealed).await,
+        "the member who left reads a location sealed after its eviction"
     );
 }
 
-// ── Nothing is made behind a foreground that has ended ───────────────────────
-//
-// A pass decides on the full mode and then waits — for the engine, which a
-// whole hand-back of stranded input can be holding. A commit staged behind
-// a foreground that ended in that wait is one a paused plane made: no call
-// that only finishes ever sends it for the first time, so its circle would
-// stand pending, parking everything it receives unread, for as long as the
-// app stayed away. Each site that can make one asks the mode again with the
-// engine held.
+// ── An eviction left due, and a permission that ended ────────────────────────
 
-/// A drive does not stage an eviction left due once the foreground it began
-/// in has ended: nothing is recorded, no relay is called, and the next full
-/// drive makes it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A drive that could make an eviction makes none once its permission ended
+/// as it waited for the session, and the app coming back makes it.
+#[tokio::test(flavor = "multi_thread")]
 async fn an_eviction_left_due_is_not_staged_by_a_drive_whose_foreground_ended_as_it_waited() {
-    let (admin, others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
-    // Caught up, as a sweep or the live plane's end of stored events makes it.
-    admin.session().mark_caught_up_for_test(&group);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    wait_out_the_engine(&admin, &group).await;
-
-    let mode = NarrowsWhenHeld::after(&admin, 0);
-    let _ = through(&transport, &outbox, &clock, &mode)
-        .resume(&admin.circle)
-        .await;
+    let (admin, others, group, relay, latch, _) = a_departure_due().await;
+    admin
+        .circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(&group));
+    let asked = permitted(&latch);
+    let resumed = lands_while_waiting(admin.host(), admin.circle.drive_background(asked), || {
+        latch.end();
+    })
+    .await
+    .expect("a hold");
+    assert!(resumed.cut_short, "premise: the call found itself ended");
     assert!(
-        mode.narrowed(),
-        "premise: the drive asked its mode again with the engine held",
+        nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
+        "a drive ended as it waited made the eviction"
     );
-    assert!(
-        staged_ref(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && newest_commit_row(&admin, &group).await.is_none()
-            && transport.calls().is_empty(),
-        "an eviction left due was staged by a drive whose foreground had ended while it \
-         waited for the engine",
-    );
-
-    wait_out_the_engine(&admin, &group).await;
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        !roster(&admin, &group)
-            .await
-            .contains(&others[0].pubkey_hex()),
-        "control: the next full drive makes the eviction",
-    );
+    let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
 }
 
-/// Nor once the foreground has ended AFTER the drive had the engine: the
-/// advance hands the circle's stranded input back before it is made, which
-/// takes as long as it takes, and asks again with nothing awaited between
-/// the answer and the commit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_eviction_left_due_is_not_staged_once_the_foreground_ended_in_the_hand_back() {
-    let (admin, others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
-    // Caught up, as a sweep or the live plane's end of stored events makes it.
-    admin.session().mark_caught_up_for_test(&group);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    wait_out_the_engine(&admin, &group).await;
-
-    // Still the foreground's when the drive first has the engine; ended by
-    // the next time it asks.
-    let mode = NarrowsWhenHeld::after(&admin, 1);
-    let _ = through(&transport, &outbox, &clock, &mode)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        mode.narrowed(),
-        "premise: the drive asked its mode a second time with the engine held",
-    );
-    assert!(
-        staged_ref(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && newest_commit_row(&admin, &group).await.is_none()
-            && transport.calls().is_empty(),
-        "an eviction left due was staged behind a foreground that had ended while the \
-         circle's stranded input was handed back",
-    );
-
-    wait_out_the_engine(&admin, &group).await;
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&admin.circle)
-        .await;
-    assert!(
-        !roster(&admin, &group)
-            .await
-            .contains(&others[0].pubkey_hex()),
-        "control: the next full drive makes the eviction",
-    );
-}
-
-/// The advance a fold makes for what a batch leaves owing — here a polled
-/// event's — stages nothing either once the foreground that asked for it
-/// has ended: the event is applied, and the eviction waits.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The same for the advance a polled event asks for, here the next member's
+/// leave: the event is taken in either way, and the eviction that was due is
+/// made only while the permission stands.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_folds_advance_stages_nothing_once_the_foreground_that_asked_for_it_has_ended() {
-    let (admin, others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    wait_out_the_engine(&admin, &group).await;
-
-    let fix = sealed_by(&others[1], &group, 33.0).await;
-    let mode = NarrowsWhenHeld::after(&admin, 0);
-    let polled = through(&transport, &outbox, &clock, &mode)
-        .ingest_for_poll(&admin.circle, &fix)
+    for ends in [false, true] {
+        let relay = Relay::start(Answer::Accepted).await;
+        let (fx, latch) = circle_on(4, &[&relay]).await;
+        let leave = leave_of(&fx, 1).await;
+        let next = verified(leave_of(&fx, 2).await);
+        let (admin, group) = (fx.admin(), &fx.group);
+        make_a_departure_due(admin, group, &leave).await;
+        let _ = relay.taken();
+        let asked = permitted(&latch);
+        let polled = lands_while_waiting(
+            admin.host(),
+            admin.circle.ingest_polled(asked, &next),
+            || {
+                if ends {
+                    latch.end();
+                }
+            },
+        )
         .await
         .expect("the poll runs");
-    assert!(
-        mode.narrowed() && has_fix(&polled.replayed, &others[1], 33.0),
-        "premise: the event was applied, and the fold's advance asked its mode again",
-    );
-    assert!(
-        staged_ref(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && newest_commit_row(&admin, &group).await.is_none()
-            && transport.calls().is_empty(),
-        "a fold's advance staged an eviction after the foreground that asked for it had ended",
-    );
-
-    wait_out_the_engine(&admin, &group).await;
-    let next = sealed_by(&others[1], &group, 34.0).await;
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .ingest_for_poll(&admin.circle, &next)
-        .await
-        .expect("the poll runs");
-    assert!(
-        !roster(&admin, &group)
-            .await
-            .contains(&others[0].pubkey_hex()),
-        "control: a full poll's advance makes the eviction",
-    );
+        assert!(!polled.errored, "the poll's advance was refused");
+        if ends {
+            assert!(
+                nothing_was_made_of_it(admin, group, &relay, &fx.members[1]).await,
+                "a polled event's advance made an eviction once its permission had ended"
+            );
+            let _ = comes_back_and_evicts(admin, group, &relay, &fx.members[1]).await;
+        } else {
+            assert!(
+                relay.changes().len() == 1
+                    && !roster(admin, group).contains(&fx.members[1].pubkey_hex()),
+                "control: a permitted poll's advance makes the eviction"
+            );
+        }
+        assert!(
+            !roster(admin, group).contains(&fx.members[2].pubkey_hex()),
+            "the polled leave was lost"
+        );
+    }
 }
 
-/// A send decided in the foreground and made behind a wait in which the
-/// foreground ended is a send that makes no commit: the eviction its
-/// preflight stages is undone in that hold, unsent and unrecorded, and the
-/// answer says what holds the circle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// The same for a send: ended as it waited, it seals nothing and says it was
+/// stopped.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_send_records_no_eviction_once_the_foreground_that_asked_for_it_has_ended() {
-    let (admin, _others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let fix = LocationMessage::new(51.5, -0.12);
-    wait_out_the_engine(&admin, &group).await;
+    for ends in [false, true] {
+        let (admin, others, group, relay, latch, _) = a_departure_due().await;
+        let asked = latch.epoch();
+        let sent = lands_while_waiting(
+            admin.host(),
+            seals(&admin, &group, DriveMode::Full, asked),
+            || {
+                if ends {
+                    latch.end();
+                }
+            },
+        )
+        .await;
+        if ends {
+            assert!(
+                matches!(sent, LocationSeal::Stopped),
+                "a send ended as it waited was not answered as stopped"
+            );
+            assert!(
+                nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
+                "a send ended as it waited made the eviction"
+            );
+            let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
+        } else {
+            assert!(
+                relay.changes().len() == 1
+                    && !roster(&admin, &group).contains(&others[0].pubkey_hex()),
+                "control: a permitted send makes the eviction"
+            );
+        }
+    }
+}
 
-    let mode = NarrowsWhenHeld::after(&admin, 0);
-    let sent = through(&transport, &outbox, &clock, &mode)
-        .seal_location(&admin.circle, &group, &fix)
-        .await
-        .expect("the call runs");
-    assert!(
-        mode.narrowed(),
-        "premise: the send asked its mode again with the engine held",
+/// The permission can also end with the session already had: two circles owe
+/// an eviction, and it ends while a relay holds the first one's. Nothing of
+/// the second leaves, and the next permitted call makes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_eviction_left_due_is_not_sent_once_the_foreground_ended_during_another() {
+    let (one, two) = (
+        Relay::start(Answer::Accepted).await,
+        Relay::start(Answer::Accepted).await,
     );
+    let (fx, latch) = circle_on(3, &[&one]).await;
+    let (admin, leaver) = (fx.admin(), &fx.members[1]);
+    let beside = found_circle(admin, &[leaver, &fx.members[2]], &[&two.way]).await;
+    let circles = [(&one, &fx.group), (&two, &beside)];
+    for (relay, group) in circles {
+        let leave = leaver
+            .circle
+            .propose_leave(group)
+            .await
+            .expect("the member proposes its leave")
+            .expect("a first leave proposes");
+        make_a_departure_due(admin, group, &leave).await;
+        let ending = Arc::clone(&latch);
+        relay.answers_after(Answer::Accepted, move || ending.end());
+        let _ = relay.taken();
+    }
+    let owed = [fx.group.clone(), beside.clone()];
+    admin.circle.receive_state().owe_advance(&owed);
+    let _ = wakes(admin, permitted(&latch)).await;
+    let sent = [one.taken().len(), two.taken().len()];
+    assert_eq!(
+        sent[0] + sent[1],
+        1,
+        "an eviction was sent once the permission had ended"
+    );
+    let (relay, group) = circles[usize::from(sent[0] == 1)];
     assert!(
-        matches!(sent.seal, LocationSeal::Deferred(SendHeld::DepartureDue))
-            && staged_ref(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && transport.calls().is_empty()
-            && queued(&admin, &group).await == 0,
-        "a send whose foreground had ended while it waited for the engine recorded the \
-         eviction its preflight staged, sent something, or was not answered as held",
+        nothing_was_made_of_it(admin, group, relay, leaver).await,
+        "the eviction of the other circle was made once the permission had ended"
     );
 
-    wait_out_the_engine(&admin, &group).await;
-    let control = through(&transport, &outbox, &clock, &FULL)
-        .seal_location(&admin.circle, &group, &fix)
-        .await
-        .expect("the call runs");
+    relay.answers(Answer::Accepted);
+    admin.circle.receive_state().owe_advance(&owed);
+    passes(admin, MINUTE_MS);
+    let _ = wakes(admin, permitted(&latch)).await;
     assert!(
-        matches!(control.seal, LocationSeal::Deferred(SendHeld::Nothing))
-            && transport.calls().len() == 1,
-        "control: the full send records the eviction and sends it",
+        relay.taken().len() == 1 && !roster(admin, group).contains(&leaver.pubkey_hex()),
+        "control: the next permitted call makes it"
     );
 }
 
-/// A confirm made by a call that only finishes makes nothing new either,
-/// whatever its replay brings in. The next member's leave was parked behind
-/// the eviction this device had sent; the narrow confirm of that eviction
-/// applies the leave, which makes the NEXT eviction due — and leaves it so:
-/// nothing is staged, recorded or sent for it until a full drive.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// A confirm made by a call that only finishes makes nothing new, whatever
+/// its replay brings in: the next member's leave waited behind the eviction
+/// this device had sent, and the confirm of that eviction leaves the next
+/// one due. Nothing is recorded or sent for it until the app is back.
+#[tokio::test(flavor = "multi_thread")]
 async fn the_next_eviction_of_a_cascade_is_left_due_by_the_narrow_confirm_that_brings_it() {
-    use helpers::stranded::{answer, parks};
-
-    let fx = setup_circle(4, &[ONE]).await;
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, _) = circle_on(4, &[&relay]).await;
     let leave = leave_of(&fx, 1).await;
     let (admin, others, group) = split(fx);
     let (first, second, witness) = (&others[0], &others[1], &others[2]);
-    // Caught up, as a sweep or the live plane's end of stored events makes it.
-    admin.session().mark_caught_up_for_test(&group);
-    let source = epoch(&admin, &group).await;
-    let transport = ScriptedFanout::default();
-    transport.answer(ONE, [Answer::Silent, Answer::Accepted, Answer::Accepted]);
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-
-    // The first eviction is made in the foreground and sent once: no relay
-    // answers.
-    let full = through(&transport, &outbox, &clock, &FULL);
-    let _ = full
-        .ingest_for_poll(&admin.circle, &leave)
-        .await
-        .expect("the leave is ingested");
-    for _ in 0..6 {
-        if staged_ref(&admin, &group).await.is_some() {
-            break;
-        }
-        wait_out_the_engine(&admin, &group).await;
-        let _ = full.resume(&admin.circle).await;
-    }
-    let sent = transport.calls();
+    let before = epoch(&admin, &group);
+    make_a_departure_due(&admin, &group, &leave).await;
+    relay.answers(Answer::Silent);
+    let _ = relay.taken();
+    admin
+        .circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(&group));
+    comes_back(&admin, SECOND_MS).await;
+    let sent = relay.taken();
     assert!(
-        staged_ref(&admin, &group).await.is_some() && sent.len() == 1,
-        "premise: the first eviction is recorded and was sent once",
+        staged(&admin, &group).await.is_some() && sent.len() == 1,
+        "premise: the first eviction is pending, sent once"
     );
-    let eviction =
-        nostr::prelude::Event::from_json(&sent[0].payload).expect("the event that was sent");
 
-    // The rest of the circle applies it, and the next member leaves.
     for member in [second, witness] {
-        assert!(matches!(
-            answer(member.session(), &leave).await,
-            haven_core::nostr::mls::types::IngestOutcome::Processed
-        ));
-        member
-            .session()
-            .process_event_settled_for_test(&eviction)
-            .await
-            .expect("the member applies the eviction");
+        let _ = takes_in(member, &group, &[leave.clone(), sent[0].clone()]).await;
+        assert!(
+            epoch(member, &group) == before + 1,
+            "premise: the rest of the circle applied it"
+        );
     }
-    let next_leave = second
+    let next = second
         .circle
         .propose_leave(&group)
         .await
         .expect("the next member proposes its leave")
         .expect("a first leave in this epoch proposes");
     assert!(
-        parks(admin.session(), &next_leave).await,
-        "premise: parked behind this device's own pending eviction",
+        parks(&admin, &next).await,
+        "premise: kept unread behind this device's own eviction"
     );
 
-    // A relay acknowledges, and the confirm is a call's that only finishes.
-    clock.set(31 * SECOND_MS);
-    let _ = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .resume(&admin.circle)
-        .await;
+    relay.answers(Answer::Accepted);
+    passes(&admin, MINUTE_MS);
+    let _ = wakes(&admin, sends(May::NotPermitted)).await;
     assert!(
-        epoch(&admin, &group).await == source + 1
-            && !roster(&admin, &group).await.contains(&first.pubkey_hex()),
-        "premise: the first eviction was confirmed by the call that only finishes",
-    );
-    transport.calls();
-
-    // Its replay applied the next leave, whose eviction comes due — and
-    // nothing is made of it, poll after poll, drive after drive.
-    for tick in 0..4_u32 {
-        wait_out_the_engine(&admin, &group).await;
-        let fix = sealed_by(witness, &group, f64::from(tick).mul_add(0.25, 15.0)).await;
-        let narrow = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS);
-        let _ = narrow
-            .ingest_for_poll(&admin.circle, &fix)
-            .await
-            .expect("a polled fix is ingested");
-        let _ = narrow.resume(&admin.circle).await;
-    }
-    assert!(
-        admin
-            .session()
-            .eviction_due_after_for_test(&group)
-            .await
-            .is_some(),
-        "premise: the next eviction is due",
-    );
-    assert!(
-        staged_ref(&admin, &group).await.is_none()
-            && records_of(&admin, &group)
-                .await
-                .iter()
-                .all(|record| record.mls != FanoutMls::Pending)
-            && transport.calls().is_empty()
-            && roster(&admin, &group).await.contains(&second.pubkey_hex()),
-        "a call that only finishes made the next eviction of a cascade after confirming the \
-         one before it",
+        relay.taken().len() == 1
+            && epoch(&admin, &group) == before + 1
+            && !roster(&admin, &group).contains(&first.pubkey_hex()),
+        "premise: the first eviction was confirmed by the call that only finishes"
     );
 
-    wait_out_the_engine(&admin, &group).await;
-    let _ = full.resume(&admin.circle).await;
-    assert!(
-        !roster(&admin, &group).await.contains(&second.pubkey_hex()),
-        "control: the next full drive makes the eviction the narrow confirm left due",
-    );
-}
-
-/// The one way a commit reaches a finish-only hold is a preflight that raced
-/// the departure check. It is undone in that hold, unsent and unrecorded,
-/// its circle named as waiting, and the line that says so names nothing.
-#[tokio::test]
-async fn a_commit_found_staged_by_a_finish_only_hold_is_undone_unsent_and_said() {
-    let (admin, others, group, transport) = a_departure_due_in_a_finish_only_plane().await;
-    wait_out_the_engine(&admin, &group).await;
-    let mut staged = None;
-    let lines = capture_haven_log_here(async {
-        staged = Some(
-            admin
-                .session()
-                .send_location_staging_for_test(&group, "{}".to_owned(), 1, FINISH_ONLY)
-                .await
-                .expect("the send runs"),
+    for index in 0..4 {
+        passes(&admin, MINUTE_MS);
+        admin.clocks.pass_the_window();
+        let fix = sealed_by(witness, &group, latitude_of(index)).await;
+        let _ = takes_in(&admin, &group, &[fix]).await;
+        assert_eq!(
+            held_away(&admin, &group).await,
+            Some(SendHeld::DepartureDue)
         );
-    })
-    .await;
-    let staged = staged.expect("ran");
+    }
     assert!(
-        staged.fanouts.is_empty() && staged.waiting == [group.clone()],
-        "a finish-only hold recorded a commit, or did not say its circle is waiting",
+        nothing_was_made_of_it(&admin, &group, &relay, second).await,
+        "a call that only finishes made the next eviction of a cascade"
     );
-    assert!(
-        staged_ref(&admin, &group).await.is_none()
-            && records_of(&admin, &group).await.is_empty()
-            && transport.calls().is_empty(),
-    );
-    let said: Vec<_> = lines
-        .iter()
-        .filter(|line| {
-            line.message
-                .contains("a commit found staged by a drive that makes none is undone unsent")
-        })
-        .cloned()
-        .collect();
-    assert_eq!(said.len(), 1, "the undo was not said once");
-    assert_no_needles(
-        &said,
-        &[
-            &hex::encode(group.as_slice()),
-            &others[0].pubkey_hex(),
-            &admin.pubkey_hex(),
-            CANARY,
-        ],
-    );
+    let _ = comes_back_and_evicts(&admin, &group, &relay, second).await;
 }
 
-/// A leave is not proposed again by a finish-only call. The engine mints the
-/// user's own leave again, for the epoch a commit has just reached, in the
-/// full advance's maintenance; the inputs-only advance that applies the
-/// commit here does not. Nothing is lost: the engine's leave request stands,
-/// and the next full advance mints the proposal, records it, and a full
-/// drive sends it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_leave_is_proposed_again_by_the_full_advance_and_never_by_a_finish_only_call() {
-    let fx = setup_circle(3, &[ONE]).await;
-    let _first = leave_of(&fx, 1).await;
-    let (admin, others, group) = split(fx);
-    let leaver = &others[0];
-    // The admin commits without having seen the leave.
-    let commit = admin
-        .circle
-        .update_relays_for_test(&group, &[ONE.to_string(), TWO.to_string()])
-        .await
-        .expect("a relay change is staged");
-
-    let transport = ScriptedFanout::default();
-    for relay in [ONE, TWO] {
-        transport.answer(relay, [Answer::Accepted]);
+/// A commit the engine stages in a hold that may not send it is undone in
+/// that hold: no relay is asked, no record is kept, and the circle still
+/// reads and is still held for the departure, hold after hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_found_staged_by_a_finish_only_hold_is_undone_unsent() {
+    for may in MAY_NOT {
+        let (admin, others, group, relay, _, _) = a_departure_due().await;
+        for index in 0..3 {
+            admin
+                .circle
+                .receive_state()
+                .owe_advance(std::slice::from_ref(&group));
+            let _ = wakes(&admin, sends(may)).await;
+            assert!(
+                nothing_was_made_of_it(&admin, &group, &relay, &others[0]).await,
+                "{may:?}: a finish-only hold kept or sent the eviction"
+            );
+            assert_eq!(
+                held_away(&admin, &group).await,
+                Some(SendHeld::DepartureDue),
+                "{may:?}"
+            );
+            let fix = sealed_by(&others[1], &group, latitude_of(index)).await;
+            assert!(
+                reads(&admin, &fix).await,
+                "{may:?}: the circle stopped reading"
+            );
+            passes(&admin, MINUTE_MS);
+        }
+        let _ = comes_back_and_evicts(&admin, &group, &relay, &others[0]).await;
     }
-    let outbox = Recorder::acking(true);
-    let clock = ManualClock::at(0);
-    let before = epoch(leaver, &group).await;
-    let polled = within(&transport, &outbox, &clock, &FINISH_ONLY, ROOM_MS)
-        .ingest_for_poll(&leaver.circle, &commit)
+}
+
+/// A leave is not proposed again by a finish-only call. A commit that did
+/// not carry it moves the circle on, and the leaver's own proposal is owed
+/// afresh at the new epoch: a call that only finishes applies the commit and
+/// sends none, and the app coming back sends it, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leave_is_proposed_again_by_the_full_advance_and_never_by_a_finish_only_call() {
+    let relay = Relay::start(Answer::Accepted).await;
+    let (fx, _) = circle_on(3, &[&relay]).await;
+    let leaver = &fx.members[1];
+    let now_ms = Timestamp::now().as_secs() * SECOND_MS;
+    let _ = leaver
+        .circle
+        .leave_circle_driven(&fx.group, now_ms)
         .await
-        .expect("the commit is ingested");
-    assert!(!polled.errored);
-    assert_eq!(epoch(leaver, &group).await, before + 1, "premise: applied");
+        .expect("the leave is asked for");
+    let first = relay.changes();
+    assert_eq!(first.len(), 1, "premise: proposed once");
+    // The admin commits without having seen the leave.
+    assert_eq!(hands_over(&fx).await, EvolutionStatus::Confirmed, "premise");
+    let commit = relay.taken().remove(0);
+    let before = epoch(leaver, &fx.group);
+    let _ = takes_in(leaver, &fx.group, &[commit]).await;
+    assert!(epoch(leaver, &fx.group) == before + 1, "premise: applied");
+    for _ in 0..3 {
+        passes(leaver, MINUTE_MS);
+        let _ = settle(leaver, &fx.group).await;
+    }
     assert!(
-        records_of(leaver, &group).await.is_empty()
-            && transport.calls().is_empty()
-            && outbox.handed().is_empty(),
-        "a finish-only call proposed the leave again, recorded it or sent it",
+        relay.taken().is_empty(),
+        "a finish-only call proposed the leave again"
     );
 
-    let advanced = leaver
-        .session()
-        .advance_for_drive(&group, clock.now_ms())
-        .await
-        .expect("the full advance runs");
-    assert_eq!(
-        advanced.proposals.len(),
-        1,
-        "the full advance did not mint the leave again under a record",
-    );
-    let record = records_of(leaver, &group).await.remove(0);
-    assert_eq!(record.mls, FanoutMls::NotApplicable);
-    let _ = through(&transport, &outbox, &clock, &FULL)
-        .resume(&leaver.circle)
-        .await;
-    let sent = transport.calls();
+    leaver
+        .circle
+        .receive_state()
+        .owe_advance(std::slice::from_ref(&fx.group));
+    comes_back(leaver, MINUTE_MS).await;
+    let again = relay.changes();
     assert!(
-        !sent.is_empty() && sent.iter().all(|call| call.event_id == record.event_id),
-        "a full drive did not send the recorded leave",
+        again.len() == 1 && again[0] != first[0],
+        "the app came back and the leave was not proposed again, once, at the new epoch"
     );
 }
