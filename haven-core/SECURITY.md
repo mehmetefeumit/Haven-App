@@ -1073,10 +1073,11 @@ memory and holds the circle all the same. Where this device cannot read whom an
 unmade removal named, the circle is held until it can: in memory while the
 session lasts, and after a restart because the removal is also recorded as not
 made and stays kept until its hold is written or nobody it names is listed. A
-removal branch selection dropped whose hold cannot be written stays kept the
-same way, and the next location asked for the circle writes the hold, or ends
-it when nobody it names is listed. A removal that was made carries no such
-record, so nobody invited again after it is held for.
+removal branch selection dropped, or one refused from the queue, whose hold
+cannot be written stays kept the same way, and the next location asked for the
+circle writes the hold, or ends it when nobody it names is listed. A removal
+that was made carries no such record, so nobody invited again after it is held
+for.
 
 Residuals. An owed hold is lost if the session ends before it is written and
 nothing stored says it is owed. Something does when the removal's own call had

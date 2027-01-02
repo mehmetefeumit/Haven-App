@@ -776,9 +776,12 @@ fn refused_removal(rx: &Receive<'_>, host: &SessionHost, group: &GroupId, intent
     let removes = named.as_deref().unwrap_or_default();
     match hold(rx, host, group, removes) {
         Hold::Held => {}
-        // Kept: a later fold holds it from MDK's not-delivered record
-        // (`settle_ended`), for as long as MDK keeps one.
-        Hold::Unwritten => return,
+        // Kept and recorded as not made, or `settle_asked` would take it as
+        // made: MDK records no refusal on the settled state.
+        Hold::Unwritten => {
+            notes.keep_dropped_removal(group, intent);
+            return;
+        }
         Hold::NobodyListed => {
             if has_record(host.store(), group, intent) != Some(true) {
                 let note = if removes.is_empty() {
@@ -3002,23 +3005,25 @@ pub mod tests {
         a_removal_not_made_holds_after_a_restart(Ended::Refused).await;
     }
 
-    /// The hold for a removal branch selection dropped, which no write could
-    /// keep while the session lasted, is written by the next session's first
-    /// send, and ends with the user's answer.
+    /// The hold for a removal not made, which no write could keep while the
+    /// session lasted, is written by the next session's first send, and ends
+    /// with the user's answer.
     #[tokio::test]
     async fn a_hold_not_written_before_a_restart_is_written_by_the_first_send_after_it() {
-        let targets = Arc::new(UnreadTargets::default());
-        let (alice, bob, relay, group) = owing_a_hold(Ended::Dropped, &targets).await;
-        let alice = restarted(alice, &targets, &group, &relay);
-        targets.unkept.store(false, Ordering::Release);
-        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
-        first_send_holds(&alice, &mut rx, &relay, &group).await;
-        drop(rx);
-        held_for(&alice, &relay, &group, &bob).await;
-        assert!(kept_by(&alice.host, &group).is_empty(), "kept once held");
-        let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
-        ends_with_the_users_answer(&alice, &mut rx, &group).await;
-        drop(rx);
+        for ended in [Ended::Dropped, Ended::Refused] {
+            let targets = Arc::new(UnreadTargets::default());
+            let (alice, bob, relay, group) = owing_a_hold(ended, &targets).await;
+            let alice = restarted(alice, &targets, &group, &relay);
+            targets.unkept.store(false, Ordering::Release);
+            let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+            first_send_holds(&alice, &mut rx, &relay, &group).await;
+            drop(rx);
+            held_for(&alice, &relay, &group, &bob).await;
+            assert!(kept_by(&alice.host, &group).is_empty(), "kept once held");
+            let mut rx = alice.host.receive(DriveMode::Full).await.expect("a hold");
+            ends_with_the_users_answer(&alice, &mut rx, &group).await;
+            drop(rx);
+        }
     }
 
     /// A removal not made stays kept while the hold for it cannot be
