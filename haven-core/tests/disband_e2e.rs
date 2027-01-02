@@ -8,14 +8,17 @@
 //! clocks: MDK settles a disband once its convergence window ends
 //! (`docs/MDK_UPSTREAM_TRACKER.md` T-CONVERGENCE-CLOCK).
 
+mod catchup_world;
 mod helpers;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use cgka_traits::OutboundFanoutStorage;
 use haven_core::circle::types::CircleEngineState;
-use haven_core::circle::{CircleConfig, DirectoryReconcile, DirectoryTier};
+use haven_core::circle::{
+    set_location_relays_for_test, CircleConfig, DirectoryReconcile, DirectoryTier,
+};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{GroupId, SendIntent};
 use haven_core::nostr::mls::{ingest, owns_event, ChangeNote, ReceiveState};
@@ -23,8 +26,8 @@ use haven_core::relay::fanout::{EvolutionStatus, LocationSeal, RecoveryCause};
 use haven_core::relay::live_sync::{CircleSpec, LiveSyncCore, StopOutcome};
 use haven_core::relay::runtime_transport::DriveMode;
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
-use haven_core::relay::{set_discovery_relays_for_test, VerifiedEvent};
-use nostr::prelude::{Event, RelayUrl};
+use haven_core::relay::{RelayManager, VerifiedEvent};
+use nostr::prelude::{Event, Filter, RelayUrl};
 use storage_sqlite::SqliteAccountStorage;
 use tokio::sync::{mpsc, watch};
 
@@ -34,17 +37,57 @@ use helpers::drive::{
 use helpers::stranded::{mls_db, split};
 use helpers::{found_circle, invitable, setup_circle, CircleFixture, CircleMember};
 
-/// The process's discovery plane, a loopback relay: whatever a drive looks up,
-/// it asks nobody else.
-static DISCOVERY: LazyLock<ScriptedRelay> = LazyLock::new(|| {
-    let relay = ScriptedRelay::start();
-    relay.serve_kept();
-    set_discovery_relays_for_test(vec![relay.url().to_owned()]).expect("installed once");
-    relay
-});
+/// Asserts, when dropped, that this binary has dialled nothing but plaintext
+/// relays on `127.0.0.1`: each is one a test started, or the refusing inbox of
+/// [`invitable`](helpers::invitable).
+struct NoOtherDial;
+
+impl NoOtherDial {
+    /// From here on every relay list this crate falls back to is a loopback
+    /// one, and every dial is noted: proved once, on a relay of its own.
+    async fn armed() -> Self {
+        static PROVED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        PROVED
+            .get_or_init(|| async {
+                let watch = catchup_world::world();
+                set_location_relays_for_test(vec!["ws://127.0.0.1:1".to_owned()])
+                    .expect("the location pool");
+                let relay = ScriptedRelay::start();
+                relay.serve_kept();
+                let _ = RelayManager::new()
+                    .fetch_events(Filter::new().limit(1), &[relay.url().to_owned()], None)
+                    .await;
+                let dialled = RelayUrl::parse(relay.url()).is_ok_and(|own| {
+                    let dials = watch.dials();
+                    dials
+                        .iter()
+                        .any(|dial| RelayUrl::parse(dial).is_ok_and(|dial| dial == own))
+                });
+                assert!(dialled, "premise: the watch notes a dial");
+            })
+            .await;
+        Self
+    }
+}
+
+impl Drop for NoOtherDial {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let only_ours = catchup_world::world().dials().iter().all(|dial| {
+            RelayUrl::parse(dial).is_ok_and(|url| {
+                url.scheme().as_str() == "ws"
+                    && url
+                        .host()
+                        .is_some_and(|host| host.to_string() == "127.0.0.1")
+            })
+        });
+        assert!(only_ours, "a relay no test started was dialled");
+    }
+}
 
 async fn circle_on(size: usize, relays: &[&ScriptedRelay]) -> CircleFixture {
-    LazyLock::force(&DISCOVERY);
     let ways: Vec<&str> = relays.iter().map(|relay| relay.url()).collect();
     setup_circle(size, &ways).await
 }
@@ -147,6 +190,7 @@ async fn settles_unseen(
 /// nothing, and the notice can name who disbanded it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_crash_after_disband_before_projection_still_stops_routing_on_next_open() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(circle_on(2, &[&relay]).await);
     let member = others.remove(0);
@@ -190,9 +234,8 @@ async fn a_crash_after_disband_before_projection_still_stops_routing_on_next_ope
     );
     assert_eq!(core.stop().await, StopOutcome::Drained);
     later(&member, HOUR_MS).await;
-    assert_eq!(
-        (relay.connections(), relay.offers()),
-        (connections, offers),
+    assert!(
+        (relay.connections(), relay.offers()) == (connections, offers),
         "a relay was dialled or sent something for a disbanded circle",
     );
 }
@@ -201,6 +244,7 @@ async fn a_crash_after_disband_before_projection_still_stops_routing_on_next_ope
 /// before and after a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_circle_list_reads_a_disbanded_circle_as_the_single_read_does() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(circle_on(2, &[&relay]).await);
     let mut member = others.remove(0);
@@ -232,6 +276,7 @@ async fn the_circle_list_reads_a_disbanded_circle_as_the_single_read_does() {
 /// person who removed the member — they age out as after a leave.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disband_commit_is_not_presented_as_member_removals() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(circle_on(2, &[&relay]).await);
     let member = others.remove(0);
@@ -270,6 +315,7 @@ async fn disband_commit_is_not_presented_as_member_removals() {
 /// same admin, is sealed for and followed as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inbound_disband_stops_send_and_receive_for_that_circle_only() {
+    let _dials = NoOtherDial::armed().await;
     let (relay, elsewhere) = (ScriptedRelay::start(), ScriptedRelay::start());
     let (admin, mut others, group) = split(circle_on(2, &[&relay]).await);
     let member = others.remove(0);
@@ -291,12 +337,9 @@ async fn inbound_disband_stops_send_and_receive_for_that_circle_only() {
         seals(&member, &other).await,
         "the other circle's sends stopped"
     );
-    assert_eq!(
-        (
-            group_messages(&relay).len(),
-            group_messages(&elsewhere).len()
-        ),
-        (kept, kept_elsewhere + 1),
+    assert!(
+        group_messages(&relay).len() == kept
+            && group_messages(&elsewhere).len() == kept_elsewhere + 1,
         "the location did not reach the other circle's relay alone"
     );
     assert_eq!(state_of(&member, &other), CircleEngineState::Live);
@@ -333,6 +376,7 @@ async fn inbound_disband_stops_send_and_receive_for_that_circle_only() {
 /// layer no longer refuses the event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_fanout_driver_tolerates_rows_deleted_by_disband() {
+    let _dials = NoOtherDial::armed().await;
     let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
     let (admin, others, group) = split(circle_on(3, &[&one, &two]).await);
     two.on_publish(|_| Verdict::HangUp);
@@ -416,7 +460,7 @@ fn mls_store(dir: &std::path::Path) -> SqliteAccountStorage {
 /// next open, and nothing of it is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disbanded_circles_leftovers_are_cleared_at_the_next_open() {
-    LazyLock::force(&DISCOVERY);
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (founder, invitee) = (CircleMember::new(), CircleMember::new());
     let created = founder
@@ -513,5 +557,5 @@ async fn a_disbanded_circles_leftovers_are_cleared_at_the_next_open() {
         records_of(&founder, &group).await.is_empty(),
         "a disbanded circle's location record outlived the open",
     );
-    assert_eq!(relay.offers(), offers, "a leftover was sent");
+    assert!(relay.offers() == offers, "a leftover was sent");
 }
