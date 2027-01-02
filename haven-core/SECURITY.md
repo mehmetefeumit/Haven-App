@@ -984,7 +984,10 @@ it is not sent again (`retire_stale_proposals`); that recalls nothing a relay
 took, the stored proposal stays on the device, and the leave itself goes on. The
 record waits while a commit of this device's is pending, when a relay can still
 be sent it, and for the next advance where the store refused the read or the
-delete. The leave ends on this device
+delete. A second press of Leave made while the proposal for the circle's epoch
+is recorded and no relay can hold that one counts the day from that press,
+whatever a relay took of a proposal for an earlier epoch. The leave ends on this
+device
 when the copy here is marked removed, at once when this device is alone in the
 circle or the circle is over, and otherwise once a day has passed since the
 press (or when a clock set back leaves the press more than a day ahead of it):
