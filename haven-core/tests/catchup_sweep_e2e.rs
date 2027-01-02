@@ -56,7 +56,7 @@ use cgka_traits::app_components::{
     encode_nostr_routing_v1, NostrRoutingV1, NOSTR_ROUTING_COMPONENT_ID,
 };
 use cgka_traits::storage::{GroupStorage as _, MessageStorage as _};
-use haven_core::circle::{CircleConfig, LastKnownLocation};
+use haven_core::circle::{CircleConfig, DriveHold, LastKnownLocation};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::types::{AppComponentData, GroupId, SendIntent};
 use haven_core::nostr::mls::MAX_REFUSED_IDS_PER_GROUP;
@@ -64,7 +64,7 @@ use haven_core::relay::catchup::{
     run_catchup_in_background, run_catchup_in_foreground, run_refused_refetch, CatchupOutcome,
     CATCHUP_MAX_EVENTS_PER_PAGE as PAGE_LIMIT,
 };
-use haven_core::relay::fanout::{EvolutionStatus, ResumeOutcome};
+use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, ResumeOutcome, LEAVE_BOUND_MS};
 use haven_core::relay::live_sync::{group_cursor_stream, CircleSpec, Claim, LiveSyncCore};
 use haven_core::relay::negentropy::NEG_SET_LIMIT;
 use haven_core::relay::retick::RECEIVE_RETICK_HORIZON;
@@ -74,7 +74,7 @@ use haven_core::relay::{RelayError, RelayFetchOutcome, RelayManager};
 use haven_core::test_seams::{FanoutRead, FanoutStanding, SILENT_RESEND_BASE};
 use helpers::drive::{
     epoch, eviction_due_in, finishes, group_messages, make_a_departure_due, ngid, roster,
-    sealed_by, staged, stored_fix,
+    sealed_by, staged, stored_fix, takes_in,
 };
 use helpers::neg_wire::{Dir, NegPolicy, NegWire};
 use helpers::signals::within;
@@ -3550,6 +3550,289 @@ async fn a_leave_recorded_for_a_copy_marked_removed_is_not_sent_again_at_its_own
     );
 
     sends_nothing_once_the_wait_is_over(&relay, &bob).await;
+}
+
+/// A leave is proposed for one epoch. Once its circle has left that epoch no
+/// member there can use it, and the leave is proposed again for the epoch the
+/// circle is at: the earlier one's record makes no further call — a relay
+/// that answers nothing is not shown the leaver's address again for it — and
+/// goes, whether a wake that may send nothing new comes first or the app in
+/// front.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_proposed_for_an_epoch_its_circle_has_left_is_not_sent_again() {
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+
+    // Alice commits again, and Bob takes it on a plane that proposes nothing.
+    let before = epoch(&fx.bob, &fx.group);
+    let next = fx.commit_at(now_secs() - 20).await;
+    let _ = takes_in(&fx.bob, &fx.group, std::slice::from_ref(&next)).await;
+    resolve(&fx.bob, &fx.group).await;
+    assert!(
+        epoch(&fx.bob, &fx.group) == before + 1 && relay.taken().is_empty(),
+        "premise: bob followed alice, and sent nothing inside the relay's wait",
+    );
+
+    // The relay's wait is over: a record still useful would be sent now.
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+    assert!(
+        relay.taken().is_empty(),
+        "a leave for an epoch its circle had left was sent again",
+    );
+
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert!(
+        the_one_handed(&relay).id != leave.id,
+        "the app in front sent the leave of an epoch its circle had left",
+    );
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != leave.id),
+        "the record of a leave for an epoch its circle had left was kept",
+    );
+}
+
+/// A leave proposed again for a later epoch replaces the earlier one: the
+/// newer takes its first send at once, only it is sent from then on, by one
+/// call once the relay's wait is over, and the earlier one's record goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_proposed_again_replaces_the_record_of_the_earlier_one() {
+    let (relay, fx, earlier) = a_leave_recorded_and_unanswered().await;
+
+    // Alice commits again; the sweep in front takes it, and the engine
+    // proposes Bob's leave for the new epoch.
+    let before = epoch(&fx.bob, &fx.group);
+    keeps(&relay, &fx.commit_at(now_secs() - 20).await).await;
+    relay.answers(Answer::HangUp);
+    let _ = in_front(&fx.bob).await;
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "premise: bob followed"
+    );
+    let newer: Vec<Event> = records_of(&fx.bob, &fx.group)
+        .await
+        .into_iter()
+        .map(|record| record.event)
+        .filter(|event| event.id != earlier.id)
+        .collect();
+    assert!(
+        newer.len() == 1 && relay.taken() == newer,
+        "the leave was not recorded again once, or its first send was not the only call",
+    );
+
+    // The relay's wait is over: one call, and it carries the newer leave.
+    relay.answers(Answer::Accepted);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = in_front(&fx.bob).await;
+    assert!(
+        relay.taken() == newer,
+        "the relay was not sent the newer leave, once, when its wait was over",
+    );
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = in_front(&fx.bob).await;
+    assert!(
+        relay.taken().is_empty(),
+        "a relay that holds the newer leave was called again",
+    );
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != earlier.id),
+        "a replaced leave's record was kept",
+    );
+}
+
+/// Alice commits again on top of the leave Bob recorded, and Bob takes it in
+/// on a plane that proposes nothing.
+async fn the_circle_moves_on(fx: &TwoMemberCircle) {
+    let before = epoch(&fx.bob, &fx.group);
+    let next = fx.commit_at(now_secs() - 20).await;
+    let _ = takes_in(&fx.bob, &fx.group, std::slice::from_ref(&next)).await;
+    resolve(&fx.bob, &fx.group).await;
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        before + 1,
+        "premise: bob followed alice"
+    );
+}
+
+/// A relay that took the leave changes nothing for the one that did not: once
+/// the circle has left the epoch it was proposed for, the other relay is not
+/// sent it — not by a wake that may send again what a relay answered before,
+/// nor by the app in front, which sends the leave for the circle's epoch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_one_relay_took_is_not_sent_to_the_other_once_its_circle_has_moved_on() {
+    let (takes, silent) = (Relay::start().await, Relay::start().await);
+    takes.behind.serve_kept();
+    let fx = build_two_member_circle(vec![takes.url().to_owned(), silent.url().to_owned()]).await;
+    let _superseded = bob_leaves(&fx).await;
+    keeps(&takes, &fx.commit_at(now_secs() - 30).await).await;
+    for relay in [&takes, &silent] {
+        relay.answers(Answer::HangUp);
+    }
+    let _ = in_front(&fx.bob).await;
+    let leave = the_one_handed(&takes);
+    assert!(
+        the_one_handed(&silent) == leave,
+        "premise: neither answered"
+    );
+    // Shut for this pass, so nothing of it is still under way to that relay.
+    takes.answers(Answer::Accepted);
+    silent.answers(Answer::Unreachable);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = in_front(&fx.bob).await;
+    assert!(
+        takes.taken() == [leave.clone()]
+            && matches!(
+                &records_of(&fx.bob, &fx.group).await[..],
+                [record] if record.event == leave
+                    && record.relays.len() == 2
+                    && record.relays.iter().all(|(at, took)| *took == (at == takes.url()))
+            ),
+        "premise: one relay took the leave, and the other is still owed it",
+    );
+    silent.answers(Answer::HangUp);
+
+    the_circle_moves_on(&fx).await;
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+    assert!(
+        takes.taken().is_empty() && silent.taken().is_empty(),
+        "a wake that may send nothing new sent a leave for an epoch its circle had left",
+    );
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != leave.id),
+        "the record of a leave for an epoch its circle had left was kept",
+    );
+
+    silent.answers(Answer::Accepted);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    let sent: Vec<Event> = [takes.taken(), silent.taken()].concat();
+    let newer = sent.first().expect("the leave was not proposed again");
+    assert!(
+        sent.iter().all(|event| event == newer) && newer.id != leave.id,
+        "the app in front sent the leave of an epoch its circle had left",
+    );
+    assert!(
+        is_bobs_leave(&fx, newer).await,
+        "what was sent is not the leave at the circle's epoch",
+    );
+}
+
+/// Where Bob's leave stands, asked as the app in front asks it at `now_ms`.
+async fn leave_status(fx: &TwoMemberCircle, now_ms: u64) -> LeaveStatus {
+    fx.bob
+        .circle
+        .resume_leave_driven(&fx.group, now_ms, DriveHold::Foreground)
+        .await
+        .expect("the leave is carried on")
+        .status
+}
+
+/// When the user pressed Leave, as the circle's row keeps it.
+fn pressed_at_ms(fx: &TwoMemberCircle) -> u64 {
+    let secs = fx
+        .bob
+        .circle
+        .leave_intent_at(&fx.group)
+        .expect("the row is read")
+        .expect("the leave stands");
+    u64::try_from(secs).expect("a date after 1970") * 1_000
+}
+
+/// The user's leave goes on when the record of its earlier proposal goes, and
+/// ends as any leave does: pending until a relay takes the proposal for the
+/// circle's epoch, proposed from then, and over when a member who stayed
+/// commits it. The instant of the press stands throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_proposed_again_for_a_later_epoch_ends_when_a_member_commits_it() {
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+    let pressed = pressed_at_ms(&fx);
+    assert_eq!(leave_status(&fx, pressed).await, LeaveStatus::Pending);
+    the_circle_moves_on(&fx).await;
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+
+    // No relay has taken the leave for this epoch yet.
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert_eq!(leave_status(&fx, pressed).await, LeaveStatus::Pending);
+    let newer = the_one_handed(&relay);
+    assert!(newer.id != leave.id, "the earlier leave was sent");
+    relay.answers(Answer::Accepted);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert!(the_one_handed(&relay) == newer, "the leave was made again");
+    assert_eq!(leave_status(&fx, pressed).await, LeaveStatus::Proposed);
+    assert_eq!(pressed_at_ms(&fx), pressed, "the press was moved");
+
+    make_a_departure_due(&fx.alice, &fx.group, &newer).await;
+    let _ = drives(&fx.alice).await;
+    let eviction = the_one_handed(&relay);
+    let _ = fx
+        .bob
+        .circle
+        .ingest_for_test(&eviction)
+        .await
+        .expect("bob takes the eviction");
+    resolve(&fx.bob, &fx.group).await;
+    let _ = drives(&fx.bob).await;
+    assert!(
+        fx.bob
+            .circle
+            .get_circle(&fx.group)
+            .expect("the circle store is read")
+            .is_none(),
+        "the leave a member committed did not end",
+    );
+    assert!(!roster(&fx.alice, &fx.group).contains(&fx.bob.pubkey_hex()));
+}
+
+/// The day a leave is bounded to counts from the press, whatever became of
+/// its records: a leave whose earlier record went is neither ended before it
+/// nor held past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leave_whose_earlier_record_went_still_ends_a_day_after_the_press() {
+    let (relay, fx, leave) = a_leave_recorded_and_unanswered().await;
+    let bound = pressed_at_ms(&fx) + LEAVE_BOUND_MS;
+    the_circle_moves_on(&fx).await;
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert!(!finishes(&fx.bob).await.errored);
+    assert!(
+        records_of(&fx.bob, &fx.group)
+            .await
+            .iter()
+            .all(|record| record.event.id != leave.id),
+        "premise: the earlier leave's record went",
+    );
+
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    let _ = drives(&fx.bob).await;
+    assert_eq!(
+        leave_status(&fx, bound - 1_000).await,
+        LeaveStatus::Pending,
+        "the leave ended before its day was over",
+    );
+    let newer = the_one_handed(&relay);
+    fx.bob.clocks.advance(PAST_THE_WAIT);
+    assert_eq!(
+        leave_status(&fx, bound).await,
+        LeaveStatus::Completed,
+        "the leave was held past its day",
+    );
+    assert!(
+        the_one_handed(&relay) == newer && newer.id != leave.id,
+        "the leave ended without its last try, or with the earlier proposal",
+    );
 }
 
 /// One schedule per relay, whatever is waiting on it. A commit of one

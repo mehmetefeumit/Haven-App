@@ -40,7 +40,7 @@ use cgka_traits::storage::{
     OutboundIntentStorage, StorageError, StorageResult,
 };
 use cgka_traits::welcome::PendingWelcome;
-use cgka_traits::{FanoutMlsState, Timestamp, TransportDelivery};
+use cgka_traits::{FanoutMlsState, OutboundFanout, Timestamp, TransportDelivery};
 use marmot_session::{
     AccountDeviceRuntime, AccountError, AccountResult, CreateGroupEffects, ForeignSlotOutcome,
     ForeignSlotPublication, KeyPackageRequirements, MaintenanceDue, MaintenanceTiming,
@@ -1422,6 +1422,7 @@ impl Receive<'_> {
         if owed_removal(&*self.rt, &self.host.store, group).map_or(true, |owed| owed.is_some()) {
             return Err(NotMade::RemovalUnsent);
         }
+        self.retire_stale_proposals(group);
         self.in_flight = true;
         let advanced = Box::pin(
             self.rt
@@ -1434,6 +1435,53 @@ impl Receive<'_> {
         .await;
         self.in_flight = false;
         Ok(advanced)
+    }
+
+    /// Deletes the record of each proposal of this device's made for an epoch
+    /// `group` has left, so that it is not sent again. Nothing of a proposal
+    /// is applied or confirmed on an acknowledgement, and the user's leave
+    /// does not rest on the record: MDK keeps the request, and proposes it at
+    /// the circle's own epoch once no record of an earlier one holds that
+    /// back (tracker T-STALE-LEAVE).
+    ///
+    /// Only at a settled epoch: while a commit of this device's is pending, the
+    /// stored circle may already read the epoch it would bring.
+    fn retire_stale_proposals(&self, group: &GroupId) {
+        if !matches!(self.rt.epoch_state(group), Some(EpochState::Stable { .. })) {
+            return;
+        }
+        let store = &self.host.store;
+        let retire = |row: &OutboundFanout, live: EpochId| -> StorageResult<()> {
+            if row.mls_state() != FanoutMlsState::NotApplicable
+                || row.application_message().is_some()
+            {
+                return Ok(());
+            }
+            match self.host.stored_proposal(row.message_id())? {
+                Some((of, made_for)) if of == *group && made_for < live => {}
+                _ => return Ok(()),
+            }
+            // The intent first: left without its record, MDK would prepare it
+            // a second time.
+            if let Some(intent) = row.queued_intent_id() {
+                match store.delete_queued_outbound_intent(intent) {
+                    Ok(()) | Err(StorageError::NotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            store.delete_outbound_fanout(row.message_id())
+        };
+        let kept = store.get_group(group).and_then(|record| {
+            let rows = store.list_outbound_fanouts_for_group(group)?;
+            // One that fails keeps no other.
+            Ok(rows
+                .iter()
+                .filter(|row| retire(row, record.epoch).is_err())
+                .count())
+        });
+        if !matches!(kept, Ok(0)) {
+            log::warn!("[Host] a proposal's record could not be read or deleted");
+        }
     }
 
     /// Drains what the runtime holds for delivery, resuming no fanout.
@@ -2070,8 +2118,11 @@ pub mod tests {
     use cgka_traits::group::ProtocolProfile;
     use cgka_traits::ingest::IngestOutcome;
     use cgka_traits::maintenance::{MaintenanceObligation, MaintenancePhase, MaintenanceTrigger};
-    use cgka_traits::storage::MaintenanceStorage;
-    use cgka_traits::storage::{OwnCommitBaseline, OwnCommitIntent, QueuedOutboundIntent};
+    use cgka_traits::message::MessageState;
+    use cgka_traits::storage::{
+        LeaveRequestStorage, MaintenanceStorage, MessageStorage, OwnCommitBaseline,
+        OwnCommitIntent, QueuedOutboundIntent,
+    };
     use cgka_traits::transport::{TransportEnvelope, TransportMessage};
     use cgka_traits::types::MemberId;
     use cgka_traits::{
@@ -5834,6 +5885,305 @@ pub mod tests {
             .unwrap_or_else(|_| panic!("the queue is read"))
             .iter()
             .any(|queued| matches!(queued.intent, SendIntent::UpdateGroupData { .. }))
+    }
+
+    /// Bob's circle with the leave he asked for recorded at its epoch and sent
+    /// to a relay that hung up: Bob, the relay, the circle and the record.
+    async fn a_recorded_leave() -> (Party, ScriptedRelay, GroupId, OutboundFanout) {
+        let (bob, relay, group) = a_circle_bob_joined(&Party::open(), Moved::new().clocks()).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        let mut drive = bob.host.drive().await.expect("a hold");
+        let asked = drive
+            .send(SendIntent::Leave {
+                group_id: group.clone(),
+            })
+            .await;
+        drop(drive);
+        assert!(matches!(asked, Ok(Ok(_))), "premise: the leave is asked");
+        let [row] = <[OutboundFanout; 1]>::try_from(records(&bob, &group))
+            .unwrap_or_else(|_| panic!("premise: one record"));
+        (bob, relay, group, row)
+    }
+
+    fn records(party: &Party, group: &GroupId) -> Vec<OutboundFanout> {
+        party
+            .host
+            .store()
+            .list_outbound_fanouts_for_group(group)
+            .unwrap_or_else(|_| panic!("the records are read"))
+    }
+
+    /// The record of a proposal goes only once its circle has left the epoch
+    /// it was made for, whatever state convergence left the stored proposal
+    /// in; at that epoch, or an earlier one, it stands. The stored proposal
+    /// and MDK's leave request are not touched. The states and the epochs are
+    /// written into the store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_proposal_of_an_epoch_its_circle_has_left_loses_its_record() {
+        let (bob, _relay, group, row) = a_recorded_leave().await;
+        let store = bob.host.store();
+        let sent = store
+            .get_message(row.message_id())
+            .unwrap_or_else(|_| panic!("the proposal is stored"));
+        let request = store.leave_request(&group).ok().flatten();
+        assert!(request.is_some(), "premise: the leave is asked of MDK");
+        let now = sent.epoch.0;
+        let cases = [
+            (MessageState::Sent, now - 1, true),
+            (MessageState::Created, now - 1, true),
+            (MessageState::Processed, now - 1, true),
+            (MessageState::Failed, now - 1, true),
+            (MessageState::Retryable, now - 1, true),
+            (MessageState::ConvergenceDeferred, now - 1, true),
+            (MessageState::EpochInvalidated, now - 1, true),
+            (MessageState::Sent, now, false),
+            (MessageState::EpochInvalidated, now, false),
+            (MessageState::Sent, now + 1, false),
+        ];
+        for (state, made_for, goes) in cases {
+            let rx = bob
+                .host
+                .receive(DriveMode::FinishOnly)
+                .await
+                .expect("a hold");
+            let mut stored = sent.clone();
+            (stored.state, stored.epoch) = (state, EpochId(made_for));
+            store
+                .put_message(&stored)
+                .and_then(|()| store.put_outbound_fanout(&row))
+                .unwrap_or_else(|_| panic!("written"));
+
+            rx.retire_stale_proposals(&group);
+
+            assert_eq!(
+                records(&bob, &group).is_empty(),
+                goes,
+                "{state:?}: goes {goes}"
+            );
+            assert!(
+                store.get_message(row.message_id()).ok() == Some(stored)
+                    && store.leave_request(&group).ok().flatten() == request,
+                "{state:?}: more than the record went"
+            );
+            drop(rx);
+        }
+
+        // One stored for another circle says nothing of this one.
+        let other = found_at(&bob, [1; 32], &[&ScriptedRelay::start()], vec![]).await;
+        let mut elsewhere = sent.clone();
+        (elsewhere.group_id, elsewhere.epoch) = (other, EpochId(now - 1));
+        let rx = bob
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        store
+            .put_message(&elsewhere)
+            .unwrap_or_else(|_| panic!("written"));
+        rx.retire_stale_proposals(&group);
+        drop(rx);
+        assert!(records(&bob, &group) == [row], "another circle's");
+    }
+
+    /// Nothing is retired while a commit of this device's is pending: the
+    /// stored circle already reads the epoch an eviction would bring, and the
+    /// eviction may yet be undone. The proposal standing beside it is the
+    /// departing member's, given a record as one of this device's would have.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_commit_keeps_every_record_of_its_circle() {
+        let (alice, relay, group) = an_owed_eviction(Arc::new(HandUptime::default())).await;
+        relay.on_publish(|_| Verdict::HangUp);
+        // An advance MDK's own time budget ends leaves it to the next.
+        for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+            let _ = advances(&alice, &group, DriveMode::Full).await;
+            if !records(&alice, &group).is_empty() {
+                break;
+            }
+        }
+        let [eviction] = <[OutboundFanout; 1]>::try_from(records(&alice, &group))
+            .unwrap_or_else(|_| panic!("premise: the eviction's record"));
+        let store = alice.host.store();
+        let proposal = store
+            .list_messages(&group, EpochId(0))
+            .unwrap_or_else(|_| panic!("the messages are read"))
+            .into_iter()
+            .map(|stored| stored.id)
+            .find(|id| matches!(alice.host.stored_proposal(id), Ok(Some(_))))
+            .expect("premise: the member's proposal is stored");
+        let made_for = alice
+            .host
+            .stored_proposal(&proposal)
+            .ok()
+            .flatten()
+            .map(|(_, epoch)| epoch);
+        assert!(
+            !is_stable(&alice, &group).await
+                && store.get_group(&group).ok().map(|circle| circle.epoch) > made_for,
+            "premise: pending, the stored circle already past the proposal"
+        );
+        let mut request = eviction.request().clone();
+        request.message.id = proposal;
+        let beside = OutboundFanout::stage(request, None, Some(group.clone()), 1)
+            .unwrap_or_else(|_| panic!("a record is staged"));
+        store
+            .put_outbound_fanout(&beside)
+            .unwrap_or_else(|_| panic!("written"));
+
+        let rx = alice
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        rx.retire_stale_proposals(&group);
+        assert!(
+            records(&alice, &group) == [eviction, beside],
+            "a record went while a commit was pending"
+        );
+        drop(rx);
+    }
+
+    /// A commit's record is never retired for its epoch: one a relay took,
+    /// whose circle has left the epoch it was made at, stands through a later
+    /// advance while another relay is still owed it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_commits_record_stands_for_the_relay_still_owed_it() {
+        let alice = Party::open();
+        let (takes, hangs) = (ScriptedRelay::start(), ScriptedRelay::start());
+        let group = found(&alice, &[&takes, &hangs], vec![]).await;
+        hangs.on_publish(|_| Verdict::HangUp);
+        let mut drive = alice.host.drive().await.expect("a hold");
+        let made = drive
+            .send(SendIntent::SelfUpdate {
+                group_id: group.clone(),
+            })
+            .await;
+        drop(drive);
+        assert!(matches!(made, Ok(Ok(_))), "premise: a commit is made");
+        let store = alice.host.store();
+        let [commit] = <[OutboundFanout; 1]>::try_from(records(&alice, &group))
+            .unwrap_or_else(|_| panic!("premise: its record"));
+        assert!(
+            commit.mls_state() == FanoutMlsState::Confirmed
+                && is_stable(&alice, &group).await
+                && store
+                    .get_message(commit.message_id())
+                    .ok()
+                    .map(|sent| sent.epoch)
+                    < store.get_group(&group).ok().map(|circle| circle.epoch),
+            "premise: confirmed, and the circle past the epoch it was made at"
+        );
+
+        let _ = advances(&alice, &group, DriveMode::FinishOnly).await;
+
+        assert!(
+            records(&alice, &group)
+                .iter()
+                .any(|row| row.message_id() == commit.message_id()),
+            "a relay still owed the commit is owed it no longer"
+        );
+    }
+
+    /// A read or a delete the store refuses keeps the record, says so in one
+    /// line that names nothing, and the next advance retires it. The queued
+    /// leave it was made from goes first: a record that could not follow is
+    /// retired alone, and one whose queued leave could not go keeps naming it.
+    #[tokio::test]
+    async fn a_record_that_could_not_be_retired_is_kept_and_said_without_naming_it() {
+        use crate::nostr::mls::storage::{
+            set_group_read_fault_for_test, set_message_read_fault_for_test,
+        };
+
+        let (bob, relay, group, mut row) = a_recorded_leave().await;
+        let (db, key) = (
+            bob.db_path(),
+            StorageConfig::test_sqlcipher_key().expect("the test key"),
+        );
+        let store = bob.host.store();
+        let rx = bob
+            .host
+            .receive(DriveMode::FinishOnly)
+            .await
+            .expect("a hold");
+        let intent = MessageId::new(unique_id().to_vec());
+        let mut sent = store
+            .get_message(row.message_id())
+            .unwrap_or_else(|_| panic!("the proposal is stored"));
+        sent.epoch = EpochId(sent.epoch.0 - 1);
+        row.set_queued_intent(intent.clone())
+            .unwrap_or_else(|_| panic!("the record names it"));
+        store
+            .delete_outbound_fanout(row.message_id())
+            .and_then(|()| store.put_outbound_fanout(&row))
+            .and_then(|()| store.put_message(&sent))
+            .and_then(|()| {
+                store.put_queued_outbound_intent(&QueuedOutboundIntent {
+                    id: intent.clone(),
+                    group_id: group.clone(),
+                    intent: SendIntent::Leave {
+                        group_id: group.clone(),
+                    },
+                    created_at_ms: 1,
+                    reissue_attempts: 0,
+                })
+            })
+            .unwrap_or_else(|_| panic!("written"));
+
+        let fault = |on: bool, case: &str| {
+            match case {
+                "circle read" => set_group_read_fault_for_test(&db, &key, on),
+                "record read" => set_fanout_read_fault_for_test(&db, &key, on),
+                "message read" => set_message_read_fault_for_test(&db, &key, on),
+                "queue delete" => {
+                    set_engine_write_fault_for_test(&db, &key, EngineWrite::QueuedIntentDelete, on)
+                }
+                _ => set_engine_write_fault_for_test(&db, &key, EngineWrite::FanoutDelete, on),
+            }
+            .expect("the fault is set or cleared");
+        };
+        let port = relay.url().rsplit(':').next().expect("a port").to_owned();
+        let mut named = vec![
+            bob.hex(),
+            relay.url().to_owned(),
+            "127.0.0.1".to_owned(),
+            format!(":{port}"),
+        ];
+        for id in [
+            group.as_slice(),
+            row.message_id().as_slice(),
+            intent.as_slice(),
+        ] {
+            named.extend([hex::encode(id), hex::encode(&id[..4])]);
+        }
+        for (case, queued) in [
+            ("circle read", 1),
+            ("record read", 1),
+            ("message read", 1),
+            ("queue delete", 1),
+            ("record delete", 0),
+        ] {
+            let lines = crate::test_log::capture_log_lines(async {
+                fault(true, case);
+                rx.retire_stale_proposals(&group);
+                fault(false, case);
+            })
+            .await;
+            assert!(records(&bob, &group) == [row.clone()], "{case}: it went");
+            assert_eq!(queue(&bob, &group).len(), queued, "{case}: the queue");
+            assert!(
+                lines == ["[Host] a proposal's record could not be read or deleted"],
+                "{case}: not the one line"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| named.iter().any(|name| line.contains(name.as_str()))),
+                "{case}: a line names something of the circle"
+            );
+        }
+
+        rx.retire_stale_proposals(&group);
+        assert!(records(&bob, &group).is_empty(), "kept for good");
+        drop(rx);
     }
 
     /// K1.6: a change queued behind input not yet taken in is MDK's after

@@ -83,8 +83,9 @@ pub enum DriveMode {
     /// system may end at any moment — a background burst, a session nobody
     /// has claimed the foreground for.
     ///
-    /// A location is sent. A commit or a proposal a relay has been sent before
-    /// is sent again, the same bytes. A commit the ENGINE made and never sent
+    /// A location is sent. A commit a relay has been sent before, or a
+    /// proposal one was while its circle is at the epoch it was made for, is
+    /// sent again, the same bytes. A commit the ENGINE made and never sent
     /// is undone before any relay is asked, and the engine makes it again at a
     /// later advance. A change the user asked for, a proposal or a Welcome
     /// never sent waits, unsent, for a [`Full`](Self::Full) hold, and so does
