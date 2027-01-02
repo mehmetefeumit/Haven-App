@@ -9,13 +9,21 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod catchup_world;
 mod helpers;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cgka_traits::app_components::{
+    encode_nostr_routing_v1, AppComponentData, NostrRoutingV1,
+    GROUP_MESSAGE_RETENTION_COMPONENT_ID, NOSTR_ROUTING_COMPONENT_ID,
+};
+use cgka_traits::engine::CreateGroupRequest;
+use haven_core::circle::{
+    set_location_relays_for_test, DriveHold, MemberKeyPackage, RepairOutcome, SkipReason,
+};
 use haven_core::circle::{CircleEngineState, CircleError, DirectoryReconcile, DirectoryTier};
-use haven_core::circle::{DriveHold, MemberKeyPackage, RepairOutcome, SkipReason};
 use haven_core::location::LocationMessage;
 use haven_core::nostr::mls::owns_event;
 use haven_core::nostr::mls::storage::{
@@ -27,9 +35,11 @@ use haven_core::nostr::mls::types::GroupId;
 use haven_core::relay::fanout::{EvolutionStatus, LeaveStatus, LocationSeal, LEAVE_BOUND_MS};
 use haven_core::relay::runtime_transport::DriveMode;
 use haven_core::relay::scripted_relay::{ScriptedRelay, Verdict};
+use haven_core::relay::RelayManager;
 use nostr::nips::nip59::{extract_rumor, GiftWrapBuilder};
 use nostr::prelude::{
-    Event, EventBuilder, EventId, FinalizeEvent as _, FinalizeUnsignedEvent as _, Keys,
+    Event, EventBuilder, EventId, Filter, FinalizeEvent as _, FinalizeUnsignedEvent as _, Keys,
+    RelayUrl,
 };
 
 use helpers::drive::{
@@ -38,7 +48,57 @@ use helpers::drive::{
 };
 use helpers::removals::store;
 use helpers::stranded::{co_admin, mls_db, split};
-use helpers::{found_circle, invitable, joins, setup_circle, CircleMember};
+use helpers::{found_circle, invitable, joins, setup_circle, CircleFixture, CircleMember};
+
+/// Asserts, when dropped, that this binary has dialled nothing but plaintext
+/// relays on `127.0.0.1`: each is one a test started, or the refusing inbox of
+/// [`invitable`](helpers::invitable).
+struct NoOtherDial;
+
+impl NoOtherDial {
+    /// From here on every relay list this crate falls back to is a loopback
+    /// one, and every dial is noted: proved once, on a relay of its own.
+    async fn armed() -> Self {
+        static PROVED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        PROVED
+            .get_or_init(|| async {
+                let watch = catchup_world::world();
+                set_location_relays_for_test(vec!["ws://127.0.0.1:1".to_owned()])
+                    .expect("the location pool");
+                let relay = ScriptedRelay::start();
+                relay.serve_kept();
+                let _ = RelayManager::new()
+                    .fetch_events(Filter::new().limit(1), &[relay.url().to_owned()], None)
+                    .await;
+                let dialled = RelayUrl::parse(relay.url()).is_ok_and(|own| {
+                    let dials = watch.dials();
+                    dials
+                        .iter()
+                        .any(|dial| RelayUrl::parse(dial).is_ok_and(|dial| dial == own))
+                });
+                assert!(dialled, "premise: the watch notes a dial");
+            })
+            .await;
+        Self
+    }
+}
+
+impl Drop for NoOtherDial {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let only_ours = catchup_world::world().dials().iter().all(|dial| {
+            RelayUrl::parse(dial).is_ok_and(|url| {
+                url.scheme().as_str() == "ws"
+                    && url
+                        .host()
+                        .is_some_and(|host| host.to_string() == "127.0.0.1")
+            })
+        });
+        assert!(only_ours, "a relay no test started was dialled");
+    }
+}
 
 /// Whether the engine of `member` still holds anything of `group`.
 fn holds(member: &CircleMember, group: &GroupId) -> bool {
@@ -235,6 +295,7 @@ async fn leave_carried_on(member: &CircleMember, group: &GroupId, now_ms: u64) -
 /// keeps no `OpenMLS` state of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_left_circle_leaves_no_mls_state_behind() {
+    let _dials = NoOtherDial::armed().await;
     // A leave nobody commits, ended at its bound.
     let relay = ScriptedRelay::start();
     let (_admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
@@ -293,6 +354,7 @@ async fn a_left_circle_leaves_no_mls_state_behind() {
 /// nothing is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaving_an_unrecoverable_circle_ends_at_once_and_sends_nothing() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let leavers = [admin.halted(&group), others.remove(0).halted(&group)];
@@ -329,6 +391,7 @@ async fn leaving_an_unrecoverable_circle_ends_at_once_and_sends_nothing() {
 /// written before the forget can no longer join it (MDK's reset cutoff).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forget_group_local_after_applied_leave_leaves_no_outstanding_fanout() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -365,6 +428,7 @@ async fn forget_group_local_after_applied_leave_leaves_no_outstanding_fanout() {
 /// group from being forgotten, so accepting it joins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reinvite_written_before_the_removal_was_seen_still_joins() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -401,6 +465,7 @@ async fn a_reinvite_written_before_the_removal_was_seen_still_joins() {
 /// `LeaveRequest`, so only the forget at the leave's end clears it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejoin_after_a_completed_leave_carries_no_stale_leave_request() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -445,9 +510,8 @@ async fn a_rejoin_after_a_completed_leave_carries_no_stale_leave_request() {
     member.clocks.pass_the_window();
     let drove = member.circle.drive_foreground(HOUR_MS).await;
     assert!(drove.is_ok(), "the foreground drives");
-    assert_eq!(
-        epoch(&member, &group),
-        epoch(&admin, &group),
+    assert!(
+        epoch(&member, &group) == epoch(&admin, &group),
         "premise: the commit is applied",
     );
     assert!(!leave_asked(&member, &group).await);
@@ -464,6 +528,7 @@ async fn a_rejoin_after_a_completed_leave_carries_no_stale_leave_request() {
 /// the next attempt finds no group to forget and ends the leave.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kill_between_the_forget_and_the_row_delete_completes_the_leave_at_the_next_resume() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (_admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -482,18 +547,39 @@ async fn a_kill_between_the_forget_and_the_row_delete_completes_the_leave_at_the
     assert!(member.circle.get_circle(&group).expect("read").is_none());
 }
 
-/// A circle `founder` is alone in, whose row was never saved: what a create
-/// that died leaves.
+/// A circle `founder`'s engine founds on `relay`, alone in it, of which Haven
+/// has no row: what a create that died before it saved one leaves. None of
+/// Haven's own steps run, the sweep of a new session among them.
 async fn a_rowless_group(founder: &CircleMember, relay: &ScriptedRelay) -> GroupId {
-    let group = found_circle(founder, &[], &[relay.url()]).await;
-    for table in ["circle_memberships", "circles"] {
-        store(founder)
-            .execute(
-                &format!("DELETE FROM {table} WHERE mls_group_id = ?1"),
-                [group.as_slice()],
-            )
-            .expect("the row goes");
-    }
+    let routing = NostrRoutingV1::new(
+        Keys::generate().public_key().to_bytes(),
+        vec![relay.url().to_owned()],
+    )
+    .expect("a routing component");
+    let (group, _unread) = founder
+        .host()
+        .drive()
+        .await
+        .expect("a hold")
+        .create_group(CreateGroupRequest {
+            name: "Rowless".to_owned(),
+            description: String::new(),
+            members: Vec::new(),
+            required_features: Vec::new(),
+            app_components: vec![
+                AppComponentData {
+                    component_id: NOSTR_ROUTING_COMPONENT_ID,
+                    data: encode_nostr_routing_v1(&routing).expect("the component encodes"),
+                },
+                AppComponentData {
+                    component_id: GROUP_MESSAGE_RETENTION_COMPONENT_ID,
+                    data: 228_u64.to_be_bytes().to_vec(),
+                },
+            ],
+            initial_admins: Vec::new(),
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the group is founded"));
     assert!(
         !listed(founder, &group) && holds(founder, &group),
         "premise: a group no row names",
@@ -507,6 +593,7 @@ async fn a_rowless_group(founder: &CircleMember, relay: &ScriptedRelay) -> Group
 /// the open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orphaned_group_is_forgotten_at_the_next_open() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let founder = CircleMember::new();
     let orphan = a_rowless_group(&founder, &relay).await;
@@ -529,14 +616,18 @@ async fn an_orphaned_group_is_forgotten_at_the_next_open() {
         .execute_batch("ALTER TABLE circles_unread RENAME TO circles;")
         .expect("the circles table is back");
 
+    // Made before this session's sweep, which reads only what it opened with.
     let founder = founder.reopen();
+    let made_after_open = a_rowless_group(&founder, &relay).await;
+    assert!(
+        holds(&founder, &orphan),
+        "premise: the sweep has not run yet"
+    );
     founder.circle.recover_owed_outputs().await;
     assert!(
         !holds(&founder, &orphan),
         "a group no circle names outlived the next open",
     );
-    let made_after_open = a_rowless_group(&founder, &relay).await;
-    founder.circle.recover_owed_outputs().await;
     assert!(
         holds(&founder, &made_after_open),
         "a group made after the open was swept",
@@ -548,6 +639,7 @@ async fn an_orphaned_group_is_forgotten_at_the_next_open() {
 /// the circle once its row can be written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owed_consented_join_is_never_swept() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, _, group) = split(setup_circle(1, &[relay.url()]).await);
     let member = CircleMember::new();
@@ -592,6 +684,14 @@ async fn an_owed_consented_join_is_never_swept() {
     );
 }
 
+/// [`co_admin`] in a circle on `one` and `two`. Only `one` answers, here and
+/// until the caller says otherwise: a change is confirmed on the first
+/// acknowledgement, and the relay that did not give it may hold nothing.
+async fn co_admin_on(fx: &CircleFixture, one: &ScriptedRelay, two: &ScriptedRelay) {
+    two.on_publish(|_| Verdict::HangUp);
+    co_admin(fx, one).await;
+}
+
 /// `admin` commits a removal of `target` that `one` acknowledges and `two`
 /// never answers for: it is applied, and its record still owes `two`. The
 /// commit is handed back.
@@ -619,10 +719,11 @@ async fn a_removal_owing_a_relay(
 /// brings it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_fanout_rows_of_a_group_this_device_was_removed_from_are_deleted() {
+    let _dials = NoOtherDial::armed().await;
     for (removes, restart) in [(false, false), (true, false), (true, true)] {
         let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
         let fx = setup_circle(3, &[one.url(), two.url()]).await;
-        co_admin(&fx, &one).await;
+        co_admin_on(&fx, &one, &two).await;
         let (admin, mut others, group) = split(fx);
         let target = others.remove(1);
         let co = others.remove(0);
@@ -698,6 +799,7 @@ async fn the_fanout_rows_of_a_group_this_device_was_removed_from_are_deleted() {
 /// active when the user consents to the Welcome that replaces it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejoin_deletes_the_groups_fanout_rows() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -726,7 +828,7 @@ async fn a_rejoin_deletes_the_groups_fanout_rows() {
     // one relay is still owed, joined again on the user's press.
     let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
     let fx = setup_circle(3, &[one.url(), two.url()]).await;
-    co_admin(&fx, &one).await;
+    co_admin_on(&fx, &one, &two).await;
     let (admin, mut others, group) = split(fx);
     let target = others.remove(1);
     let member = others.remove(0);
@@ -801,6 +903,7 @@ fn invitations(member: &CircleMember) -> usize {
 /// restart between the offer and the press too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replacement_welcome_requires_explicit_consent() {
+    let _dials = NoOtherDial::armed().await;
     for restart in [false, true] {
         let relay = ScriptedRelay::start();
         let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
@@ -836,9 +939,8 @@ async fn replacement_welcome_requires_explicit_consent() {
             ),
             "a token of another branch was taken as consent (restart: {restart})",
         );
-        assert_eq!(
-            epoch(&member, &group),
-            epoch_before,
+        assert!(
+            epoch(&member, &group) == epoch_before,
             "a refused consent changed the copy",
         );
         let joined = member
@@ -847,9 +949,8 @@ async fn replacement_welcome_requires_explicit_consent() {
             .await
             .expect("the consent joins");
         assert!(joined.circle.mls_group_id == group, "another circle joined");
-        assert_eq!(
-            epoch(&member, &group),
-            epoch(&admin, &group),
+        assert!(
+            epoch(&member, &group) == epoch(&admin, &group),
             "the consent did not put the member on the inviter's branch (restart: {restart})",
         );
         let from_admin = sealed_by(&admin, &group, 61.0).await;
@@ -865,6 +966,7 @@ async fn replacement_welcome_requires_explicit_consent() {
 /// nor the invitation comes back, and the Welcome joins nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declined_rejoin_is_never_offered_again() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -892,6 +994,7 @@ async fn a_declined_rejoin_is_never_offered_again() {
 /// still stands, and can still be shown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_decline_after_a_cancelled_rejoin_leaves_no_offer_and_spares_a_sibling() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -962,6 +1065,7 @@ fn holds_unread(member: &CircleMember, group: &GroupId) -> bool {
 /// restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pager_hold_from_before_a_rejoin_does_not_hold_the_rejoined_circle() {
+    let _dials = NoOtherDial::armed().await;
     // A Welcome accepted over the removed copy.
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
@@ -1016,6 +1120,7 @@ async fn a_pager_hold_from_before_a_rejoin_does_not_hold_the_rejoined_circle() {
 /// it is held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hold_the_rejoined_copy_takes_survives_the_late_join_announcement() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -1060,6 +1165,7 @@ fn engine_state(member: &CircleMember, group: &GroupId) -> CircleEngineState {
 /// call it terminal, and its roster is stamped again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejoined_unrecoverable_circle_reads_live_again_in_the_same_session() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0).halted(&group);
@@ -1119,6 +1225,7 @@ async fn a_rejoined_unrecoverable_circle_reads_live_again_in_the_same_session() 
 /// the leave's request into the new branch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejoin_offer_for_a_circle_being_left_is_declined() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -1196,6 +1303,7 @@ async fn accepted(
 /// joins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn welcomer_mismatch_forgets_group() {
+    let _dials = NoOtherDial::armed().await;
     for seen in [Seen::Accept, Seen::AcceptedAgain, Seen::Restart] {
         for honest in [false, true] {
             let relay = ScriptedRelay::start();
@@ -1259,6 +1367,7 @@ async fn welcomer_mismatch_forgets_group() {
 /// account-level: the MLS signing key pair and `KeyPackage` bundles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_forget_leaves_no_key_of_the_group_behind() {
+    let _dials = NoOtherDial::armed().await;
     let account_level = |labels: &[String]| {
         labels
             .iter()
@@ -1323,6 +1432,7 @@ async fn the_forget_leaves_no_key_of_the_group_behind() {
 /// drive nor the next open's sweep forgets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaving_a_disbanded_circle_keeps_its_tombstone() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, _others, group) = split(setup_circle(2, &[relay.url()]).await);
     let _ = disband(&admin, &group, &relay).await;
@@ -1361,6 +1471,7 @@ async fn leaving_a_disbanded_circle_keeps_its_tombstone() {
 /// stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_welcomer_mismatch_over_a_removed_copy_ends_its_circle() {
+    let _dials = NoOtherDial::armed().await;
     for seen in [Seen::Accept, Seen::AcceptedAgain, Seen::Restart] {
         for honest in [false, true] {
             let relay = ScriptedRelay::start();
@@ -1433,6 +1544,7 @@ fn stored(member: &CircleMember, count: &str, params: impl rusqlite::Params) -> 
 /// retry brings the group back, the next foreground drive forgets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_left_circle_kept_unreadable_is_forgotten_once_readable_after_a_restart() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (_admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = in_the_closed_store(others.remove(0), |db, key| {
@@ -1499,6 +1611,7 @@ async fn two_invitations_held(
 /// was held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reinvite_not_yet_polled_back_after_a_restart_still_keeps_the_left_group() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let mut member = others.remove(0);
@@ -1535,6 +1648,7 @@ async fn a_reinvite_not_yet_polled_back_after_a_restart_still_keeps_the_left_gro
 /// left group on a re-invite nothing waits for any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_key_package_replaced_after_a_restart_ends_the_wait_for_what_was_held_before_it() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -1563,6 +1677,7 @@ async fn a_key_package_replaced_after_a_restart_ends_the_wait_for_what_was_held_
 /// and nothing joins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejoin_offer_whose_author_is_not_the_inviter_is_declined() {
+    let _dials = NoOtherDial::armed().await;
     let relay = ScriptedRelay::start();
     let (admin, mut others, group) = split(setup_circle(2, &[relay.url()]).await);
     let member = others.remove(0);
@@ -1585,7 +1700,7 @@ async fn a_rejoin_offer_whose_author_is_not_the_inviter_is_declined() {
     );
     assert_eq!(offers_held(&member, &group).await, 0);
     assert_eq!(invitations(&member), 0);
-    assert_eq!(epoch(&member, &group), epoch_before);
+    assert!(epoch(&member, &group) == epoch_before, "the copy moved");
 }
 
 /// A consent given to an offer whose local branch moved after it was shown
@@ -1594,6 +1709,7 @@ async fn a_rejoin_offer_whose_author_is_not_the_inviter_is_declined() {
 /// once it is applied the user is asked again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consent_the_local_branch_moved_under_is_refused_with_nothing_changed() {
+    let _dials = NoOtherDial::armed().await;
     for applied in [false, true] {
         let relay = ScriptedRelay::start();
         let fx = setup_circle(2, &[relay.url()]).await;
@@ -1632,7 +1748,7 @@ async fn a_consent_the_local_branch_moved_under_is_refused_with_nothing_changed(
             },
             "a consent to a branch that moved was taken (applied: {applied})",
         );
-        assert_eq!(epoch(&member, &group), epoch_before);
+        assert!(epoch(&member, &group) == epoch_before, "the copy moved");
         assert_eq!(
             staged(&member, &group).await.is_some(),
             !applied,
