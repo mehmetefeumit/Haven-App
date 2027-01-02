@@ -666,3 +666,1817 @@ async fn one_undecryptable_envelope_cannot_pin_the_cursor() {
     let again = sweep_over(&fx.alice, &relay_mgr).await;
     assert_eq!(again.events_deferred, 0, "nor may it hold a later sweep");
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Backward paging: a window larger than one page (Security Rule 12)
+//
+// NIP-01 `limit: n` serves the NEWEST n, so a circle holding more than the
+// sweep's page limit gets its window truncated at the BOTTOM. Holding the cursor
+// there stops the silent loss but retrieves nothing; the sweep therefore pages
+// backwards, bounded above by the oldest event it has been served, until every
+// responding relay answers short.
+//
+// These drive the real `sweep` against relays holding more
+// than one page: the happy path (everything retrieved, cursor advances), a
+// poisoned paging boundary (must not curtail an honest relay's chase), a relay
+// that CLAMPS our `limit` the way every strfry deployment does (the truncation
+// signal must still fire), a relay that clamps BELOW our page size (the same
+// hiding place, one step further down), a chase whose second page is never
+// served (a failed read must not read as "drained"), a fetch cut off by its own
+// timeout (a partial delivery must not read as a short page), a relay that
+// answers only a LATER page (its unrequested top must not be waved through), a
+// flood of future-dated events (must not freeze the cursor), an unpageable
+// window (must terminate, and must NOT claim to have caught up), and a chase
+// that spends the whole wake budget (must still apply what it fetched).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A TCP endpoint in front of a running relay that REFUSES its first connection
+/// and proxies every later one — one relay, reached on the second attempt.
+///
+/// Accepting and immediately dropping the socket produces the same
+/// `RelayFetchOutcome` a connection timeout does (`responded == false`, no
+/// events) without spending the timeout. `Relay::try_connect` makes exactly ONE
+/// attempt per fetch and schedules no retry of its own, so "first connection =
+/// first page" holds by construction rather than by timing.
+struct ColdFirstConnect {
+    url: String,
+}
+
+impl ColdFirstConnect {
+    async fn in_front_of(relay_url: &str) -> Self {
+        let (url, listener, target) = proxy_endpoint(relay_url, "the cold endpoint").await;
+        tokio::spawn(async move {
+            if let Ok((first, _)) = listener.accept().await {
+                drop(first);
+            }
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+            }
+        });
+        Self { url }
+    }
+}
+
+/// Binds a loopback endpoint in front of `relay_url`, returning the `ws://` URL
+/// to point a circle at, the listener to accept on, and the relay address to
+/// dial.
+///
+/// Shared by both proxy fixtures below, which differ only in what they do with
+/// the connections — not in how they stand in front of a relay.
+async fn proxy_endpoint(relay_url: &str, what: &str) -> (String, tokio::net::TcpListener, String) {
+    let target = relay_url
+        .trim_start_matches("ws://")
+        .trim_end_matches('/')
+        .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind {what}: {e}"));
+    let url = format!("ws://{}", listener.local_addr().expect("local addr"));
+    (url, listener, target)
+}
+
+/// What [`TamperedRelay`] does to the relay's side of the wire.
+#[derive(Clone)]
+enum Tamper {
+    /// Forward everything unchanged. What a one-shot tamper becomes once it has
+    /// fired.
+    Verbatim,
+    /// Forward this many of the relay's `EOSE`s, then drop the connection on the
+    /// next one instead of passing it on.
+    ///
+    /// `forward_first` picks WHICH round of a chase gets cut, and one sweep
+    /// spends one connection, so it is a per-connection count and needs no
+    /// timing. Cutting a CONFIRMING round (`CutAtEose(1)`) is the sharp case: a
+    /// confirming round is what licenses the cursor to advance, and its page is
+    /// one we have already seen — so nothing about its CONTENT distinguishes
+    /// "the relay confirmed there is nothing below" from "the relay died on the
+    /// way to saying so".
+    CutAtEose { forward_first: usize },
+    /// Send every `EVENT` twice, so the relay answers with more events than the
+    /// REQ's own `limit` permits — the NIP-01 violation the per-REQ intake cap
+    /// exists to bound (Security Rule 12).
+    DoubleEveryEvent,
+    /// Swallow every `EOSE` and leave the socket open, so the read ends on its
+    /// own fetch timeout with a page the relay never said was whole.
+    ///
+    /// The cut-off shape [`Tamper::CutAtEose`] cannot stage: there the socket
+    /// dies and the read ends on the disconnect. Here nothing breaks — the relay
+    /// simply never finishes — which is what a stalled upstream looks like.
+    SwallowEose,
+    /// Both of the above at once: more events than the REQ asked for, and no
+    /// `EOSE` ever. The read gives up on its own intake cap while the relay is
+    /// still mid-answer — the one shape where nothing else will close the REQ
+    /// until the subscription's own timeout expires.
+    FloodWithoutFinishing,
+    /// Announce an `EOSE` for a subscription nobody asked for, before the
+    /// relay's own answer.
+    ///
+    /// One pooled connection carries every REQ, so an `EOSE` for another
+    /// subscription is an ordinary sight — including a late one for a REQ this
+    /// device already gave up on.
+    EoseForAnotherSubscription,
+    /// Hold the relay's `EVENT`s back until its `EOSE` and then release them in
+    /// REVERSE, so the delivery order is the opposite of the relay's.
+    ///
+    /// Delivery order is the relay's to choose and NIP-01 fixes none, so this is
+    /// a conformant relay — one whose choice must not survive into what a caller
+    /// reads.
+    ReverseEveryPage,
+    /// Once [`Injected`] holds an event, answer the next page with it as one
+    /// more `EVENT`, filed under the page's own subscription, just before its
+    /// `EOSE`. A hostile relay is not bound by the REQ's filter.
+    InjectBeforeEose(Injected),
+}
+
+/// The event JSON [`Tamper::InjectBeforeEose`] slips in, until it has.
+type Injected = Arc<Mutex<Option<String>>>;
+
+/// A TCP endpoint in front of a running relay that forwards every WebSocket
+/// frame verbatim except where [`Tamper`] says otherwise.
+///
+/// This stages the shapes no other fixture here can, chiefly: a relay that hands
+/// over a real page and is then cut off mid-answer. The client receives every
+/// `EVENT` the relay sent — the page is byte-for-byte the page a healthy relay
+/// of the same size serves — and never receives the `EOSE` that would say the
+/// page was all of it. `a_short_page_is_only_drained_when_the_relay_said_so`
+/// runs the same relay both ways and asserts exactly that: same events,
+/// different verdict.
+///
+/// Frame-accurate rather than byte-accurate: every edit lands on a frame
+/// boundary chosen by CONTENT, so nothing here depends on how the kernel
+/// happened to segment the stream. Server→client frames are never masked
+/// (RFC 6455 §5.1), so the header is two bytes plus the extended length and
+/// needs no unmasking.
+struct TamperedRelay {
+    url: String,
+    /// NIP-01 `CLOSE`s this endpoint has seen the CLIENT send, over every
+    /// connection. Read by the test that asserts a read which gave up early
+    /// closes its own REQ.
+    closes: watch::Receiver<usize>,
+}
+
+impl TamperedRelay {
+    async fn in_front_of(relay_url: &str, tamper: Tamper) -> Self {
+        let (url, listener, target) = proxy_endpoint(relay_url, "the tampering endpoint").await;
+        let (counter, closes) = watch::channel(0);
+        let counter = Arc::new(counter);
+        tokio::spawn(async move {
+            while let Ok((inbound, _)) = listener.accept().await {
+                let Ok(outbound) = tokio::net::TcpStream::connect(&target).await else {
+                    continue;
+                };
+                tokio::spawn(pipe_tampered(
+                    inbound,
+                    outbound,
+                    tamper.clone(),
+                    Arc::clone(&counter),
+                ));
+            }
+        });
+        Self { url, closes }
+    }
+}
+
+/// Pipes one client connection to `relay`, applying `tamper` to the relay's
+/// frames on the way back and counting the client's `CLOSE`s on the way out.
+async fn pipe_tampered(
+    client: tokio::net::TcpStream,
+    relay: tokio::net::TcpStream,
+    mut tamper: Tamper,
+    closes: Arc<watch::Sender<usize>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let (from_client, mut to_client) = client.into_split();
+    let (mut from_relay, to_relay) = relay.into_split();
+    tokio::spawn(count_client_closes(from_client, to_relay, closes));
+
+    // The HTTP 101 upgrade is not framed, so it is forwarded verbatim; framing
+    // starts immediately after the blank line that ends it.
+    if forward_http_head(&mut from_relay, &mut to_client)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    while let Ok((frame, payload_at)) = read_server_frame(&mut from_relay).await {
+        let payload = &frame[payload_at..];
+        match &mut tamper {
+            Tamper::CutAtEose { forward_first } if payload.starts_with(br#"["EOSE""#) => {
+                let Some(remaining) = forward_first.checked_sub(1) else {
+                    return;
+                };
+                *forward_first = remaining;
+            }
+            Tamper::DoubleEveryEvent | Tamper::FloodWithoutFinishing
+                if payload.starts_with(br#"["EVENT""#) =>
+            {
+                if to_client.write_all(&frame).await.is_err() {
+                    return;
+                }
+            }
+            Tamper::SwallowEose | Tamper::FloodWithoutFinishing
+                if payload.starts_with(br#"["EOSE""#) =>
+            {
+                continue
+            }
+            Tamper::EoseForAnotherSubscription => {
+                tamper = Tamper::Verbatim;
+                if to_client
+                    .write_all(&text_frame(br#"["EOSE","a-subscription-we-never-opened"]"#))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Tamper::ReverseEveryPage if payload.starts_with(br#"["EVENT""#) => {
+                held.push(frame);
+                continue;
+            }
+            Tamper::InjectBeforeEose(slipped) if payload.starts_with(br#"["EOSE""#) => {
+                let json = slipped.lock().expect("the injected event").take();
+                if let Some(json) = json {
+                    let (_, subscription): (String, String) =
+                        serde_json::from_slice(payload).expect("an EOSE names its subscription");
+                    let subscription = serde_json::json!(subscription);
+                    let injected = format!(r#"["EVENT",{subscription},{json}]"#);
+                    if to_client
+                        .write_all(&long_text_frame(injected.as_bytes()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            Tamper::ReverseEveryPage if payload.starts_with(br#"["EOSE""#) => {
+                for buffered in std::mem::take(&mut held).into_iter().rev() {
+                    if to_client.write_all(&buffered).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if to_client.write_all(&frame).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Forwards the client's frames verbatim, tallying every NIP-01 `CLOSE`.
+///
+/// Client→server frames ARE masked (RFC 6455 §5.1), so the payload is unmasked
+/// into a scratch copy to be read and the ORIGINAL bytes are what gets
+/// forwarded.
+async fn count_client_closes(
+    mut from_client: tokio::net::tcp::OwnedReadHalf,
+    mut to_relay: tokio::net::tcp::OwnedWriteHalf,
+    closes: Arc<watch::Sender<usize>>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    // The client opens with an HTTP upgrade REQUEST, which is not framed either.
+    if forward_http_head(&mut from_client, &mut to_relay)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    while let Ok((frame, payload_at, mask)) = read_client_frame(&mut from_client).await {
+        let payload: Vec<u8> = frame[payload_at..]
+            .iter()
+            .enumerate()
+            .map(|(i, byte)| byte ^ mask[i % 4])
+            .collect();
+        if payload.starts_with(br#"["CLOSE""#) {
+            closes.send_modify(|seen| *seen += 1);
+        }
+        if to_relay.write_all(&frame).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// One unmasked text frame carrying `payload`.
+fn text_frame(payload: &[u8]) -> Vec<u8> {
+    assert!(
+        payload.len() < 126,
+        "a longer payload needs an extended length header this helper does not \
+         write, and a silently malformed frame would prove nothing"
+    );
+    let mut frame = vec![0x81, u8::try_from(payload.len()).expect("payload fits")];
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// One unmasked text frame carrying `payload`, of any length up to 64 KiB.
+fn long_text_frame(payload: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(payload.len()).expect("payload under 64 KiB");
+    let mut frame = vec![0x81, 126];
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
+/// Copies one side's HTTP upgrade head through, up to and including the blank
+/// line that terminates its headers.
+///
+/// Read a byte at a time so the copy stops EXACTLY on the header terminator and
+/// the first WebSocket frame stays unread for the framing loop; written in one
+/// go, so the peer's handshake sees the head as it was sent rather than as 130
+/// one-byte arrivals.
+async fn forward_http_head(
+    from: &mut tokio::net::tcp::OwnedReadHalf,
+    to: &mut tokio::net::tcp::OwnedWriteHalf,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut head: Vec<u8> = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        from.read_exact(&mut byte).await?;
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            return to.write_all(&head).await;
+        }
+    }
+}
+
+/// Reads ONE masked client→server WebSocket frame, returning its bytes
+/// verbatim, the offset at which its payload begins, and the masking key needed
+/// to read that payload.
+async fn read_client_frame(
+    from_client: &mut tokio::net::tcp::OwnedReadHalf,
+) -> std::io::Result<(Vec<u8>, usize, [u8; 4])> {
+    use tokio::io::AsyncReadExt;
+
+    let (mut frame, len) = read_frame_head(from_client).await?;
+    assert_eq!(
+        frame[1] & 0x80,
+        0x80,
+        "a client→server frame must be masked, or this proxy is misreading the \
+         stream and every assertion behind it is meaningless"
+    );
+    let mut mask = [0u8; 4];
+    from_client.read_exact(&mut mask).await?;
+    frame.extend_from_slice(&mask);
+    let payload_at = frame.len();
+    frame.resize(payload_at + len, 0);
+    from_client.read_exact(&mut frame[payload_at..]).await?;
+    Ok((frame, payload_at, mask))
+}
+
+/// Reads ONE unmasked WebSocket frame, returning its bytes verbatim and the
+/// offset at which its payload begins.
+async fn read_server_frame(
+    from_relay: &mut tokio::net::tcp::OwnedReadHalf,
+) -> std::io::Result<(Vec<u8>, usize)> {
+    use tokio::io::AsyncReadExt;
+
+    let (mut frame, len) = read_frame_head(from_relay).await?;
+    assert_eq!(
+        frame[1] & 0x80,
+        0,
+        "a server→client frame must not be masked, or this proxy is misreading \
+         the stream and every assertion behind it is meaningless"
+    );
+    let payload_at = frame.len();
+    frame.resize(payload_at + len, 0);
+    from_relay.read_exact(&mut frame[payload_at..]).await?;
+    Ok((frame, payload_at))
+}
+
+/// Reads a frame's two-byte header plus any extended length, returning the
+/// bytes read verbatim and the payload length they announce.
+async fn read_frame_head(
+    from: &mut tokio::net::tcp::OwnedReadHalf,
+) -> std::io::Result<(Vec<u8>, usize)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = [0u8; 2];
+    from.read_exact(&mut head).await?;
+    let mut frame = head.to_vec();
+    let len = match head[1] & 0x7F {
+        126 => {
+            let mut ext = [0u8; 2];
+            from.read_exact(&mut ext).await?;
+            frame.extend_from_slice(&ext);
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            from.read_exact(&mut ext).await?;
+            frame.extend_from_slice(&ext);
+            usize::try_from(u64::from_be_bytes(ext)).expect("frame length fits")
+        }
+        short => usize::from(short),
+    };
+    Ok((frame, len))
+}
+
+/// `count` `kind:445`s addressed to `h`, dated one second apart ending at
+/// `newest_secs`, that every sweep classifies as `NoEvidence`.
+///
+/// Two `#h` tags: a conformant relay serves such an event to a `#h` REQ for
+/// either value, and Haven's pure pre-engine parse then refuses it ("exactly one
+/// h tag") without touching key material. That is deliberate — `NoEvidence`
+/// contributes NOTHING in either cursor direction, so a window built from it
+/// isolates the paging property under test from every hold-back. Junk the engine
+/// takes instead would defer, and a deferral pins the cursor at the oldest event
+/// whether or not paging works, making the advance assertion vacuous.
+fn unparseable_window(h: &str, count: usize, newest_secs: i64) -> Vec<Event> {
+    let signer = Keys::generate();
+    (0..count)
+        .map(|i| {
+            let age = i64::try_from(count - 1 - i).expect("window size fits i64");
+            let secs = newest_secs - age;
+            EventBuilder::new(Kind::MlsGroupMessage, format!("b3BhcXVl-{i}"))
+                .tags(vec![
+                    Tag::parse(["h", h]).unwrap(),
+                    Tag::parse(["h", &hex::encode([0x11u8; 32])]).unwrap(),
+                ])
+                .custom_created_at(stamp(secs))
+                .finalize(&signer)
+                .unwrap()
+        })
+        .collect()
+}
+
+/// `layers` copies of the same `span`-second window, so a band can be filled
+/// deeper than one event per second without spanning more wall-clock time.
+///
+/// Each layer is signed by its own throwaway key, so the ids differ and the
+/// relay stores every one of them.
+fn stacked_window(h: &str, span: usize, layers: usize, newest_secs: i64) -> Vec<Event> {
+    (0..layers)
+        .flat_map(|_| unparseable_window(h, span, newest_secs))
+        .collect()
+}
+
+/// A window bigger than one page must be retrieved WHOLE, and only then may the
+/// cursor advance.
+///
+/// Before backward paging this circle was stuck: the first page came back
+/// saturated, the oldest events below it were never delivered, and the cursor
+/// was held (correctly — advancing would have dropped them) sweep after sweep,
+/// re-fetching a window that only grew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_larger_than_one_page_is_retrieved_whole_and_then_advances() {
+    let relay = SeededRelay::run().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    let backlog = PAGE_LIMIT + 88;
+    let newest_secs = now_secs() - 60;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, newest_secs);
+    let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
+    relay.seed(&window).await;
+
+    let swept_from = now_secs();
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+    let swept_to = now_secs();
+
+    assert!(
+        swept_from > newest_secs,
+        "precondition: the whole backlog must predate the window that fetches \
+         it, so an advance read off an event could not land in the bracket below"
+    );
+    assert_eq!(out.circles_swept, 1);
+    assert_eq!(
+        out.events_rejected_pre_auth,
+        backlog,
+        "every event in the window must be retrieved and ingested — a single \
+         page would have delivered only the newest {PAGE_LIMIT}, leaving the \
+         oldest {} stranded below a floor no later sweep would ever lower",
+        backlog - PAGE_LIMIT,
+    );
+    assert_eq!(out.events_applied, 0);
+    assert_eq!(out.events_deferred, 0);
+    assert_eq!(
+        out.windows_truncated, 0,
+        "the chase finished, so the window is complete — reporting it as \
+         truncated would freeze this circle's cursor forever"
+    );
+
+    let cursor = fx.alice_cursor().expect("the completed window advanced");
+    assert!(
+        cursor >= swept_from * 1000 && cursor <= swept_to * 1000,
+        "and the advance is still the fetch window's own open time, taken ONCE \
+         before the first page rather than re-read per page (between \
+         {swept_from} s and {swept_to} s); got {cursor} ms"
+    );
+    assert!(
+        cursor > oldest_secs * 1000,
+        "which is above the retrieved tail ({oldest_secs} s) — legitimate only \
+         because that tail really was retrieved; got {cursor} ms"
+    );
+}
+
+/// A relay that proposes an ANCIENT paging boundary must not curtail the chase
+/// of the relay that is still visibly holding a backlog.
+///
+/// The next page's `until` is the one remotely-written number steering a
+/// request: it is the oldest `created_at` of a page the relay itself cut short.
+/// A relay whose full page bottoms out at an ancient timestamp therefore
+/// proposes an ancient `until`, at which the following page legitimately comes
+/// back SHORT. If "short page ⇒ window complete" were the rule, the sweep would
+/// conclude the window was complete and advance the cursor past a backlog it
+/// never retrieved — the silent loss Rule 12 forbids, re-introduced through the
+/// termination condition.
+///
+/// The boundary is therefore the MAXIMUM across the relays that truncated, so
+/// the chain descends only as fast as the slowest-draining relay allows. This
+/// stages exactly that: a poisoned relay holding one page that bottoms out a day
+/// ago, alongside an honest relay holding a page and a half of recent events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ancient_paging_boundary_cannot_curtail_another_relays_backlog() {
+    let poisoned = SeededRelay::run().await;
+    let honest = SeededRelay::run().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![poisoned.url.clone(), honest.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    let now = now_secs();
+    // The honest relay: more than one page of recent events, so its own page
+    // comes back truncated with a RECENT bottom.
+    let honest_backlog = PAGE_LIMIT + 88;
+    let honest_window = unparseable_window(&h, honest_backlog, now - 60);
+    honest.seed(&honest_window).await;
+
+    // The poisoned relay: EXACTLY one page, so all of it is served at once and
+    // its bottom is the ancient event — a full page proposing a boundary 23
+    // hours below where the honest relay's tail actually starts.
+    let mut poisoned_window = unparseable_window(&h, PAGE_LIMIT - 1, now - 30);
+    poisoned_window.push(
+        unparseable_window(&h, 1, now - 23 * 3600)
+            .pop()
+            .expect("the ancient event"),
+    );
+    assert_eq!(poisoned_window.len(), PAGE_LIMIT);
+    poisoned.seed(&poisoned_window).await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth,
+        honest_backlog + PAGE_LIMIT,
+        "the honest relay's oldest {} events must still be retrieved: a paging \
+         boundary is a claim about ONE relay's page, and the ancient one must \
+         not be allowed to end the chase for the other",
+        honest_backlog - PAGE_LIMIT,
+    );
+    assert_eq!(out.events_deferred, 0);
+    assert_eq!(
+        out.windows_truncated, 0,
+        "both relays did drain, so the window really is complete here — the \
+         defect this guards is a window called complete while short, not a \
+         window needlessly held"
+    );
+    // The advance is what makes the count above load-bearing rather than
+    // cosmetic: this sweep DOES move the cursor past the honest relay's tail,
+    // and that is legitimate only because the tail was actually retrieved. Under
+    // a boundary that followed the ancient proposal, the very same advance would
+    // have happened over 88 events nobody ever fetched.
+    assert!(
+        fx.alice_cursor().is_some(),
+        "a completed window advances, so the count above is the only thing \
+         standing between this advance and a silent drop"
+    );
+}
+
+/// A relay that CLAMPS our `limit` must not be able to hide its own backlog.
+///
+/// Truncation is detected as "the relay returned as many events as we asked
+/// for", and NIP-11 lets a relay clamp a larger `limit` down to its
+/// `limitation.max_limit` instead of rejecting the REQ. strfry ships that cap at
+/// 500 — and all three of Haven's default relays run strfry, as does the E2E
+/// harness. Ask for more than the cap and every page comes back one short of our
+/// own limit however much backlog remains: the signal never fires, the chase
+/// never starts, and the cursor sails over the tail. That is the Rule-12 silent
+/// drop arrived at through the REQUEST rather than the response, and it is
+/// invisible to every other test here, all of which run against an unclamped
+/// relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_clamps_our_limit_still_gets_fully_drained() {
+    // Exactly the strfry default, and exactly `tooling/e2e/strfry.conf`.
+    let relay = SeededRelay::with_cap(500).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    let backlog = PAGE_LIMIT + 100;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, now_secs() - 60);
+    let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
+    relay.seed(&window).await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth, backlog,
+        "a page that came back at the relay's cap is a page that was cut short, \
+         and the sweep must chase it like any other — asking for more than a \
+         relay serves cannot be allowed to turn every truncated page into a \
+         'complete' one"
+    );
+    assert!(
+        fx.alice_cursor()
+            .is_some_and(|cursor| cursor > oldest_secs * 1000),
+        "and only then may the cursor pass the tail at {oldest_secs} s; got {:?}",
+        fx.alice_cursor(),
+    );
+}
+
+/// A relay that serves the FIRST page and then fails to answer the second must
+/// not be read as drained.
+///
+/// The blocking hole this closes needs no attacker: `fetch_events_per_relay`
+/// reports a post-handshake fetch failure (a read that errors, or the SDK's
+/// 10 s fetch timeout elapsing) as `responded == true` with zero events, which
+/// is byte-for-byte what a relay holding nothing looks like. Mid-chase that is
+/// catastrophic in a way it is not on the first page: page 1 already PROVED the
+/// relay has a tail below the boundary, so treating page 2's silence as "nothing
+/// left" advances the cursor over a backlog we have local proof exists, and the
+/// next sweep's floor sits only `GROUP_RESUBSCRIBE_BUFFER_SECS` below the
+/// cursor — a stranded COMMIT there breaks the epoch chain for good.
+///
+/// A relay that refuses every bounded-below REQ stages exactly that: the
+/// first page (which asks only for `until = window open`) is served in full, and
+/// the chase's second page (`until = boundary`, strictly older) is closed
+/// unanswered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chase_page_that_is_never_served_holds_the_cursor() {
+    let now = now_secs();
+    let newest_secs = now - 60;
+    // Refuses any REQ whose `until` is older than every seeded event, i.e. every
+    // page of a backward chase but not the first.
+    let serve_above = stamp(newest_secs);
+    let relay = SeededRelay::judging(move |query| {
+        if query.until.is_some_and(|until| until < serve_above) {
+            Admits::Refuse
+        } else {
+            Admits::Serve
+        }
+    })
+    .await
+    .without_negentropy()
+    .await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    let backlog = PAGE_LIMIT + 88;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, newest_secs);
+    relay.seed(&window).await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth, PAGE_LIMIT,
+        "precondition: the first page must have been served in full and the \
+         chase page not at all — otherwise this asserts nothing about a failed \
+         read"
+    );
+    assert_eq!(
+        out.windows_truncated, 1,
+        "a chase that produced nothing from the relay it was draining is an \
+         unfinished window, not a finished one"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "and the cursor must not move: the {} events below the boundary are \
+         reachable only while `since` stays below them",
+        backlog - PAGE_LIMIT,
+    );
+}
+
+/// Future-dated events must not be able to freeze a circle's cursor.
+///
+/// A circle's `#h` is its PUBLIC `nostr_group_id`, so any observer can mint
+/// `kind:445`s at a `created_at` of its choosing. Were the first page unbounded
+/// above, a page-full of future-dated forgeries would fill it, put the paging
+/// boundary at or above the band's ceiling, and halt the chase on arrival — the
+/// cursor frozen for the price of one publish, and re-frozen on every wake for
+/// as long as the relay serves them. Bounding every page by the window's own
+/// open time puts them outside the request entirely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_flood_of_future_dated_events_cannot_freeze_the_cursor() {
+    let relay = SeededRelay::run().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    let now = now_secs();
+    // A full page of forgeries dated an hour ahead, plus three genuine events in
+    // the window that must still be delivered and applied.
+    relay
+        .seed(&unparseable_window(&h, PAGE_LIMIT, now + 3600))
+        .await;
+    relay.seed(&unparseable_window(&h, 3, now - 120)).await;
+
+    let swept_from = now_secs();
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+    let swept_to = now_secs();
+
+    assert_eq!(
+        out.events_rejected_pre_auth, 3,
+        "only the three events inside the window may be fetched; the future-\
+         dated page is outside the band the anchor can vouch for"
+    );
+    assert_eq!(
+        out.windows_truncated, 0,
+        "and no page was truncated, so nothing freezes"
+    );
+    let cursor = fx.alice_cursor().expect("the window still advances");
+    assert!(
+        cursor >= swept_from * 1000 && cursor <= swept_to * 1000,
+        "the cursor advances to the window's own open time (between \
+         {swept_from} s and {swept_to} s) rather than stalling at the forgeries \
+         or being dragged up to them; got {cursor} ms"
+    );
+}
+
+/// A window the pager CANNOT finish must terminate the sweep and hold the
+/// cursor — never quietly report itself as caught up.
+///
+/// A full page of events all sharing one `created_at` is the shape that breaks
+/// the `until` chain: the next page can only be requested at that same second,
+/// and a relay is free to answer it with the same events forever. Real or
+/// hostile, the answer must be the same — stop asking, keep what was fetched,
+/// and leave the cursor exactly where it was so the next sweep re-opens the same
+/// window rather than skipping over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_the_pager_cannot_finish_holds_the_cursor_and_says_so() {
+    let relay = SeededRelay::run().await.without_negentropy().await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    // One second, more than one page of events in it.
+    let pileup = PAGE_LIMIT + 88;
+    let at_secs = now_secs() - 300;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), pileup, at_secs)
+        .into_iter()
+        .map(|ev| {
+            EventBuilder::new(ev.kind, ev.content.clone())
+                .tags(ev.tags.to_vec())
+                .custom_created_at(stamp(at_secs))
+                .finalize(&Keys::generate())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    relay.seed(&window).await;
+
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "precondition: the cursor is unseeded, so a Some() below would be this \
+         sweep's doing"
+    );
+
+    // Terminating at all is half the property: an `until` chain that trusted the
+    // relay to descend would re-request this same second forever.
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.windows_truncated, 1,
+        "an unfinished chase must be REPORTED as unfinished, not rounded down \
+         to a clean sweep"
+    );
+    assert!(
+        out.events_rejected_pre_auth >= PAGE_LIMIT,
+        "ingest still runs on what was fetched, so the engine makes progress \
+         even on a window that cannot complete; got {}",
+        out.events_rejected_pre_auth,
+    );
+    assert!(
+        out.events_rejected_pre_auth < pileup,
+        "precondition: this window must really be unfinishable — if the whole \
+         pileup came back, the assertion above proves nothing about holding"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "and the cursor must not move one millisecond: the un-retrieved \
+         remainder is only reachable while `since` still sits below it"
+    );
+}
+
+/// A relay that caps its `limit` BELOW our page size must not be able to hide a
+/// backlog either.
+///
+/// `a_relay_that_clamps_our_limit_still_gets_fully_drained` above covers the cap
+/// we ask AT (strfry's 500): the page comes back at our own limit, so "the relay
+/// returned as many events as I asked for" still fires. One relay configured a
+/// single step lower defeats that count outright — every page arrives short of
+/// our limit no matter how much is left behind it, so the chase never starts and
+/// the cursor sails over the tail. That is the same Rule-12 silent drop, and
+/// nothing about 500 makes it special: the sweep must not be relying on knowing
+/// any relay's cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_caps_below_our_page_size_still_gets_fully_drained() {
+    // Well under `PAGE_LIMIT`, so no page can ever reach our own limit.
+    let relay = SeededRelay::with_cap(100).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    let backlog = 250;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, now_secs() - 60);
+    let oldest_secs = i64::try_from(window[0].created_at.as_secs()).expect("created_at fits");
+    relay.seed(&window).await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth, backlog,
+        "every event must be retrieved from a relay that serves only 100 at a \
+         time: a page that came back SHORT of our limit while the relay still \
+         held more is indistinguishable from a drained one by count alone, so \
+         the chase has to be driven by what the pages still CONTRIBUTE"
+    );
+    assert_eq!(
+        out.windows_truncated, 0,
+        "and the chase must still finish, or the fix would have traded a silent \
+         drop for a permanently frozen cursor"
+    );
+    assert!(
+        fx.alice_cursor()
+            .is_some_and(|cursor| cursor > oldest_secs * 1000),
+        "only a drained window may pass the tail at {oldest_secs} s; got {:?}",
+        fx.alice_cursor(),
+    );
+}
+
+/// A delivery the fetch timeout cut off must not be read as "the relay had
+/// nothing more".
+///
+/// A relay that hands over part of a page and then goes quiet is reachable, and
+/// what arrives is a page — a shorter one, byte-for-byte indistinguishable from
+/// a complete short answer. Read as an ANSWER, it licenses the advance and the
+/// cursor sails over the rest of what that relay is still visibly holding, with
+/// the next sweep's floor sitting above it for good.
+///
+/// It is not an answer, because the relay never said it had finished: only its
+/// NIP-01 `EOSE` says that, and this one never sends one. A SECOND, healthy
+/// relay answers the same window in full, so "at least one relay finished" is
+/// satisfied and cannot be what holds the window — the hold is attributable to
+/// the cut-off delivery and to nothing else.
+///
+/// An endpoint that forwards every `EVENT` and swallows the `EOSE` stages
+/// exactly that, over a socket that never breaks. It costs this test the fetch
+/// timeout in wall-clock, which is the price of driving the real primitive
+/// rather than asserting against a mock of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_cut_off_by_its_own_timeout_is_not_read_as_a_complete_window() {
+    let honest = SeededRelay::run().await.without_negentropy().await;
+    let backing = SeededRelay::run().await.without_negentropy().await;
+    let stalled = TamperedRelay::in_front_of(&backing.url, Tamper::SwallowEose).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![honest.url.clone(), stalled.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    // Disjoint stores at the SAME timestamps: read in full, this window is
+    // complete, which is what makes the hold below the cut-off's doing.
+    let each = 3;
+    let newest_secs = now_secs() - 60;
+    honest
+        .seed(&unparseable_window(&h, each, newest_secs))
+        .await;
+    backing
+        .seed(&unparseable_window(&h, each, newest_secs))
+        .await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth,
+        each * 2,
+        "precondition: BOTH relays handed over their whole store, so this is a \
+         cut-off DELIVERY and not a relay that answered nothing"
+    );
+    assert!(
+        out.relay_errors >= 1,
+        "a relay that never finished answering is a failed read, tallied like \
+         one — being reachable is not the same as having answered"
+    );
+    assert_eq!(
+        out.windows_truncated, 1,
+        "a fetch that ran out its own timeout retrieved an unknown fraction of \
+         what the relay holds, so the window is INCOMPLETE — the one thing it \
+         must not be is silently complete"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "and the cursor must not move: whatever that relay had not sent when the \
+         timeout expired is reachable only while `since` stays below it"
+    );
+}
+
+/// THE INVARIANT, at the primitive: a page is `drained` only when the relay
+/// itself said it had served everything it stores for that REQ.
+///
+/// One relay, one store, one filter, reached two ways — straight, and through an
+/// endpoint that ends the connection on the relay's `EOSE` frame instead of
+/// forwarding it. Every `EVENT` is delivered identically in both runs, so the
+/// two pages are the same page; the ONLY difference on the wire is whether the
+/// relay's "that was all of it" arrived. Anything that reads a page's CONTENT to
+/// decide whether the relay is drained cannot tell these two apart, which is
+/// exactly why the flag has to come from somewhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_page_is_only_drained_when_the_relay_said_so() {
+    let relay = SeededRelay::run().await;
+    let cut = TamperedRelay::in_front_of(&relay.url, Tamper::CutAtEose { forward_first: 0 }).await;
+    let h = hex::encode([0x7Au8; 32]);
+    let window = unparseable_window(&h, 4, now_secs() - 60);
+    relay.seed(&window).await;
+
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
+        .limit(500);
+    let relay_mgr = RelayManager::new();
+
+    let straight = relay_mgr
+        .fetch_events_per_relay(filter.clone(), std::slice::from_ref(&relay.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole");
+    let severed = relay_mgr
+        .fetch_events_per_relay(filter, std::slice::from_ref(&cut.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole");
+
+    let ids = |outcomes: &[RelayFetchOutcome]| {
+        let mut ids: Vec<_> = outcomes
+            .iter()
+            .flat_map(|o| o.events.iter().map(|e| e.id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let mut expected: Vec<_> = window.iter().map(|e| e.id).collect();
+    expected.sort_unstable();
+    assert_eq!(
+        ids(&straight),
+        expected,
+        "precondition: the relay really does serve the whole window"
+    );
+    assert_eq!(
+        ids(&severed),
+        expected,
+        "precondition: cutting at the EOSE must not cost a single EVENT — if it \
+         did, the two pages would differ in CONTENT and the assertion below \
+         would be provable the easy way"
+    );
+
+    assert!(
+        straight[0].responded && severed[0].responded,
+        "both reachable"
+    );
+    assert!(
+        straight[0].drained,
+        "the relay signalled end-of-stored-events, which is the only thing that \
+         makes a page the whole of what a relay holds"
+    );
+    assert!(
+        !severed[0].drained,
+        "and it did not reach us here, so this identical page is a PREFIX of an \
+         unknown whole — the tail of which a cursor advance would step over \
+         permanently"
+    );
+}
+
+/// A relay that sends MORE than the REQ asked for is throttled at the REQ's own
+/// limit, and the throttled page is not mistaken for a finished one
+/// (Security Rule 12).
+///
+/// Reading a relay's own message stream is a place an unbounded intake could
+/// appear: NIP-01 says a relay must respect `limit`, and nothing but the client
+/// makes it. An endpoint that sends every `EVENT` twice stages a relay that does
+/// not, and the read must stop at the limit rather than growing with whatever a
+/// relay feels like sending to a device on a background wake.
+///
+/// Stopping is throttling and NOT a drop: the read ends short of the relay's
+/// `EOSE`, so the page is reported unfinished, the cursor holds, and the next
+/// sweep asks for the same window again. Rule 12's other half — never silently
+/// discard legitimate backlog — is what that buys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_overruns_the_req_limit_is_capped_and_not_called_finished() {
+    let relay = SeededRelay::run().await;
+    let doubled = TamperedRelay::in_front_of(&relay.url, Tamper::DoubleEveryEvent).await;
+    let h = hex::encode([0x6Cu8; 32]);
+    relay
+        .seed(&unparseable_window(&h, 6, now_secs() - 60))
+        .await;
+
+    let asked_for = 4;
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
+        .limit(asked_for);
+    let relay_mgr = RelayManager::new();
+    let overrun = relay_mgr
+        .fetch_events_per_relay(filter.clone(), std::slice::from_ref(&doubled.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole")
+        .remove(0);
+
+    // The cap counts ARRIVALS, not events kept, and this relay sends each event
+    // twice — so the exact boundary is half the limit, reached on the arrival
+    // that would have been the (limit + 1)th. Asserting the boundary and not
+    // merely "fewer than we asked for" is what makes an off-by-one in the cap
+    // visible: one extra admitted arrival is one more event here.
+    assert_eq!(
+        overrun.events.len(),
+        asked_for / 2,
+        "the read must stop on the arrival that spends the REQ's own limit, \
+         however much the relay keeps sending"
+    );
+    assert!(
+        !overrun.drained,
+        "and a page cut short by our own cap is not the relay's whole answer — \
+         calling it one would advance a cursor over the part we refused to take"
+    );
+
+    // The control: the same relay behaving, so the assertions above are about
+    // the overrun and not about the cap firing on every read.
+    let behaving = relay_mgr
+        .fetch_events_per_relay(filter, std::slice::from_ref(&relay.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole")
+        .remove(0);
+    assert_eq!(behaving.events.len(), asked_for);
+    assert!(behaving.drained);
+}
+
+/// An `EOSE` for SOMEBODY ELSE'S subscription does not end this read.
+///
+/// One pooled connection carries every REQ this device issues, and its
+/// notification stream carries every relay message on it — including the `EOSE`
+/// for a REQ that ended early and whose auto-close handler is still running, so
+/// this needs no attacker and no exotic relay. Read as our own, it ends the read
+/// wherever it lands: the page comes back short and, worse, comes back DRAINED
+/// — the one flag that licenses a cursor to advance over whatever had not
+/// arrived yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eose_for_another_subscription_does_not_finish_this_read() {
+    let relay = SeededRelay::run().await;
+    let confusing =
+        TamperedRelay::in_front_of(&relay.url, Tamper::EoseForAnotherSubscription).await;
+    let h = hex::encode([0x4Eu8; 32]);
+    let window = unparseable_window(&h, 4, now_secs() - 60);
+    relay.seed(&window).await;
+
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
+        .limit(500);
+    let outcome = RelayManager::new()
+        .fetch_events_per_relay(filter, std::slice::from_ref(&confusing.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole")
+        .remove(0);
+
+    assert_eq!(
+        outcome.events.len(),
+        window.len(),
+        "the read must keep going: the whole page arrived AFTER the stray \
+         end-of-stored-events, so a read that stopped at it would have thrown \
+         away every event this relay served"
+    );
+    assert!(
+        outcome.drained,
+        "and the relay's OWN end-of-stored-events is what finishes it, which \
+         arrived last"
+    );
+}
+
+/// A page comes back in an order this device chose, whatever order the relay
+/// served it in.
+///
+/// NIP-01 fixes no delivery order, so arrival order is the relay's to pick — and
+/// a caller that resolves an ambiguity positionally (the `KeyPackage` probe
+/// takes the FIRST entry for a `d` slot) would then be letting the relay pick
+/// which of two events a maintenance decision reads. One relay, one store, two
+/// deliveries: straight, and through an endpoint that releases the same page
+/// backwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_is_ordered_by_this_device_and_not_by_the_relay() {
+    let relay = SeededRelay::run().await;
+    let backwards = TamperedRelay::in_front_of(&relay.url, Tamper::ReverseEveryPage).await;
+    let h = hex::encode([0x5Du8; 32]);
+    relay
+        .seed(&unparseable_window(&h, 5, now_secs() - 60))
+        .await;
+
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
+        .limit(500);
+    let relay_mgr = RelayManager::new();
+    let straight = relay_mgr
+        .fetch_events_per_relay(filter.clone(), std::slice::from_ref(&relay.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole")
+        .remove(0);
+    let reversed = relay_mgr
+        .fetch_events_per_relay(filter, std::slice::from_ref(&backwards.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole")
+        .remove(0);
+
+    let order = |o: &RelayFetchOutcome| {
+        o.events
+            .iter()
+            .map(|e| (e.created_at.as_secs(), e.id))
+            .collect::<Vec<_>>()
+    };
+    let mut newest_first = order(&straight);
+    assert!(
+        newest_first.len() > 1,
+        "precondition: a one-event page has no order to get wrong"
+    );
+    newest_first.sort_by(|a, b| b.cmp(a));
+    assert_eq!(
+        order(&straight),
+        newest_first,
+        "a page is handed back newest first, by created_at and then by id"
+    );
+    assert_eq!(
+        order(&reversed),
+        newest_first,
+        "...and the relay reversing its delivery changes nothing, because the \
+         order is not the relay's to choose"
+    );
+}
+
+/// A read that gives up before the relay finishes CLOSES its own REQ.
+///
+/// The auto-closing subscription's handler is a separate task with its own
+/// receiver: it learns nothing from this read stopping, and closes only when its
+/// own 10-second timeout expires. Until then the relay keeps streaming a REQ
+/// nobody is reading into a bounded broadcast channel the NEXT page's read
+/// shares — which is how that read gets pushed into `Lagged`, reported
+/// unfinished, and made to hold the very cursor it was fetching for. Paid in
+/// battery and data on a background wake, and self-inflicted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_gives_up_early_closes_its_own_req() {
+    let relay = SeededRelay::run().await;
+    let doubled = TamperedRelay::in_front_of(&relay.url, Tamper::FloodWithoutFinishing).await;
+    let h = hex::encode([0x3Fu8; 32]);
+    relay
+        .seed(&unparseable_window(&h, 6, now_secs() - 60))
+        .await;
+
+    let filter = Filter::new()
+        .kind(Kind::MlsGroupMessage)
+        .custom_tag(SingleLetterTag::LOWERCASE_H, h)
+        .limit(4);
+    // Bound to a variable on purpose: dropping the manager tears the pool down,
+    // and a `CLOSE` still queued on the writer would go with it.
+    let relay_mgr = RelayManager::new();
+    let capped = relay_mgr
+        .fetch_events_per_relay(filter, std::slice::from_ref(&doubled.url))
+        .await
+        .expect("the per-relay fetch never fails as a whole")
+        .remove(0);
+    assert!(
+        !capped.drained,
+        "precondition: this read really did give up before the relay finished"
+    );
+
+    // A REQ this device stopped reading must be closed by this device: nothing
+    // else ever does, and the relay streams into a channel nobody is draining
+    // for as long as it is open.
+    let mut closes = doubled.closes.clone();
+    let _ = within(
+        "the CLOSE of a REQ given up",
+        closes.wait_for(|seen| *seen >= 1),
+    )
+    .await;
+}
+
+/// The same cut, driven through the real sweep, on the round that DECIDES: a
+/// confirming page nobody said was finished must hold the circle's cursor, where
+/// the identical page WITH its `EOSE` advances it.
+///
+/// This is the loss the flag exists to prevent, stated end to end, and the
+/// confirming round is where it bites hardest. A chase ends when a round brings
+/// back nothing new — so the page that licenses the advance is, by construction,
+/// a page of events we ALREADY HOLD, and a relay that died on the way to saying
+/// "there is nothing below this" serves a byte-identical one. Every other guard
+/// in the sweep is looking at content and sees no difference. It needs no
+/// attacker either: a dropped radio, a relay restart, an overloaded upstream.
+///
+/// Both circles run against the SAME relay process holding the SAME events, and
+/// the cut lands on the SAME round of the SAME chase, so the only variable left
+/// is whether that round's `EOSE` arrived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_confirming_page_cut_off_before_the_relay_finished_holds_the_cursor() {
+    let relay = SeededRelay::run().await.without_negentropy().await;
+    // Round 1 (the page) is confirmed; round 2 (the confirmation) is cut.
+    let cut = TamperedRelay::in_front_of(&relay.url, Tamper::CutAtEose { forward_first: 1 }).await;
+    let relay_mgr = RelayManager::new();
+
+    let severed_fx = build_two_member_circle(vec![cut.url.clone()]).await;
+    let whole_fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let backlog = 4;
+    let newest = now_secs() - 60;
+    for ngid in [severed_fx.nostr_group_id, whole_fx.nostr_group_id] {
+        relay
+            .seed(&unparseable_window(&hex::encode(ngid), backlog, newest))
+            .await;
+    }
+
+    let severed = sweep_over(&severed_fx.alice, &relay_mgr).await;
+    assert_eq!(
+        severed.events_rejected_pre_auth, backlog,
+        "precondition: the whole window really was retrieved, so the cut landed \
+         on the CONFIRMING round and the sweep held for that reason alone"
+    );
+    assert_eq!(
+        severed.windows_truncated, 1,
+        "the round that would have completed this window never finished, so the \
+         sweep must report that it could not establish it drained the circle"
+    );
+    assert_eq!(
+        severed_fx.alice_cursor(),
+        None,
+        "and the cursor must hold: whatever the relay had not sent when the \
+         connection died is reachable only while `since` stays below it"
+    );
+
+    // The control, without which the assertions above would pass just as well
+    // for an implementation that never advances anything.
+    let opened_at = now_secs();
+    let whole = sweep_over(&whole_fx.alice, &relay_mgr).await;
+    let closed_at = now_secs();
+    assert_eq!(
+        whole.events_rejected_pre_auth, backlog,
+        "the same window, over an uncut connection"
+    );
+    assert_eq!(whole.windows_truncated, 0);
+    let advanced = whole_fx.alice_cursor().expect("the whole window advances");
+    assert!(
+        (opened_at * 1000..=closed_at * 1000).contains(&advanced),
+        "and it advances to the window's own open time, not to any event: got \
+         {advanced} ms outside [{opened_at}, {closed_at}] s",
+    );
+}
+
+/// A relay that DID finish answering cannot vouch for one that did not.
+///
+/// The gap between the sweep's two rules, which this is the only test to sit in.
+/// A healthy relay finishes every round here, so "at least one relay answered"
+/// is satisfied and cannot be what holds the window; only the OTHER relay's
+/// unfinished confirming page can. A circle's relay list is user-editable and
+/// most circles carry several, so "one good relay makes the round good" would
+/// let a single flaky entry silently cost the circle whatever only it held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_finished_cannot_vouch_for_one_that_was_cut_off() {
+    let honest = SeededRelay::run().await.without_negentropy().await;
+    let flaky = SeededRelay::run().await.without_negentropy().await;
+    let cut = TamperedRelay::in_front_of(&flaky.url, Tamper::CutAtEose { forward_first: 1 }).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![honest.url.clone(), cut.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    // Disjoint stores at the SAME timestamps, so both relays bottom out at the
+    // same second and the chase's confirming round asks both of them the same
+    // question. Read in full, that round completes the window; that is what
+    // makes the hold below attributable to the cut and to nothing else.
+    let newest = now_secs() - 60;
+    let each = 3;
+    honest.seed(&unparseable_window(&h, each, newest)).await;
+    flaky.seed(&unparseable_window(&h, each, newest)).await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth,
+        each * 2,
+        "precondition: BOTH relays handed over their whole store, so the window \
+         is held on the strength of one missing end-of-stored-events alone"
+    );
+    assert_eq!(out.windows_truncated, 1);
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "one relay finishing says nothing about what the other still had to send"
+    );
+}
+
+/// A relay whose delivery is cut off on EVERY sweep holds the cursor for the
+/// sweep it happened in — and must not hold it for ever.
+///
+/// The freeze needs neither an adversary nor an exotic relay: a page that never
+/// reaches its `EOSE` is what this device's own intake cap produces against a
+/// relay that overruns a REQ's `limit`, what a relay behind a lossy link
+/// produces, and what one entry in a user-editable relay list produces by
+/// omitting six bytes. The evidence then repeats on the next sweep, and the one
+/// after: the cursor never moves, the window only grows, and the circle is out
+/// of service permanently — strictly worse than the residual the hold was
+/// protecting, and free to cause.
+///
+/// So the hold is a delay: after enough consecutive sweeps held on nothing but
+/// that evidence, the offending relay is treated as UNREACHED, which is the
+/// treatment a relay that answered nothing at all already gets. Both halves are
+/// asserted here, because either alone is satisfied by a broken implementation
+/// — one by a sweep that never holds, the other by a sweep that never advances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_cut_off_on_every_sweep_holds_the_cursor_but_not_for_ever() {
+    let honest = SeededRelay::run().await;
+    let backing = SeededRelay::run().await;
+    // Sends every EVENT twice, so it answers with more than the REQ's own limit
+    // and trips THIS device's intake cap. The read then stops short of the
+    // relay's `EOSE` — a cut-off delivery with no adversary, no dropped socket,
+    // and nothing that varies between sweeps.
+    let broken = TamperedRelay::in_front_of(&backing.url, Tamper::DoubleEveryEvent).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![honest.url.clone(), broken.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    // Dated inside the resubscribe buffer, so an advanced cursor still asks for
+    // them: the cut-off recurs on every sweep instead of ageing out of the
+    // window, which is what makes "not for ever" a property of the rule rather
+    // than of the calendar. Deep enough that DOUBLING the page overruns a
+    // 500-event REQ; if that page limit ever grows, the first assertion below
+    // fails loudly rather than quietly staging nothing.
+    let newest = now_secs() - 5;
+    honest.seed(&unparseable_window(&h, 3, newest)).await;
+    backing.seed(&stacked_window(&h, 5, 51, newest)).await;
+
+    // The wake budget a background catch-up actually gets: a tolerance that only
+    // works when a sweep may run for a minute would not work at all, because one
+    // relay that never answers costs a fetch timeout per round.
+    let mut advanced_on: Option<usize> = None;
+    let mut still_unfinished = false;
+    for sweep in 1..=6 {
+        let out = sweep_over(&fx.alice, &relay_mgr).await;
+        if sweep == 1 {
+            assert_eq!(
+                fx.alice_cursor(),
+                None,
+                "a page nobody said was finished is a prefix of an unknown \
+                 whole, so the sweep it arrived in must hold: whatever that \
+                 relay had not sent is reachable only while `since` stays below \
+                 it"
+            );
+        }
+        if advanced_on.is_none() && fx.alice_cursor().is_some() {
+            advanced_on = Some(sweep);
+            // The relay is still being cut off on the sweep that advanced, so
+            // the advance is the tolerance running out and not the relay
+            // quietly healing.
+            still_unfinished = out.relay_errors >= 1;
+        }
+    }
+
+    let advanced_on = advanced_on.unwrap_or_else(|| {
+        panic!(
+            "six sweeps and the cursor never moved: one relay that omits its \
+             end-of-stored-events has frozen this circle, and every later sweep \
+             will re-fetch a window that only grows"
+        )
+    });
+    assert!(
+        advanced_on > 1,
+        "...but not on the first sweep either, or the hold is not real"
+    );
+    assert!(
+        still_unfinished,
+        "precondition: that relay had still not finished a read when the sweep \
+         advanced, so the advance is the bounded tolerance and not the fixture \
+         healing itself"
+    );
+}
+
+/// A relay that answers only a LATER page of the chase must not be counted
+/// towards completeness.
+///
+/// Every page but the first is bounded above by the previous page's boundary, so
+/// a relay that produced nothing for the first page and then answers a chase
+/// page was never asked for anything ABOVE that boundary. Reading its short
+/// answer as "drained" advances the cursor over the part of its store nobody
+/// requested — reachable inside a single chain, and needing no attacker: one
+/// relay slow to answer the first REQ is enough.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_answers_only_a_later_page_cannot_complete_the_window() {
+    let now = now_secs();
+    let honest = SeededRelay::run().await;
+    // Serves anything the chase asks for, nothing the opening page does.
+    // (Refuses a REQ whose `until` is at or above this: the window's
+    // unbounded-looking FIRST page, and nothing beneath it.)
+    let serve_below = stamp(now - 30);
+    let late = SeededRelay::judging(move |query| {
+        if query.until.is_some_and(|until| until < serve_below) {
+            Admits::Serve
+        } else {
+            Admits::Refuse
+        }
+    })
+    .await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![honest.url.clone(), late.url.clone()]).await;
+    let h = hex::encode(fx.nostr_group_id);
+
+    // The honest relay holds a page and a half, so the first page is truncated
+    // and the chase's boundary lands at its bottom, `PAGE_LIMIT - 1` s below its
+    // newest event.
+    let honest_backlog = PAGE_LIMIT + 88;
+    let honest_newest = now - 60;
+    honest
+        .seed(&unparseable_window(&h, honest_backlog, honest_newest))
+        .await;
+    let boundary_secs = honest_newest - i64::try_from(PAGE_LIMIT - 1).unwrap();
+
+    // The late relay holds events on BOTH sides of that boundary: three below it
+    // (which the chase page reaches, so it speaks) and three above it (which
+    // only the first page would have covered, so they are never requested at
+    // all — this is the loss).
+    let below = unparseable_window(&h, 3, boundary_secs - 40);
+    let above = unparseable_window(&h, 3, now - 100);
+    late.seed(&below).await;
+    late.seed(&above).await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.events_rejected_pre_auth,
+        honest_backlog + below.len(),
+        "precondition: exactly the honest backlog plus the late relay's three \
+         events BELOW the boundary may have been retrieved — its three above it \
+         were requested by nobody, which is the whole point"
+    );
+    assert_eq!(
+        out.windows_truncated, 1,
+        "a relay that was silent for the opening page and then answers a chase \
+         page has given an answer about a range narrower than the window; the \
+         window cannot be called complete on the strength of it"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "and the cursor must hold, so the next sweep asks this relay for the \
+         whole window again"
+    );
+}
+
+/// Two DEPENDENT commits split across pages: the later one arrives FIRST, and
+/// what the sweep does with it.
+///
+/// Pages descend, so a chase hands the engine a chain of commits backwards. That
+/// is the ordering cost the per-page ingest pays (`fetch_and_ingest` argues why
+/// it is worth paying), and nothing else drives it: every other paging test here
+/// uses envelopes the pre-engine parse refuses, which can have no predecessor at
+/// all.
+///
+/// A `kind:445`'s OUTER layer is keyed by the MLS exporter of the epoch it was
+/// SENT in, so a commit authored one epoch ahead of the receiver does not reach
+/// the inner MLS layer: it fails to peel, and the engine retains it
+/// (`TransportDeferred`). The sweep therefore does NOT hold the cursor at it —
+/// holding would freeze every client temporarily unable to decrypt.
+///
+/// MDK retries that row only inside an advance and schedules none for it,
+/// so the predecessor landing a page later is what has to re-drive it: its epoch
+/// change owes the group an advance, and the pair converges inside the sweep
+/// that fetched it (C7, `docs/MDK_UPSTREAM_TRACKER.md`). The wake's own time is
+/// spent when the sweep ends, so no advance of its closing hold can be what
+/// converges them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_dependent_commits_split_across_pages_converge_in_the_sweep_that_fetched_them() {
+    // Two events per page, so the two commits land in pages of their own below
+    // two filler events.
+    let relay = SeededRelay::with_cap(2).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let bob_epoch_before = epoch(&fx.bob, &fx.group);
+
+    // Alice adds Charlie and then removes him: a chain of two, dated seconds
+    // apart so that which one the relay serves first is a fact about their
+    // dates rather than a tie-break.
+    let charlie = CircleMember::new();
+    let (add, _) = fx
+        .alice
+        .circle
+        .add_members_for_test(&fx.group, &[invitable(&charlie).await])
+        .await
+        .expect("alice adds charlie");
+    relay.hold_only(&[]).await;
+    let removed = fx
+        .alice
+        .circle
+        .remove_members_driven(&fx.group, &[charlie.pubkey_hex()])
+        .await
+        .expect("alice removes charlie");
+    assert_eq!(removed.status, EvolutionStatus::Confirmed, "premise");
+    let remove = relay.group_messages().await.remove(0);
+    let second_secs = now_secs() - 40;
+    // Two filler events above both commits, so page 1 is spent on them, page 2
+    // delivers the SECOND commit alone and page 3 its predecessor.
+    relay
+        .hold_only(&[
+            dated(&add, stamp(second_secs - 1)),
+            dated(&remove, stamp(second_secs)),
+        ])
+        .await;
+    relay
+        .seed(&unparseable_window(
+            &hex::encode(fx.nostr_group_id),
+            2,
+            second_secs + 2,
+        ))
+        .await;
+
+    let out = run_catchup_in_background(&fx.bob.circle, &relay_mgr, AMPLE_SECS, WINDOW_SPENT).await;
+
+    assert_eq!(out.circles_swept, 1);
+    assert_eq!(
+        out.events_rejected_pre_auth, 2,
+        "precondition: both fillers must have been retrieved, or the commits \
+         were never split across pages and nothing below is about ordering"
+    );
+    assert_eq!(
+        out.events_applied, 2,
+        "precondition: both commits reached the engine and got a verdict from it"
+    );
+    assert_eq!(
+        epoch(&fx.bob, &fx.group),
+        bob_epoch_before + 2,
+        "the later commit cannot peel on arrival — its outer layer is keyed by \
+         an epoch Bob had not reached — so the predecessor's epoch change a page \
+         later must re-drive it inside this sweep"
+    );
+    assert!(
+        !roster(&fx.bob, &fx.group).contains(&charlie.pubkey_hex()),
+        "which is visible in the roster: the removal has taken effect"
+    );
+    assert_eq!(
+        out.events_deferred, 0,
+        "and it is NOT a deferral: the sweep deliberately does not hold the \
+         cursor at an envelope the engine retains"
+    );
+    assert_eq!(
+        out.windows_truncated, 0,
+        "the chase itself finished, so the out-of-order delivery cost the window \
+         nothing"
+    );
+    assert!(
+        fx.bob_cursor().is_some_and(|ms| ms > second_secs * 1000),
+        "so the cursor passes both commits, both of them applied",
+    );
+}
+
+/// A relay the FIRST page could not REACH must not freeze the window when a
+/// later page reaches it.
+///
+/// This is the complement of
+/// `a_relay_that_answers_only_a_later_page_cannot_complete_the_window`, and what
+/// separates them is whether the relay was ASKED. A relay that answered "nothing
+/// in this range" about the whole window and then speaks about a narrower one
+/// has contradicted itself, and must not help call the window complete. A relay
+/// the fetch never got a socket to answered nothing about anything: it is the
+/// unreachable relay `cursor_advance_ms` deliberately advances past, and reading
+/// its later answer as a contradiction turns one slow connect into a frozen
+/// circle.
+///
+/// That needs no attacker and no exotic relay. `fetch_events_per_relay` reports
+/// a handshake that did not complete inside its connection timeout exactly like
+/// an empty answer — `responded == false`, no events — and the background wake
+/// builds a FRESH relay pool every time it runs, so page 1 is always that pool's
+/// first connect to a relay and page 2 is a retry. A relay whose first connect
+/// reliably needs longer than the timeout (a cold DNS lookup, a radio still
+/// leaving idle) is then silent on page 1 and speaks on page 2 on EVERY wake:
+/// the window never completes, the cursor never advances, and the backlog grows
+/// unfinishable — a self-inflicted outage, permanent, and nobody's doing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_unreachable_for_the_first_page_does_not_freeze_the_window() {
+    let relay = SeededRelay::run().await;
+    // The SAME relay behind a cold front door, so the two entries hold the same
+    // events and the only difference between them is that one missed page 1.
+    let cold = ColdFirstConnect::in_front_of(&relay.url).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone(), cold.url.clone()]).await;
+
+    // Dated a minute back so the first round has somewhere to descend TO: a
+    // window whose whole content sits in the sweep's opening second cannot be
+    // completed by any relay (see the module docs' paging section), which would
+    // make the assertions below unreachable for a reason this test is not about.
+    let newest_secs = now_secs() - 60;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), 3, newest_secs);
+    relay.seed(&window).await;
+
+    let out = sweep_over(&fx.alice, &relay_mgr).await;
+
+    assert_eq!(
+        out.relay_errors, 1,
+        "precondition: exactly one fetch must have gone unanswered — the cold \
+         relay's FIRST page — or this test is not driving the sequence it \
+         describes"
+    );
+    assert_eq!(
+        out.events_rejected_pre_auth,
+        window.len(),
+        "precondition: the window itself must have been retrieved in full, so \
+         nothing below is explained by an empty fetch"
+    );
+    assert_eq!(
+        out.windows_truncated, 0,
+        "a relay that could not be REACHED for the opening page has said nothing \
+         to contradict; the window it never entered must still be able to \
+         complete"
+    );
+    assert!(
+        fx.alice_cursor()
+            .is_some_and(|cursor| cursor > newest_secs * 1000),
+        "and the cursor must advance past the window it did retrieve — holding \
+         here would repeat on every wake, because every wake's first page is a \
+         cold connect; got {:?}",
+        fx.alice_cursor(),
+    );
+}
+
+/// A chase that spends the whole wake budget must still APPLY the pages it
+/// managed to fetch.
+///
+/// The deadline is the real bound on a long chase (eight sequential rounds do
+/// not fit a 20–25 s wake), so a badly backlogged circle routinely runs out of
+/// time mid-chase. Fetching every page before ingesting any turns that into a
+/// livelock: the deadline lands during the chase, the ingest loop then defers
+/// every fetched event without touching one of them, and the next wake — with
+/// the cursor untouched and the same backlog waiting — repeats it. The circle
+/// never converges, so a stranded commit stays stranded however many wakes go by.
+///
+/// The relay serves the first page and never answers the second, so the
+/// budget runs out mid-chase on any machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chase_that_spends_the_wake_budget_still_applies_what_it_fetched() {
+    let newest_secs = now_secs() - 60;
+    let (_never, unanswered) = watch::channel(false);
+    let serve_above = stamp(newest_secs);
+    let relay = SeededRelay::judging(move |query| {
+        if query.until.is_some_and(|until| until < serve_above) {
+            Admits::Once(unanswered.clone())
+        } else {
+            Admits::Serve
+        }
+    })
+    .await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    let backlog = 5 * PAGE_LIMIT;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, newest_secs);
+    relay.seed(&window).await;
+
+    let out = run_catchup_in_background(&fx.alice.circle, &relay_mgr, 3, MAY_NOT_SEND).await;
+
+    assert!(
+        out.deadline_hit,
+        "precondition: the wake budget must really have run out mid-chase"
+    );
+    // Deliberately "> 0" and not a page count. What the livelock was is
+    // "applied NOTHING", and this counter can only be reached by an event that
+    // really went through the sweep's ingest. A floor of one whole page would
+    // instead be asserting that this machine can ingest 500 events inside the
+    // budget the fetch left over.
+    assert!(
+        out.events_rejected_pre_auth > 0,
+        "a sweep that spent its budget fetching must still have ingested what it \
+         fetched — applying nothing at all means the next wake starts exactly \
+         here and the circle never converges"
+    );
+    assert!(
+        out.events_rejected_pre_auth < backlog,
+        "precondition: the chase must really have been cut short, or this proves \
+         nothing about a deadline landing mid-chase"
+    );
+    assert_eq!(
+        out.windows_truncated, 1,
+        "the window is still incomplete, so progress on the ingest side must not \
+         have bought it a cursor advance"
+    );
+    assert_eq!(fx.alice_cursor(), None, "and the cursor holds");
+}
+
+/// A sweep whose OPENING fetch outlives the entire wake budget still applies one
+/// event.
+///
+/// The test above places the deadline mid-chase. Starve the budget further — a
+/// loaded phone, a slow relay — and the opening fetch alone spends the whole
+/// wake. The ingest loop then reaches its very first event already out of time;
+/// were it to defer the page it just paid for, the next wake would re-fetch the
+/// same page and repeat it, so the circle would never converge however many
+/// wakes pass.
+///
+/// The relay answers the page only once the budget, counted from its own
+/// receipt of the REQ, is over: the sweep's deadline was set before it sent
+/// that REQ, so it has passed on any machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fetch_that_outlives_the_whole_budget_still_applies_one_event() {
+    const BUDGET_SECS: u64 = 1;
+    let relay = SeededRelay::judging(|_| Admits::OnceIn(Duration::from_secs(BUDGET_SECS))).await;
+    let relay_mgr = RelayManager::new();
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    let backlog = 4;
+    let window = unparseable_window(&hex::encode(fx.nostr_group_id), backlog, now_secs() - 60);
+    relay.seed(&window).await;
+
+    let out =
+        run_catchup_in_background(&fx.alice.circle, &relay_mgr, BUDGET_SECS, MAY_NOT_SEND).await;
+
+    assert!(
+        out.deadline_hit,
+        "precondition: the budget must really have expired during the fetch"
+    );
+    assert_eq!(
+        out.events_rejected_pre_auth, 1,
+        "the sweep spent its whole budget fetching this page, so it must apply \
+         one of it — applying none leaves the next wake starting exactly here, \
+         re-fetching exactly this, forever"
+    );
+    assert_eq!(
+        out.events_deferred,
+        backlog - 1,
+        "and exactly one: the floor redeems the fetch, it does not license \
+         ingesting the rest of the page past the deadline"
+    );
+    assert_eq!(
+        fx.alice_cursor(),
+        None,
+        "the tail it did NOT reach still holds the advance"
+    );
+}
+
+/// A genuine peer location that lands in a LATER page is still applied, still
+/// persisted, and still leaves a completed window behind it.
+///
+/// Every other paging test here is built from envelopes the pre-engine parse
+/// refuses, which isolates the paging rule but never puts a real MLS message
+/// through a chase. Two things need it. The chase now feeds the engine page by
+/// page, newest page first, so a genuine event in the OLDEST page is delivered
+/// after events that are newer than it — the ordering cost of ingesting as we go
+/// rather than banking the whole union. And a relay serving two events at a time
+/// is the clamped shape that a size-driven chase never chases at all: it hands
+/// back the newest two, looks drained, and the location three pages down is
+/// never fetched by this or any later sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_genuine_location_in_a_later_page_is_still_applied_and_persisted() {
+    // Two events per page, so four events make a four-round chase — no
+    // 500-event seeding needed to reach one.
+    let relay = SeededRelay::with_cap(2).await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+
+    // Three unparseable events, one per second, all NEWER than the location, so
+    // the location is the OLDEST thing in the window and the chase reaches it
+    // only on its third page.
+    let loc_secs = now_secs() - 60;
+    let newest_junk = loc_secs + 3;
+    relay
+        .hold_only(&[fix_at(&fx, &fx.bob, 48.858_37, 2.294_481, loc_secs).await])
+        .await;
+    relay
+        .seed(&unparseable_window(
+            &hex::encode(fx.nostr_group_id),
+            3,
+            newest_junk,
+        ))
+        .await;
+
+    let out = sweep(&fx.alice).await;
+
+    assert_eq!(
+        out.events_applied, 1,
+        "the genuine location must reach the engine even though three newer \
+         events were handed over before it"
+    );
+    assert_eq!(
+        out.events_rejected_pre_auth, 3,
+        "precondition: all three newer events must have been retrieved too, or \
+         the location was not in a later page at all"
+    );
+    assert_eq!(out.events_deferred, 0);
+    assert_eq!(
+        out.windows_truncated, 0,
+        "and the chase finished, so the out-of-order delivery cost the window \
+         nothing"
+    );
+
+    let rows = fx.alice_peer_locations();
+    assert_eq!(rows.len(), 1, "exactly one peer row");
+    assert!(rows[0].sender_pubkey == fx.bob.pubkey_hex(), "bob's");
+    assert!((rows[0].latitude - 48.858_37).abs() < 1e-9);
+    assert!((rows[0].longitude - 2.294_481).abs() < 1e-9);
+
+    assert!(
+        fx.alice_cursor()
+            .is_some_and(|cursor| cursor > newest_junk * 1000),
+        "and the completed window advances past everything it retrieved",
+    );
+}
