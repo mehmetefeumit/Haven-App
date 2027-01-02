@@ -379,7 +379,11 @@ async fn the_fanout_driver_tolerates_rows_deleted_by_disband() {
     let _dials = NoOtherDial::armed().await;
     let (one, two) = (ScriptedRelay::start(), ScriptedRelay::start());
     let (admin, others, group) = split(circle_on(3, &[&one, &two]).await);
-    two.on_publish(|_| Verdict::HangUp);
+    // A change is confirmed on the first acknowledgement, and a frame written
+    // to the other relay by then could still be unread: that relay is not
+    // reached until the drive below.
+    let (reachable, dials) = watch::channel(false);
+    two.hold_dials(dials);
     let removed = admin
         .circle
         .remove_members_driven(&group, &[others[1].pubkey_hex()])
@@ -392,11 +396,14 @@ async fn the_fanout_driver_tolerates_rows_deleted_by_disband() {
     );
     let commit = group_messages(&one).pop().expect("the removal's commit");
     assert!(
-        records_of(&admin, &group).await.len() == 1 && owns_event(&commit.id, commit.kind),
+        records_of(&admin, &group).await.len() == 1
+            && owns_event(&commit.id, commit.kind)
+            && two.connections() == 0,
         "premise: the commit is still owed to the second relay"
     );
+    reachable.send_replace(true);
 
-    // The second relay is asked again, and keeps the drive waiting.
+    // The second relay is asked, and keeps the drive waiting.
     let (answer, held) = watch::channel(false);
     let (arrived, mut arrivals) = mpsc::unbounded_channel();
     two.on_publish(move |event| {
@@ -413,6 +420,10 @@ async fn the_fanout_driver_tolerates_rows_deleted_by_disband() {
             "premise: the drive sent the second relay something else"
         ),
     }
+    // Nor is the disband's own commit written to it: its answer to the drive
+    // ends the connection, and the next one is held.
+    let (reachable, dials) = watch::channel(false);
+    two.hold_dials(dials);
     let mut ending = Box::pin(disband(&admin, &group, &one));
     assert!(
         futures::poll!(ending.as_mut()).is_pending(),
@@ -431,6 +442,11 @@ async fn the_fanout_driver_tolerates_rows_deleted_by_disband() {
     );
     two.on_publish(|_| Verdict::Keep);
     let offers = (one.offers(), two.offers());
+    assert_eq!(
+        offers.1, 1,
+        "premise: the second relay was sent the drive's frame alone"
+    );
+    reachable.send_replace(true);
     for _ in 0..2 {
         later(&admin, HOUR_MS).await;
     }
