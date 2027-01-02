@@ -2256,7 +2256,7 @@ fn assert_the_live_planes_drive_asks_its_leash_first() {
             && drive
                 .matches(
                     "letretry=self.parked_retry_owed.swap(false,Ordering::SeqCst);\
-                     let(advanced,cut)=self\
+                     let(advanced,cut,unmade)=self\
                      .drive_circles(&mutdrive,&leash,clock,deadline_ms,retry,&mutowed)",
                 )
                 .count()
