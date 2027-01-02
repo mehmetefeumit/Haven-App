@@ -1019,6 +1019,10 @@ async fn catchup_a_window_of_only_undecryptable_events_still_advances() {
         "precondition: the sweep handed the engine the junk, which it kept unopened"
     );
     assert_eq!(
+        out.events_applied, 2,
+        "precondition: the engine answered for both events the relay held, the kept and the judged"
+    );
+    assert_eq!(
         out.events_deferred, 0,
         "an engine verdict is not a deferral"
     );
