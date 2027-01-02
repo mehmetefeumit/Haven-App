@@ -430,7 +430,11 @@ async fn a_req_the_pool_deleted_is_re_issued_once_after_auth() {
     exactly_one_more_req(Gate::default()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// On one thread, so that the pool keeps the REQ: it records one just after
+/// sending it, and a relay's refusal handled on another thread between the two
+/// finds no record to keep. That case is
+/// `an_inbox_req_the_pool_does_not_resend_after_auth_is_still_asked_again`.
+#[tokio::test]
 async fn a_req_the_pool_kept_is_resent_by_the_pool_alone_after_auth() {
     exactly_one_more_req(Gate {
         unwrapped: true,

@@ -250,6 +250,9 @@ pub const BACKOFF_MAX_SECS: u64 = 30;
 /// the relay's policy does: the 30 s throttle would ask a relay that has said
 /// no, again, a hundred and twenty times an hour, each time across the whole
 /// inbox lookback.
+///
+/// A re-issue behind the pool's own resend of a REQ it kept waits it too, until
+/// the relay's `EOSE` (`RepairQueue::note_answered`).
 pub const GATED_BACKOFF_MIN_SECS: u64 = 60;
 
 /// Cap on the gated backoff (seconds).
