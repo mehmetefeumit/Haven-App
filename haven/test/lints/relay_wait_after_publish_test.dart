@@ -9,7 +9,8 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
-/// Waits that must be open before the event, by file, with how many.
+/// Waits opened before the event on purpose, by file, with how many. Each still
+/// rests on strfry's push.
 const _openedFirst = <String, int>{
   // The publish is started by a provider and has no answer to await.
   'integration_test/relay_customization_trigger_test.dart': 1,
