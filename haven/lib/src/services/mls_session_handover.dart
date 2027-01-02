@@ -199,6 +199,28 @@ bool appIsResumed() {
   }
 }
 
+/// Whether a view of the app is on screen right now, focused or not:
+/// `resumed`, or the `inactive` of a split-screen neighbour, the notification
+/// shade or Control Center.
+///
+/// What the two foreground publishers ask before sealing a location without
+/// the background's permission: both platforms count such an app as in use,
+/// and the user is told that an open Haven does not pause. Never the claim
+/// handed across the FFI ([appIsResumed]), and it fails closed like that one:
+/// an unset state, `hidden`, `paused`, `detached` and a missing binding all
+/// answer `false`. One `inactive` is not on screen: an iOS process started in
+/// the background that a scene has connected to reads it until the user opens
+/// the app, and nothing in Dart tells the two apart.
+bool appIsVisible() {
+  try {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+  } on Object {
+    return false;
+  }
+}
+
 /// How the UI asks the Android foreground service to give the MLS session
 /// back without being stopped.
 ///

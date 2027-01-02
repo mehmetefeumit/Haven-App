@@ -18,7 +18,7 @@ import 'package:haven/src/providers/service_providers.dart';
 import 'package:haven/src/providers/sharing_health_provider.dart';
 import 'package:haven/src/services/circle_service.dart';
 import 'package:haven/src/services/location_sharing_service.dart';
-import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
+import 'package:haven/src/services/mls_session_handover.dart' show appIsVisible;
 import 'package:haven/src/services/profile_service.dart';
 import 'package:haven/src/services/publish_stagger.dart';
 import 'package:haven/src/utils/log_alias.dart';
@@ -321,9 +321,9 @@ final locationPublisherProvider = FutureProvider<int>((ref) async {
         );
         break;
       }
-      // Away from the user, only under the choice that lets this device
+      // Off screen, only under the choice that lets this device
       // share there, read after the token.
-      if (!appIsResumed() &&
+      if (!appIsVisible() &&
           (sendsEpoch == null || !ref.read(backgroundSharingProvider))) {
         debugPrint('[LocationPublish] left behind — stopping');
         break;

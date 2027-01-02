@@ -1475,6 +1475,16 @@ class _MapShellState extends ConsumerState<MapShell>
   void initState() {
     super.initState();
     _excursions = ref.read(systemActivityExcursionsProvider);
+    _departure = FrontDeparture(
+      startedInFront: appIsResumed(),
+      leaveFront: () =>
+          (mounted ? ref.read(subscriptionServiceProvider) : _liveSync)
+              ?.leaveFront(),
+      backgroundSharing: () => ref.read(backgroundSharingProvider),
+      endBackgroundSends: () =>
+          (mounted ? ref.read(relayServiceProvider) : _publishPool)
+              ?.endBackgroundSends(),
+    );
     WidgetsBinding.instance.addObserver(this);
     _startTimers(atMount: true);
     if (liveSyncEnabled) _networkReconnector.startAtMount();
@@ -2530,23 +2540,16 @@ class _MapShellState extends ConsumerState<MapShell>
   }
 
   /// What tells the session and the background sends that the app has left.
-  late final FrontDeparture _departure = FrontDeparture(
-    leaveFront: () =>
-        (mounted ? ref.read(subscriptionServiceProvider) : _liveSync)
-            ?.leaveFront(),
-    backgroundSharing: () => ref.read(backgroundSharingProvider),
-    endBackgroundSends: () =>
-        (mounted ? ref.read(relayServiceProvider) : _publishPool)
-            ?.endBackgroundSends(),
-  );
+  late final FrontDeparture _departure;
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _departure.onState(state);
-    // `inactive`/`hidden` are deliberately not distinct from paused/resumed:
-    // iOS always sandwiches `inactive` between the two authoritative states,
-    // so gating on paused/resumed alone cannot strand the foreground-active
-    // hint.
+    // Nothing below acts on `inactive` or `hidden`. A visible Haven goes on
+    // sharing when it only loses the focus, and what may not wait for the
+    // `paused` behind a `hidden` is the departure above. The
+    // foreground-active hint moves with paused/resumed alone: every way out
+    // ends in the one, and every return to the focus in the other.
     //
     // `detached` IS distinct, and is handled below — it is the only lifecycle
     // signal that says this isolate is going away while it can still act.
@@ -3202,8 +3205,8 @@ class _MapShellState extends ConsumerState<MapShell>
   // await returns, the pause has then run, and what this method has not yet
   // done — ending the handoff, the heal, every timer — must not land on top
   // of it. It stops for a later pause (or resume) only: an app that is merely
-  // `inactive` again is still on screen, and a detach reaches this shell
-  // behind the `paused` the framework dispatches ahead of it.
+  // `inactive` again is still on screen and still shares, and a `hidden` or a
+  // detach reaches this shell with the `paused` of the same departure.
   Future<void> _onResumed() async {
     final turn = _lifecycleTurn;
     // The pause closed the location service's in-memory cache; nothing is
@@ -3230,8 +3233,9 @@ class _MapShellState extends ConsumerState<MapShell>
     // instant and is still running 1-3 s later when the user comes back.
     _foregroundOwnsEngine = true;
     // And what the flag cannot reach: a background call past its last read of
-    // it, waiting for the session, sends nothing new.
-    ref.read(relayServiceProvider).endBackgroundSends();
+    // it, waiting for the session, sends nothing new. A return from `inactive`
+    // alone has none, and ends nothing of what Haven sent while visible.
+    _departure.comeBack();
     // Take the publish ticks back from the burst coordinator. This one line is
     // the whole of "the foreground publishes directly": with no sink a tick is
     // published here and now, over the engine's own standing subscription,

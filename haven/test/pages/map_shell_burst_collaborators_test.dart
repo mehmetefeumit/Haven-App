@@ -57,7 +57,8 @@ import '../helpers/direct_statements.dart';
 // second thing to keep correct about the same source.
 import 'map_shell_location_access_lifecycle_test.dart' show methodBlock;
 
-/// Whether `_onResumed` in [source] always ends the background's sends before
+/// Whether `_onResumed` in [source] always tells the departure of the return,
+/// which ends the background's sends (`front_departure_test.dart`), before
 /// its first `await` and before it takes the publish ticks back.
 bool resumeEndsSends(String source) {
   final block = methodBlock(
@@ -65,7 +66,7 @@ bool resumeEndsSends(String source) {
     className: '_MapShellState',
     method: '_onResumed',
   );
-  const end = 'ref.read(relayServiceProvider).endBackgroundSends()';
+  const end = '_departure.comeBack()';
   final ends = directStatements(block).where((s) => s.source == end);
   if (ends.isEmpty) return false;
   final at = ends.first.offset;
@@ -713,7 +714,7 @@ class _S {
     });
 
     test('an end a resume may not reach, or reaches late, is refused', () {
-      const end = 'ref.read(relayServiceProvider).endBackgroundSends();';
+      const end = '_departure.comeBack();';
       const sink = 's.setTickSink(null);';
       bool passes(String body) => resumeEndsSends(
         'class _MapShellState { Future<void> _onResumed() async { $body } }',

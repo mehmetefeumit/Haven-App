@@ -15,7 +15,8 @@ import 'package:haven/src/providers/background_location_provider.dart';
 import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/front_departure.dart';
-import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
+import 'package:haven/src/services/mls_session_handover.dart'
+    show appIsResumed, appIsVisible;
 import 'package:haven/src/services/nostr_relay_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -29,10 +30,11 @@ const _paused = AppLifecycleState.paused;
 const _detached = AppLifecycleState.detached;
 
 /// The shell's use of a departure: every state heard, and a pause or a detach
-/// leaving again from its own handler.
+/// leaving again from its own handler, and a resume coming back.
 class _Shell {
-  _Shell({this.sharing = _off, bool failing = false}) {
+  _Shell({this.sharing = _off, bool failing = false, bool inFront = true}) {
     departure = FrontDeparture(
+      startedInFront: inFront,
       leaveFront: () {
         log.add('leaveFront');
         if (failing) throw StateError('group 0xdeadbeefcafe at wss://x.test');
@@ -56,6 +58,7 @@ class _Shell {
     log.clear();
     departure.onState(state);
     if (state == _paused || state == _detached) answered = departure.leave();
+    if (state == _resumed) departure.comeBack();
     return List.of(log);
   }
 }
@@ -116,7 +119,7 @@ const _sealed = SealOutcomeFfi(
 void main() {
   final binding = TestWidgetsFlutterBinding.ensureInitialized();
 
-  for (final first in const [_inactive, _hidden, _paused, _detached]) {
+  for (final first in const [_hidden, _paused, _detached]) {
     group('leaving through ${first.name}', () {
       test('with sharing off: the session is told, then the sends end, both '
           'in the dispatch', () {
@@ -146,7 +149,7 @@ void main() {
 
   test('a session that cannot be told still has its sends ended', () {
     final logs = LogCapture.install();
-    expect(_Shell(failing: true).dispatch(_inactive), ['leaveFront', 'end']);
+    expect(_Shell(failing: true).dispatch(_hidden), ['leaveFront', 'end']);
     logs.assertNoNeedles(['deadbeefcafe', 'wss://x.test']);
   });
 
@@ -157,26 +160,78 @@ void main() {
     }
   });
 
+  test('losing the focus alone is no departure, whatever the user shares, '
+      'and the return from it ends nothing', () {
+    for (final sharing in <bool Function()>[
+      () => false,
+      () => true,
+      () => throw StateError('unread'),
+    ]) {
+      final shell = _Shell(sharing: sharing);
+      for (var glance = 0; glance < 3; glance++) {
+        expect(shell.dispatch(_inactive), isEmpty);
+        expect(shell.dispatch(_resumed), isEmpty);
+      }
+      expect(shell.dispatch(_inactive), isEmpty);
+      expect(shell.dispatch(_hidden).first, 'leaveFront', reason: 'control');
+    }
+  });
+
   test('the way back from a pause is no departure: a burst still running '
-      'keeps its sends', () {
+      'keeps its sends until the user is in front', () {
     final shell = _Shell()
       ..dispatch(_inactive)
       ..dispatch(_hidden)
       ..dispatch(_paused);
     expect(shell.dispatch(_hidden), isEmpty);
     expect(shell.dispatch(_inactive), isEmpty);
-    expect(shell.dispatch(_resumed), isEmpty);
-    expect(shell.dispatch(_inactive), [
+    expect(shell.dispatch(_resumed), ['end']);
+    expect(shell.dispatch(_inactive), isEmpty);
+    expect(shell.dispatch(_hidden), [
       'leaveFront',
       'end',
     ], reason: 'the next time the user leaves is one');
   });
 
-  test('a second state on the way out tells nothing twice, and the pause at '
-      'its end tells again: what ran between may have claimed', () {
-    final shell = _Shell()..dispatch(_inactive);
-    expect(shell.dispatch(_hidden), isEmpty);
-    expect(shell.dispatch(_paused), ['leaveFront', 'end']);
+  test('a return ends the sends a background call waits to make, with '
+      'sharing on too, once for each time away', () {
+    for (final away in const [_hidden, _paused, _detached]) {
+      final shell = _Shell(sharing: () => true)..dispatch(away);
+      expect(shell.dispatch(_resumed), ['end'], reason: away.name);
+      expect(shell.dispatch(_resumed), isEmpty);
+    }
+    expect(_Shell(inFront: false).dispatch(_resumed), [
+      'end',
+    ], reason: 'made while the app was away: a background call may wait');
+    expect(_Shell().dispatch(_resumed), isEmpty);
+  });
+
+  test('on the way out, the departure is made once at `hidden`; the pause '
+      'behind it repeats it, and no token, word or setting tells', () async {
+    final latch = FakeLatch();
+    var told = 0;
+    final departure = FrontDeparture(
+      startedInFront: true,
+      leaveFront: () => told++,
+      backgroundSharing: () => false,
+      endBackgroundSends: latch.endBackgroundSends,
+    );
+    final underWay = latch.sendsEpochNow;
+
+    departure.onState(_inactive);
+    expect(told, 0);
+    expect(latch.mayBeginLocation(underWay), isTrue);
+
+    departure.onState(_hidden);
+    expect((told, latch.sendsEnded), (1, 1));
+    expect(latch.mayBeginLocation(underWay), isFalse);
+
+    departure.onState(_paused);
+    expect((told, latch.sendsEnded), (1, 1), reason: 'the dispatch itself');
+    expect(departure.leave(), isFalse, reason: 'the handler of the pause');
+    expect(latch.mayBeginLocation(underWay), isFalse);
+    final next = await fakeSendsGate(latch: latch).read();
+    expect(latch.mayBegin(next!), isTrue, reason: 'nothing stays latched');
   });
 
   group('a location asked for in front, still waiting as the user leaves', () {
@@ -191,6 +246,7 @@ void main() {
     });
 
     FrontDeparture departure(NostrRelayService service) => FrontDeparture(
+      startedInFront: true,
       leaveFront: () {},
       backgroundSharing: () => sharing,
       endBackgroundSends: service.endBackgroundSends,
@@ -217,9 +273,19 @@ void main() {
       final sealing = seal(service, sendsEpoch: null);
       await pumpEventQueue();
       expect(pool.seals.single.epoch, pool.backgroundSendsEpoch());
+      final shell = departure(service);
 
       binding.handleAppLifecycleStateChanged(_inactive);
-      departure(service).onState(_inactive);
+      shell.onState(_inactive);
+      await pumpEventQueue();
+      expect(
+        pool.seals.single.epoch,
+        pool.backgroundSendsEpoch(),
+        reason: 'the focus alone is gone: the send goes on',
+      );
+
+      binding.handleAppLifecycleStateChanged(_hidden);
+      shell.onState(_hidden);
 
       // No await since the dispatch.
       expect(pool.seals.single.epoch, isNot(pool.backgroundSendsEpoch()));
@@ -235,7 +301,7 @@ void main() {
       );
       final sealing = seal(service, sendsEpoch: null);
       await pumpEventQueue();
-      departure(service).onState(_inactive);
+      departure(service).onState(_hidden);
       expect(pool.seals.single.epoch, pool.backgroundSendsEpoch());
       pool.sealing!.complete(_sealed);
       await sealing;
@@ -255,8 +321,8 @@ void main() {
       final refused = expectLater(sealing, throwsA(isA<Exception>()));
       await pumpEventQueue();
 
-      binding.handleAppLifecycleStateChanged(_inactive);
-      departure(service).onState(_inactive);
+      binding.handleAppLifecycleStateChanged(_hidden);
+      departure(service).onState(_hidden);
       opening.complete(pool);
       await refused;
       await pumpEventQueue();
@@ -274,8 +340,8 @@ void main() {
       );
       final sealing = seal(service, sendsEpoch: null);
       await pumpEventQueue();
-      binding.handleAppLifecycleStateChanged(_inactive);
-      departure(service).onState(_inactive);
+      binding.handleAppLifecycleStateChanged(_hidden);
+      departure(service).onState(_hidden);
       binding.handleAppLifecycleStateChanged(_resumed);
       opening.complete(pool);
       await pumpEventQueue();
@@ -321,13 +387,14 @@ void main() {
       var choice = container.read(backgroundSharingProvider);
       expect(choice, isFalse, reason: 'premise');
       final departure = FrontDeparture(
+        startedInFront: true,
         leaveFront: () {},
         backgroundSharing: () => choice,
         endBackgroundSends: latch.endBackgroundSends,
       );
       for (var away = 1; away <= 3; away++) {
         departure
-          ..onState(_inactive)
+          ..onState(_hidden)
           ..onState(_resumed);
         expect(latch.sendsEnded, away);
       }
@@ -339,27 +406,68 @@ void main() {
       choice = true;
       final gate = fakeSendsGate(latch: latch);
       final sends = await gate.read();
-      departure.onState(_inactive);
+      departure.onState(_hidden);
       expect(latch.sendsEnded, 3);
       expect(latch.mayBegin(sends!), isTrue);
     });
 
-    test('a permission denied stays denied through every departure and '
-        'return', () async {
+    test('a permission the user takes back is obeyed from then on, and '
+        'nothing here gives it again', () async {
       final latch = FakeLatch();
-      final BackgroundSendsRead read = fakeSendsGate(
-        latch: latch,
-        permitted: false,
-      ).read;
+      final permission = FakeSendsPermission();
+      final gate = BackgroundSendsGate(latch: latch, permission: permission);
+      var sharing = true;
       final departure = FrontDeparture(
+        startedInFront: true,
         leaveFront: () {},
-        backgroundSharing: () => true,
+        backgroundSharing: () => sharing,
         endBackgroundSends: latch.endBackgroundSends,
       );
-      for (final state in [_inactive, _paused, _hidden, _resumed, _inactive]) {
-        departure.onState(state);
-        expect(latch.mayBegin((await read())!), isFalse, reason: state.name);
+      Future<bool> mayBegin() async => latch.mayBegin((await gate.read())!);
+
+      departure.onState(_hidden);
+      expect(latch.sendsEnded, 0);
+      expect(await mayBegin(), isTrue, reason: 'granted: sharing goes on');
+
+      final waiting = await gate.read();
+      permission.answer = false;
+      sharing = false;
+      departure
+        ..onState(_resumed)
+        ..onState(_hidden);
+      expect(latch.sendsEnded, 1);
+      expect(
+        latch.mayBegin(waiting!),
+        isFalse,
+        reason: 'asked under the grant',
+      );
+
+      for (var visit = 0; visit < 3; visit++) {
+        for (final state in const [_resumed, _inactive, _hidden, _paused]) {
+          departure.onState(state);
+          if (state == _resumed) departure.comeBack();
+          if (state == _paused) departure.leave();
+          expect(await mayBegin(), isFalse, reason: state.name);
+        }
       }
+      expect(writes, isEmpty);
+
+      permission.answer = true;
+      expect(await mayBegin(), isTrue, reason: 'only the user gives it back');
     });
+  });
+
+  test('what is on screen: resumed or inactive, and nothing else', () {
+    for (final (state, visible) in const [
+      (_inactive, true),
+      (_hidden, false),
+      (_paused, false),
+      (_detached, false),
+      (_resumed, true),
+    ]) {
+      binding.handleAppLifecycleStateChanged(state);
+      expect(appIsVisible(), visible, reason: state.name);
+      expect(appIsResumed(), state == _resumed, reason: state.name);
+    }
   });
 }

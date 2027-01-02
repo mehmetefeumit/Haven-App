@@ -175,24 +175,47 @@ void main() {
       required bool sharing,
       MockRelayService? latch,
       bool sharingUnreadable = false,
+      AppLifecycleState through = AppLifecycleState.hidden,
+      _SpyHealthNotifier? health,
     }) async {
       final env = build(
         [circle],
         latch: latch ?? MockRelayService(),
         sharing: sharing,
         sharingUnreadable: sharingUnreadable,
+        health: health,
       );
       if (!sharingUnreadable) {
         await env.container.read(backgroundSharingLoadedProvider.future);
       }
       final notifier = await ready(env.container);
-      enterLifecycle(AppLifecycleState.inactive);
+      enterLifecycle(through);
       return (
         notifier: notifier,
         container: env.container,
         sealed: env.mock.encryptedMlsGroupIds,
       );
     }
+
+    test('beside a focused neighbour or under the shade Haven is open: with '
+        'background sharing off it seals and records its verdict, and off '
+        'screen neither', () async {
+      for (final (through, sealed) in const [
+        (AppLifecycleState.inactive, 1),
+        (AppLifecycleState.hidden, 0),
+      ]) {
+        enterLifecycle(AppLifecycleState.resumed);
+        final health = _SpyHealthNotifier();
+        final env = await left(
+          sharing: false,
+          through: through,
+          health: health,
+        );
+        await env.notifier.triggerTickForTest();
+        expect(env.sealed, hasLength(sealed), reason: through.name);
+        expect(health.publishOutcomes, hasLength(sealed));
+      }
+    });
 
     test('with background sharing off no location is sealed, at any tick, '
         'until the user turns it on', () async {

@@ -6,7 +6,8 @@ import 'package:haven/src/rust/api.dart';
 import 'package:haven/src/services/background_sends_gate.dart';
 import 'package:haven/src/services/live_sync_resubscriber.dart'
     show kLiveSyncRestartBudget;
-import 'package:haven/src/services/mls_session_handover.dart' show appIsResumed;
+import 'package:haven/src/services/mls_session_handover.dart'
+    show appIsResumed, appIsVisible;
 import 'package:haven/src/services/subscription_service.dart';
 
 /// What a start directly into a burst is given.
@@ -254,8 +255,9 @@ class NostrSubscriptionService implements SubscriptionService {
           foreground: appIsResumed(),
           background: sends,
         );
-        // The departure found no session to tell.
-        if (toldInFront && !appIsResumed()) _leaveFront(engine);
+        // The departure, which a loss of the focus alone is not, found no
+        // session to tell.
+        if (toldInFront && !appIsVisible()) _leaveFront(engine);
       } else {
         await engine.startSessionIntoBurst(
           groups: groups,

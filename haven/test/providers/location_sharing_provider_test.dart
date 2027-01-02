@@ -654,55 +654,83 @@ void main() {
       expect(spy.records, isEmpty);
     });
 
-    for (final (how, sharing, latch, sealed) in [
-      ('with background sharing off', false, MockRelayService.new, 0),
+    for (final (how, through, sharing, latch, sealed) in [
       (
-        'with a token that cannot be read',
+        'on screen without the focus, background sharing off',
+        AppLifecycleState.inactive,
+        false,
+        MockRelayService.new,
+        1,
+      ),
+      (
+        'off screen, background sharing off',
+        AppLifecycleState.hidden,
+        false,
+        MockRelayService.new,
+        0,
+      ),
+      (
+        'off screen, a token that cannot be read',
+        AppLifecycleState.hidden,
         true,
         () => MockRelayService()..latchThrows = StateError('latch'),
         0,
       ),
-      ('with both read and sharing on', true, MockRelayService.new, 1),
+      (
+        'off screen, both read and sharing on',
+        AppLifecycleState.hidden,
+        true,
+        MockRelayService.new,
+        1,
+      ),
     ]) {
-      test('away from the user, $how, $sealed location is sealed', () async {
-        SharedPreferences.setMockInitialValues({
-          kLocationDisclosureAcceptedKey: true,
-          kLocationDisclosureBackgroundAcceptedKey: true,
-          kBackgroundSharingKey: sharing,
-        });
-        final circle = TestCircleFactory.createCircle(
-          mlsGroupId: const [1],
-          nostrGroupId: const [10],
-          members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
-        );
-        final mock = MockCircleService(circles: [circle]);
-        final container = ProviderContainer(
-          overrides: [
-            relayServiceProvider.overrideWithValue(latch()),
-            identityServiceProvider.overrideWithValue(
-              _MockIdentityService(identity: _gateIdentity),
-            ),
-            locationServiceProvider.overrideWithValue(_FixedLocationService()),
-            circleServiceProvider.overrideWithValue(mock),
-            locationSharingServiceProvider.overrideWithValue(
-              LocationSharingService(
-                circleService: mock,
-                relayService: MockRelayService(),
+      test(
+        '$how: $sealed location is sealed, and its verdict recorded',
+        () async {
+          SharedPreferences.setMockInitialValues({
+            kLocationDisclosureAcceptedKey: true,
+            kLocationDisclosureBackgroundAcceptedKey: true,
+            kBackgroundSharingKey: sharing,
+          });
+          final circle = TestCircleFactory.createCircle(
+            mlsGroupId: const [1],
+            nostrGroupId: const [10],
+            members: [TestCircleFactory.createMember(pubkey: _selfPubkey)],
+          );
+          final mock = MockCircleService(circles: [circle]);
+          final spy = _SpyHealthNotifier();
+          final container = ProviderContainer(
+            overrides: [
+              relayServiceProvider.overrideWithValue(latch()),
+              identityServiceProvider.overrideWithValue(
+                _MockIdentityService(identity: _gateIdentity),
               ),
-            ),
-          ],
-        );
-        addTearDown(container.dispose);
-        await container.read(backgroundSharingLoadedProvider.future);
-        enterLifecycle(AppLifecycleState.inactive);
+              locationServiceProvider.overrideWithValue(
+                _FixedLocationService(),
+              ),
+              circleServiceProvider.overrideWithValue(mock),
+              sharingHealthProvider.overrideWith(() => spy),
+              locationSharingServiceProvider.overrideWithValue(
+                LocationSharingService(
+                  circleService: mock,
+                  relayService: MockRelayService(),
+                ),
+              ),
+            ],
+          );
+          addTearDown(container.dispose);
+          await container.read(backgroundSharingLoadedProvider.future);
+          enterLifecycle(through);
 
-        await container.read(locationPublisherProvider.future);
+          await container.read(locationPublisherProvider.future);
 
-        expect(
-          mock.methodCalls.where((c) => c == 'sealLocation'),
-          hasLength(sealed),
-        );
-      });
+          expect(
+            mock.methodCalls.where((c) => c == 'sealLocation'),
+            hasLength(sealed),
+          );
+          expect(spy.records, List.filled(sealed, 'publish'));
+        },
+      );
     }
 
     test(

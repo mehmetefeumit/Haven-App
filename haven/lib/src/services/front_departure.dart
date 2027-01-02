@@ -6,15 +6,18 @@ import 'package:flutter/widgets.dart';
 /// Tells the session and the background sends that the app has left its user,
 /// in the synchronous run of the lifecycle dispatch that said so: no later
 /// run of a pause is early enough, since a call already waiting may go on
-/// before it.
+/// before it. The user is left when no view of the app is visible; one that
+/// only lost the focus (`inactive`) is still in use, and nothing ends there.
 class FrontDeparture {
   /// Creates a departure over its collaborators. Each may throw: the others
-  /// still run.
+  /// still run. [startedInFront] is whether the app is in front as this is made.
   FrontDeparture({
+    required bool startedInFront,
     required void Function() leaveFront,
     required bool Function() backgroundSharing,
     required void Function() endBackgroundSends,
-  }) : _leaveFront = leaveFront,
+  }) : _returnOwesEnd = !startedInFront,
+       _leaveFront = leaveFront,
        _backgroundSharing = backgroundSharing,
        _endBackgroundSends = endBackgroundSends;
 
@@ -22,21 +25,25 @@ class FrontDeparture {
   final bool Function() _backgroundSharing;
   final void Function() _endBackgroundSends;
 
-  /// Whether the last state dispatched was another than `resumed`.
-  bool _away = false;
+  /// Whether the last state dispatched had the app on screen.
+  bool _visible = true;
 
-  /// Hears every dispatched [state]. The first `inactive` or `hidden` after
-  /// `resumed` is a departure. Later ones are not: on the way back from a
-  /// pause they would end the sends of a burst still running. A `paused` or a
-  /// `detached` calls [leave] from its own handler, once it is admitted.
+  /// Whether the app has been away since [comeBack], so that a background
+  /// call may still wait.
+  bool _returnOwesEnd;
+
+  /// Hears every dispatched [state]. A `hidden` reached from a visible state
+  /// is a departure; one on the way back from a pause is not, and would end
+  /// the sends of a burst still running. A `paused` or a `detached` calls
+  /// [leave] from its own handler, once it is admitted.
   void onState(AppLifecycleState state) {
-    final wasAway = _away;
-    _away = state != AppLifecycleState.resumed;
-    if (wasAway) return;
-    if (state == AppLifecycleState.inactive ||
-        state == AppLifecycleState.hidden) {
-      leave();
-    }
+    final wasVisible = _visible;
+    _visible =
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
+    if (_visible) return;
+    _returnOwesEnd = true;
+    if (wasVisible && state == AppLifecycleState.hidden) leave();
   }
 
   /// Tells the session at once and, unless the user shares in the background,
@@ -48,6 +55,16 @@ class FrontDeparture {
     _guarded(() => sharing = _backgroundSharing());
     if (!sharing) _guarded(_endBackgroundSends);
     return sharing;
+  }
+
+  /// At every `resumed`: ends the sends a background call still waits to
+  /// make, whatever the user shares. Nothing when the app only lost the focus
+  /// since the last time: what waits then was asked for in front of the user.
+  /// Never throws.
+  void comeBack() {
+    if (!_returnOwesEnd) return;
+    _returnOwesEnd = false;
+    _guarded(_endBackgroundSends);
   }
 
   static void _guarded(void Function() step) {

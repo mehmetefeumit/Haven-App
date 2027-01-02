@@ -997,17 +997,21 @@ void main() {
       final uses = _UseCollector('_departure');
       unit.accept(uses);
       expect(
-        [for (final use in uses.found) '${use.$1}: ${use.$2}'],
+        [
+          for (final use in uses.found)
+            if (use.$1 != 'initState') '${use.$1}: ${use.$2}',
+        ],
         unorderedEquals([
           'didChangeAppLifecycleState: onState()',
           '_onPaused: leave()',
           '_onDetached: leave()',
+          '_onResumed: comeBack()',
         ]),
       );
       expect(
         source.replaceAll(RegExp(r'\s+'), ' '),
         contains(
-          'FrontDeparture( leaveFront: () => '
+          'FrontDeparture( startedInFront: appIsResumed(), leaveFront: () => '
           '(mounted ? ref.read(subscriptionServiceProvider) : _liveSync) '
           '?.leaveFront(), '
           'backgroundSharing: () => ref.read(backgroundSharingProvider), '
@@ -1022,7 +1026,7 @@ void main() {
         'make, in its first synchronous run', () {
       final resume = _bodyOf(source, '_onResumed').toSource();
       expect(
-        resume.indexOf('ref.read(relayServiceProvider).endBackgroundSends();'),
+        resume.indexOf('_departure.comeBack();'),
         allOf(isNonNegative, lessThan(resume.indexOf('await '))),
       );
     });

@@ -369,7 +369,7 @@ void main() {
       final service = build();
       final starting = start(service);
       await pumpEventQueue();
-      away();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
       service.leaveFront();
       engine.startGate!.complete();
       await starting;
@@ -378,6 +378,20 @@ void main() {
         'leaveFront',
       ], reason: 'the departure itself found no session to tell');
       expect(last('start').foreground, isTrue, reason: 'premise');
+    });
+
+    test('startSession: a loss of the focus alone while it connected is no '
+        'departure', () async {
+      engine.startGate = Completer();
+      final service = build();
+      final starting = start(service);
+      await pumpEventQueue();
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      engine.startGate!.complete();
+      await starting;
+      expect(engine.calls, ['start', 'started']);
+      expect(service.needsForegroundOpen, isFalse);
+      expect(service.endsInFlight, isNull);
     });
 
     for (final (name, ask) in [
