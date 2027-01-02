@@ -21,8 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use catchup_world::{
-    dated, owes_again, resolve, sweep, sweep_over, took_in, world, Admits, OnlyLoopback,
-    SeededRelay, AMPLE_SECS,
+    dated, owes_again, sweep, sweep_over, took_in, world, Admits, OnlyLoopback, SeededRelay,
+    AMPLE_SECS,
 };
 use cgka_traits::maintenance::MonotonicClock;
 use haven_core::circle::CircleManager;
@@ -438,9 +438,8 @@ async fn a_negentropy_session_advertises_nothing_the_device_holds() {
         let opens = wire.frames_of(Dir::ToRelay, "NEG-OPEN");
         assert!(!opens.is_empty(), "premise: a session was opened");
         for open in opens {
-            assert_eq!(
-                open.json().unwrap()[3],
-                "6100000200",
+            assert!(
+                open.json().unwrap()[3] == "6100000200",
                 "a session opened with something other than the empty set's message"
             );
         }
@@ -927,7 +926,7 @@ async fn a_commit_buried_past_the_relay_cap_is_recovered_by_reconciliation() {
 }
 
 /// The same burial, recovered at a live foreground entry: the drive task runs
-/// the entry's one pass.
+/// the entry's one pass, and applies the commit it brings back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_foreground_entry_recovers_a_buried_commit_once() {
     let relay = capped_relay(CATCHUP_MAX_EVENTS_PER_PAGE).await;
@@ -946,11 +945,11 @@ async fn a_foreground_entry_recovers_a_buried_commit_once() {
         entry_pass_ended(&core).await && took_in(&pair.bob, &circle.group, &commit.id).await,
         "the foreground entry's pass did not recover the commit"
     );
-    resolve(&pair.bob, &circle.group).await;
-    assert_eq!(
-        pair.bob_epoch(&circle),
-        before + 1,
-        "the recovered commit was not applied"
+    // Nothing here advances Bob's engine: what the entry recovers, the entry
+    // applies, once the convergence window it opened has run out.
+    assert!(
+        poll_until(|| pair.bob_epoch(&circle) == before + 1).await,
+        "the foreground entry did not apply the commit its pass recovered"
     );
     assert_eq!(
         wire.frames_of(Dir::ToRelay, "NEG-OPEN").len(),
