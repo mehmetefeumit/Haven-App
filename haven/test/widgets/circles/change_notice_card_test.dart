@@ -190,6 +190,23 @@ void main() {
       expect(find.text(l10n.changeNoticeHeading), findsOneWidget);
     });
 
+    testWidgets(
+      'an invitation cancelled because the circle is full says so and '
+      'that nobody was added',
+      (tester) async {
+        final h = _Harness(notes: const [ChangeNoteFfi.circleFull]);
+        final l10n = await h.open(tester);
+        expect(
+          find.descendant(
+            of: _card,
+            matching: find.text(l10n.changeNoteCircleFull),
+          ),
+          findsOneWidget,
+        );
+        expect(l10n.changeNoteCircleFull, contains('Nobody was added.'));
+      },
+    );
+
     testWidgets('the card is one live node: heading and notes, buttons '
         'outside it', (tester) async {
       final handle = tester.ensureSemantics();
