@@ -221,13 +221,20 @@ async fn seal(member: &CircleMember, group: &GroupId, latitude: f64) -> Result<E
     }
 }
 
-/// What `member` seals once `after` is done: nothing holds its circle any
-/// more but MDK's timer for the departure it took in, which outlives the
-/// commit that settled it until an advance finds the timer run out.
-async fn seal_after(member: &CircleMember, group: &GroupId, latitude: f64, after: &str) -> Event {
-    let timer = eviction_due_in(member, group).await.unwrap_or_default();
-    member.clocks.step_the_window(Duration::from_millis(timer));
-    seal(member, group, latitude)
+/// What Carol seals once `after` is done: the removal is applied by then,
+/// and nothing holds her circle any more but MDK's timer for the departure,
+/// which outlives the commit that settled it until an advance finds the timer
+/// run out.
+async fn seal_after(fx: &CircleFixture, latitude: f64, after: &str) -> Event {
+    let carol = &fx.members[CAROL];
+    assert_eq!(
+        epoch(carol, &fx.group),
+        epoch(&fx.members[ALICE], &fx.group),
+        "the removal is not applied after {after}"
+    );
+    let timer = eviction_due_in(carol, &fx.group).await.unwrap_or_default();
+    carol.clocks.step_the_window(Duration::from_millis(timer));
+    seal(carol, &fx.group, latitude)
         .await
         .unwrap_or_else(|held| panic!("the seal is held after {after}: {held:?}"))
 }
@@ -479,6 +486,33 @@ async fn a_page_cut_between_a_leave_and_its_eviction_still_ends_on_the_committer
     only_loopback_was_dialled();
 }
 
+/// A page cut inside the one second both are dated: the eviction's id sorts
+/// before the leave's, so the page that brings the leave brings it behind the
+/// eviction the chase holds. The pair reaches the engine as one batch, the
+/// leave first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_cut_inside_the_second_of_a_leave_and_its_eviction_hands_the_leave_in_first() {
+    let relay = SeededRelay::with_cap(2).await;
+    let fx = circle_on(&[relay.url.as_str()]).await;
+    let departure = depart_from(&fx, &relay).await;
+    let eviction = departure.eviction;
+    let leave = std::iter::repeat_with(|| dated(&departure.leave, eviction.created_at))
+        .find(|leave| leave.id > eviction.id)
+        .expect("an id sorts after the eviction's");
+    let routing = hex::encode(ngid(&fx.members[CAROL], &fx.group));
+    let above = stranger_445(&[&routing], eviction.created_at + 1_u64, "cGlsZQ");
+    relay.seed(&[above, eviction, leave]).await;
+
+    let out = sweep(&fx.members[CAROL]).await;
+    assert_eq!(
+        out.relay_errors, 0,
+        "premise: the relay answered every page"
+    );
+
+    assert_on_the_committers_branch(&fx, "second cut").await;
+    only_loopback_was_dialled();
+}
+
 /// A chase that halts at the cut, the next page never served: the held
 /// eviction is not handed to the engine and holds the cursor, and the next
 /// sweep, served in full, ends on the committer's branch. Handed over at the
@@ -503,6 +537,10 @@ async fn a_held_eviction_a_halted_chase_never_paged_past_is_deferred_to_the_next
             && epoch(carol, &fx.group) == before,
         "the eviction held at the cut was handed to the engine although the chase never \
          paged past it"
+    );
+    assert_eq!(
+        out.events_deferred, 1,
+        "the held eviction is not recorded as deferred"
     );
     assert_eq!(
         carol.circle.read_sync_cursor(&stream).expect("cursor read"),
@@ -560,7 +598,7 @@ async fn a_removal_a_fast_relay_serves_is_applied_at_its_eose_while_a_slow_relay
         BacklogOutcome::TimedOut,
         "premise: the slow relay never answers"
     );
-    let sealed = sealed_by(carol, &fx.group, 21.0).await;
+    let sealed = seal_after(&fx, 21.0, "the burst's wait").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the burst's location").await;
     let _ = core.stop().await;
     only_loopback_was_dialled();
@@ -605,7 +643,7 @@ async fn a_removal_a_relay_serves_before_it_stalls_is_applied_before_the_burst_s
         BacklogOutcome::TimedOut,
         "premise: the slow relay never ends its stored events"
     );
-    let sealed = sealed_by(carol, &fx.group, 22.0).await;
+    let sealed = seal_after(&fx, 22.0, "the burst's wait").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the burst's location").await;
 
     let mut bus: Receiver<LiveSyncEvent> = core.bus().subscribe();
@@ -646,7 +684,7 @@ async fn no_location_is_sealed_while_a_halted_chase_holds_a_fetched_commit() {
     cut.serves_every_page();
     let _ = sweep(carol).await;
     resolve(carol, &fx.group).await;
-    let sealed = seal_after(carol, &fx.group, 42.0, "the removal was taken in").await;
+    let sealed = seal_after(&fx, 42.0, "the removal was taken in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal the next sweep allowed").await;
     only_loopback_was_dialled();
 }
@@ -686,7 +724,7 @@ async fn no_location_is_sealed_while_a_live_req_holds_its_stored_replay() {
         BacklogOutcome::TimedOut,
         "premise: the relay never ends its stored events"
     );
-    let sealed = seal_after(carol, &fx.group, 52.0, "the replay was taken in").await;
+    let sealed = seal_after(&fx, 52.0, "the replay was taken in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal after the release").await;
     let _ = core.stop().await;
     only_loopback_was_dialled();
@@ -721,7 +759,6 @@ async fn halted_with_the_eviction_held() -> (CutChase, CircleFixture, Departure)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_commit_the_live_plane_takes_in_ends_the_hold() {
     let (cut, fx, _departure) = halted_with_the_eviction_held().await;
-    let carol = &fx.members[CAROL];
     let core = paused_engine(&fx, &[cut.relay.url.as_str()]).await;
     core.open_background_burst().await.expect("burst opens");
     assert_eq!(
@@ -730,7 +767,7 @@ async fn a_held_commit_the_live_plane_takes_in_ends_the_hold() {
         "premise: the live plane took its replay in"
     );
 
-    let sealed = seal_after(carol, &fx.group, 62.0, "the live plane took the commit in").await;
+    let sealed = seal_after(&fx, 62.0, "the live plane took the commit in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal after the live plane's ingest").await;
     let _ = core.stop().await;
     only_loopback_was_dialled();
@@ -764,7 +801,7 @@ async fn a_held_commit_a_plain_ingest_takes_in_ends_the_hold() {
     let carol = &fx.members[CAROL];
     ingest_one_by_one(carol, &fx.group, &departure).await;
 
-    let sealed = seal_after(carol, &fx.group, 67.0, "an ingest took the commit in").await;
+    let sealed = seal_after(&fx, 67.0, "an ingest took the commit in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal after the ingest").await;
     only_loopback_was_dialled();
 }
@@ -813,7 +850,7 @@ async fn a_hold_set_after_another_plane_took_the_commit_in_never_holds_the_circl
         .circle
         .receive_state()
         .hold_pager_commits(&fx.group, [&departure.eviction.id]);
-    let sealed = seal_after(carol, &fx.group, 68.0, "the commit was taken in").await;
+    let sealed = seal_after(&fx, 68.0, "the commit was taken in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal").await;
     assert_eq!(
         carol
@@ -861,7 +898,7 @@ async fn a_held_commit_no_ingest_took_in_still_holds_every_seal_and_recovery_rea
     }
 
     ingest_one_by_one(carol, &fx.group, &departure).await;
-    let sealed = seal_after(carol, &fx.group, 70.0, "an ingest took the commit in").await;
+    let sealed = seal_after(&fx, 70.0, "an ingest took the commit in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal after the ingest").await;
     only_loopback_was_dialled();
 }
@@ -933,7 +970,7 @@ async fn a_seal_racing_the_next_page_of_a_chase_is_held() {
     });
     assert_eq!(out.windows_truncated, 0, "premise: the chase completed");
     resolve(carol, &fx.group).await;
-    let sealed = seal_after(carol, &fx.group, 65.0, "the chase took the removal in").await;
+    let sealed = seal_after(&fx, 65.0, "the chase took the removal in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal after the chase").await;
     only_loopback_was_dialled();
 }
@@ -1074,7 +1111,7 @@ async fn a_buried_proposal_and_its_commit_are_taken_in_proposal_first() {
     });
 
     assert_on_the_committers_branch(&fx, "reconciliation").await;
-    let sealed = seal_after(carol, &fx.group, 67.0, "the pass took both in").await;
+    let sealed = seal_after(&fx, 67.0, "the pass took both in").await;
     assert_sealed_past_the_removal(&fx, &sealed, "the seal after the pass").await;
     only_loopback_was_dialled();
 }
