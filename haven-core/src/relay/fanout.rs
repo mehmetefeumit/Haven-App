@@ -3392,10 +3392,7 @@ pub(crate) fn queued_admin_policy_payloads_for_test(
 }
 
 #[cfg(test)]
-pub(crate) use tests::seal_a_fix;
-
-#[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::{Arc, Mutex};
 
     use cgka_traits::app_event::{MarmotAppEvent, MARMOT_APP_EVENT_KIND_CHAT};
@@ -3655,7 +3652,11 @@ mod tests {
 
     /// What the app's own entry makes of a fix of `party`'s, over rows that
     /// claim nothing.
-    pub async fn seal_a_fix(party: &Party, rx: &mut Receive<'_>, group: &GroupId) -> LocationSeal {
+    pub(crate) async fn seal_a_fix(
+        party: &Party,
+        rx: &mut Receive<'_>,
+        group: &GroupId,
+    ) -> LocationSeal {
         let (state, rows) = (a_state(), Rows::default());
         publishing(party, &state, &rows)
             .seal_location(rx, group, a_fix(party), 0)

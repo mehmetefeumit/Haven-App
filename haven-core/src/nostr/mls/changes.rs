@@ -1463,7 +1463,8 @@ pub mod tests {
         set_table_read_fault_for_test, EngineWrite, StorageConfig,
     };
     use crate::nostr::mls::{still_owes_advance, ReceiveState};
-    use crate::relay::fanout::{seal_a_fix, DriveMode, LocationSeal, SendHeld};
+    use crate::relay::fanout::tests::seal_a_fix;
+    use crate::relay::fanout::{DriveMode, LocationSeal, SendHeld};
     use crate::relay::retick::MAX_CONVERGENCE_RETICKS;
     use crate::relay::runtime_transport::{BackgroundSends, CircleRoute};
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
