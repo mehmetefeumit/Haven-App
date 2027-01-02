@@ -729,7 +729,7 @@ check_ffi_add_relay() { # <api.rs>
 FFI_DELEGATIONS=(
   'resume_after_background'
   'reconnect_after_network_change'
-  'open_background_burst'
+  'open_background_burst_within'
   'wait_backlog_settled'
   'settle_before_pause'
   'pause_subscriptions'
@@ -758,6 +758,11 @@ check_ffi_core_delegations() { # <api.rs>
     #     early keeps the required call and never makes it.
     rets="$(grep -o 'return' <<<"${body}" | grep -c .)"
     errs="$(grep -o 'returnErr(' <<<"${body}" | grep -c .)"
+    # The burst open answers a missing session as a value the caller starts a
+    # session on, never as an error: that one return, in the session gate.
+    if [[ "${name}" == 'open_background_burst_within' && "${body}" == *'letSome(core)=live_session_core()?else{returnOk(BurstOpenFfi::NoSession);};'* ]]; then
+      errs=$(( errs + 1 ))
+    fi
     if (( rets != errs )); then
       lfail "(9) ${base}: ${name}() can return before it reaches core.${name}() — it has $(( rets - errs )) \`return\` that is not the session gate's \`return Err(\`. A forwarding method takes no decision of its own: the required call being PRESENT in the text is not the same as it being reached, and a guarded bypass runs at 100% of the calls whose condition holds."
     fi
@@ -778,7 +783,7 @@ check_ffi_core_delegations() { # <api.rs>
 
     # The foreground re-anchor's own wrong destination gets its own message: it
     # is the direction that silently burns a fold position on every app resume.
-    if [[ "${name}" == 'resume_after_background' && "${body}" == *"open_background_burst("* ]]; then
+    if [[ "${name}" == 'resume_after_background' && "${body}" == *"open_background_burst"* ]]; then
       lfail "(9) ${base}: resume_after_background() forwards to the BURST entry point. A foreground re-anchor would then consume a fold position, and an open app could go a whole fold period without an inbox REQ."
     fi
   done
@@ -795,7 +800,7 @@ _delegation_why() { # <name>
       printf '%s' "App resume and the subscription-health tick have no whole-session re-anchor left, so an open app stops repairing its own subscriptions." ;;
     reconnect_after_network_change)
       printf '%s' "Any other core call keeps every socket the old network carried, which the pool reads as Connected until a ping goes unanswered, so for up to two ping intervals after a network change nothing reaches the open app and nothing it sends leaves." ;;
-    open_background_burst)
+    open_background_burst_within)
       printf '%s' "Any other core call skips the burst counter, so the INBOX_BURSTS_PER_REQ fold silently never applies and every burst re-requests the whole bounded inbox lookback." ;;
     wait_backlog_settled)
       printf '%s' "A body that answers without asking the core reports Settled for a wait that never happened, so the burst encrypts its location at the epoch it held BEFORE a peer's commit landed — peers decrypt it from a past-epoch key until a later burst converges them." ;;
@@ -1781,7 +1786,7 @@ fi
 # hide under the slack.
 # ---------------------------------------------------------------------------
 self_test() {
-  local -r SELF_TEST_FIXTURES=239
+  local -r SELF_TEST_FIXTURES=240
   local tmp fails=0 checked=0
   tmp="$(mktemp -d)"
   # shellcheck disable=SC2064
@@ -2290,13 +2295,19 @@ impl LiveSyncFfi {
     }
 
     /// The BACKGROUND entry point. Takes the inbox fold.
-    pub async fn open_background_burst(&self) -> Result<(), String> {
+    pub async fn open_background_burst_within(
+        &self,
+        budget_ms: u64,
+        sends_permitted: bool,
+        sends_epoch: u64,
+    ) -> Result<BurstOpenFfi, String> {
         let Some(core) = live_session_core()? else {
-            return Err("no active live-sync session".to_string());
+            return Ok(BurstOpenFfi::NoSession);
         };
-        core.open_background_burst()
-            .await
-            .map_err(|e| e.to_string())
+        BurstOpenFfi::answer(
+            core.open_background_burst_within(budget_ms, sends_permitted, sends_epoch)
+                .await,
+        )
     }
 
     /// Waits out this burst's stored replay before the location is encrypted.
@@ -2631,8 +2642,8 @@ RS
   #        at runtime — one never applies the inbox fold, the other burns a fold
   #        position on every app resume.
   _fixture 'the burst forwarding to the foreground re-anchor fails' 1 \
-    '(9) api.rs: open_background_burst() does not forward' \
-    _sed 's|        core.open_background_burst()|        core.resume_after_background()|' "${api}"
+    '(9) api.rs: open_background_burst_within() does not forward' \
+    _sed 's|            core.open_background_burst_within(|            core.resume_after_background(|' "${api}"
 
   _fixture 'the foreground re-anchor forwarding to the burst fails' 1 \
     '(9) api.rs: resume_after_background() forwards to the BURST' \
@@ -2651,8 +2662,12 @@ RS
   #     opens and the inbox fold never applies again. Strictly worse than the
   #     swap fixture 22 catches, and it read as green.
   _fixture 'a guarded bypass around the burst call fails' 1 \
-    '(9) api.rs: open_background_burst() can return before it reaches' \
-    _sed 's@^        core.open_background_burst()@        if core.is_paused() { return core.resume_after_background().await.map_err(|e| e.to_string()); }\n        core.open_background_burst()@' "${api}"
+    '(9) api.rs: open_background_burst_within() can return before it reaches' \
+    _sed 's@^        BurstOpenFfi::answer(@        if core.is_paused() { return Ok(BurstOpenFfi::Opened); }\n        BurstOpenFfi::answer(@' "${api}"
+
+  _fixture 'a second NoSession, outside the session gate, fails' 1 \
+    '(9) api.rs: open_background_burst_within() can return before it reaches' \
+    _sed 's@^        BurstOpenFfi::answer(@        if core.is_paused() { return Ok(BurstOpenFfi::NoSession); }\n        BurstOpenFfi::answer(@' "${api}"
 
   # 25-29. Each forwarding replaced by an answer the bridge invents. All five
   #        compile, pass clippy, pass `cargo test --lib` (nothing in
