@@ -1,232 +1,172 @@
-//! Seam 9 of `test_utils_seams.rs` — the live engine's address map
-//! (`LiveSyncCore::new_local_with_relay_map_for_test`) — and seam 11, the dial
-//! witness (`relay::dial_witness`), each proved over a real loopback relay.
+//! Seam 9 of `test_utils_seams.rs` — the address map of a live session
+//! (`LiveSyncCore::new_local_with_relay_map_for_test` for what its pools dial,
+//! `TestOpenOptions::relay_map` for what its session host sends) — and seam
+//! 11, the dial witness (`relay::dial_witness`), each proved over a real
+//! loopback relay.
 //!
 //! A binary of its own because these tests open sockets: `test_utils_seams.rs`
 //! holds a process-wide log capture that pins the exact set of third-party
 //! loggers to `openmls`, and a websocket crate logging from a test running
-//! beside it would redden that pin by chance. The seam's structural gate test
-//! stays in `test_utils_seams.rs` with the other eight.
+//! beside it would redden that pin by chance. The seams' structural gate
+//! tests stay in `test_utils_seams.rs` with the others.
 //!
 //! # Rule 15 over this file
 //!
 //! No `{:?}` of any `haven_core` / `cgka_*` / `nostr` / `openmls` value, and no
 //! assertion message that interpolates an identifier, a URL or an instant.
 
+mod helpers;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use haven_core::circle::{CircleConfig, CircleManager, MemberKeyPackage};
-use haven_core::nostr::mls::types::GroupId;
+use cgka_traits::transport_adapter::FanoutMlsState;
+use haven_core::circle::CircleManager;
 use haven_core::relay::dial_witness::{AlreadyArmed, DialWatch};
 use haven_core::relay::live_sync::{CircleSpec, Claim, LiveSyncCore};
-use haven_core::relay::maintenance::build_kp_maintenance_events;
+use haven_core::relay::scripted_relay::{Frame, ScriptedRelay};
 use haven_core::relay::{normalize_relay_url, RelayManager};
-use nostr::prelude::{EventBuilder, Filter, Keys, Kind};
-use tempfile::TempDir;
+use haven_core::test_seams::RelayMap;
+use helpers::drive::{
+    epoch, eviction_due_in, group_messages, leave_of, ngid, records_of, roster, MemberClocks,
+};
+use helpers::signals::within;
+use helpers::{setup_circle_of, CircleMember};
+use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, RelayUrl};
 
-/// The one address the circle stores; the engine's pool never holds it.
-const GROUP_RELAY: &str = "wss://seams.example.com";
-
-struct Device {
-    manager: Arc<CircleManager>,
-    keys: Keys,
-    _dir: TempDir,
-}
-
-impl Device {
-    fn new() -> Self {
-        let dir = TempDir::new().expect("temp dir");
-        let keys = Keys::generate();
-        let manager =
-            Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).expect("open a session"));
-        Self {
-            manager,
-            keys,
-            _dir: dir,
-        }
-    }
-
-    async fn key_package(&self) -> MemberKeyPackage {
-        let key_package_event = build_kp_maintenance_events(
-            self.manager.session(),
-            &self.keys,
-            &[GROUP_RELAY.to_string()],
-            None,
-            None,
-        )
-        .await
-        .expect("mint a key package")
-        .event;
-        MemberKeyPackage {
-            key_package_event,
-            inbox_relays: vec![GROUP_RELAY.to_string()],
-            nip65_relays: vec![],
-            nip65_write_relays: vec![],
-        }
+/// A member whose session host sends to the address `map` returns for the one
+/// a circle names.
+fn member_sending_through(map: RelayMap) -> CircleMember {
+    let (keys, clocks) = (Keys::generate(), MemberClocks::held());
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let mut options = clocks.options();
+    options.relay_map = Some(map);
+    let circle = CircleManager::new_on_clocks_for_test(
+        dir.path(),
+        &keys,
+        Arc::new(RelayManager::new()),
+        Arc::default(),
+        options,
+    )
+    .expect("the member's stores open");
+    CircleMember {
+        circle: Arc::new(circle),
+        keys,
+        dir,
+        clocks,
     }
 }
 
-/// A genuine two-member circle built through the public API, storing
-/// [`GROUP_RELAY`] as its only relay.
-struct Circle {
-    alice: Device,
-    bob: Device,
-    mls_group_id: GroupId,
-    nostr_group_id: [u8; 32],
-}
-
-async fn two_member_circle(name: &str) -> Circle {
-    let relays = vec![GROUP_RELAY.to_string()];
-    let alice = Device::new();
-    let bob = Device::new();
-    let result = alice
-        .manager
-        .create_circle(
-            &alice.keys,
-            vec![bob.key_package().await],
-            &CircleConfig::new(name).with_relays(relays.clone()),
-        )
-        .await
-        .expect("create a circle");
-    // As the app's driven create leaves it: the founding Welcomes sent from
-    // their records and acknowledged, so no later drive sends them.
-    let _ = alice.manager.land_staged_for_test().await;
-    let mls_group_id = result.circle.mls_group_id.clone();
-    let nostr_group_id = result.circle.nostr_group_id;
-    bob.manager
-        .process_gift_wrapped_invitation(&bob.keys, &result.welcome_events[0].event)
-        .await
-        .expect("bob peels the welcome");
-    bob.manager
-        .accept_invitation(&result.welcome_events[0].event.id)
-        .await
-        .expect("bob joins");
-    Circle {
-        alice,
-        bob,
-        mls_group_id,
-        nostr_group_id,
-    }
-}
-
-/// A mock relay the engine subscribes to under an address the circle never
-/// stored, with Bob's leave already on it, and the leave.
-async fn a_leave_on_an_unstored_address(
-    c: &Circle,
-) -> (
-    nostr_sdk::local_relay::MockRelay,
-    String,
-    nostr_sdk::prelude::Client,
-    nostr::prelude::Event,
-) {
-    let _ = haven_core::relay::allow_ws_loopback_for_test();
-    let relay = nostr_sdk::local_relay::MockRelay::run()
-        .await
-        .expect("a mock relay starts");
-    let url = relay.url().await.to_string();
-    let observer = nostr_sdk::prelude::Client::default();
-    observer.add_relay(url.as_str()).await.expect("add relay");
-    observer.connect().await;
-    let proposal = c
-        .bob
-        .manager
-        .propose_leave(&c.mls_group_id)
-        .await
-        .expect("bob proposes to leave")
-        .expect("a first leave in this epoch proposes");
-    observer
-        .send_event(&proposal)
-        .await
-        .expect("the proposal reaches the relay");
-    (relay, url, observer, proposal)
-}
-
-/// Resolves once `done` holds, re-reading it on a short interval; `false` at
-/// `bound`, which a loopback relay silent past is broken, not slow.
-async fn within(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
-    let deadline = tokio::time::Instant::now() + bound;
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
-    while tokio::time::Instant::now() < deadline {
-        if done() {
-            return true;
-        }
-        tick.tick().await;
-    }
-    done()
-}
-
-async fn stored_445s(observer: &nostr_sdk::prelude::Client) -> Vec<nostr::prelude::EventId> {
-    observer
-        .fetch_events(
-            Filter::new().kind(Kind::Custom(445)),
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("the relay answers")
-        .into_iter()
-        .map(|event| event.id)
-        .collect()
-}
-
-fn spec_for(c: &Circle, relay: String) -> CircleSpec {
-    CircleSpec {
-        group_id_hex: hex::encode(c.nostr_group_id),
-        relays: vec![relay],
-    }
-}
-
-/// The live engine's own receive-side eviction, in the claimed foreground:
-/// Bob's leave arrives over the relay, the session's drive makes the
-/// eviction under a record and sends it through the map, which is asked for
-/// the address the circle stored — and the relay holds it, which only that
-/// address could have reached. Nothing is owed through the legacy table.
+/// The live session's own eviction, in the claimed foreground: Bob's leave
+/// arrives from the relay at the mapped address, and the session's drive makes
+/// the eviction and sends it through the map, asked for the address the circle
+/// stored. The relay there confirms it; the stored address is never dialled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_claimed_foregrounds_eviction_goes_to_the_address_the_map_returns() {
-    let c = two_member_circle("claimed mapped publisher").await;
-    let (_relay, url, observer, _leave) = a_leave_on_an_unstored_address(&c).await;
-    let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let record = Arc::clone(&asked);
-    let dialled = url.clone();
-    let core = LiveSyncCore::new_local_with_relay_map_for_test(
-        Arc::clone(&c.alice.manager),
-        Arc::new(haven_core::relay::RelayManager::new()),
-        move |relay| {
-            record.lock().unwrap().push(relay.to_owned());
-            if relay == GROUP_RELAY {
-                dialled.clone()
+    let (named, mapped) = (ScriptedRelay::start(), ScriptedRelay::start());
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let map: RelayMap = {
+        let (asked, from, to) = (
+            Arc::clone(&asked),
+            named.url().to_owned(),
+            mapped.url().to_owned(),
+        );
+        Arc::new(move |relay| {
+            asked.lock().expect("the record").push(relay.to_owned());
+            if relay == from {
+                to.clone()
             } else {
                 relay.to_owned()
             }
-        },
-    );
-    core.start(&[spec_for(&c, url)], &[])
-        .await
-        .expect("the engine starts");
-    // The start's follow reads the map too: only what comes after is the
-    // drive's.
-    let before = asked.lock().unwrap().len();
-    core.claim_foreground(Claim::Foreground).await;
-    // The obligation is never written on this path, so the witness is the
-    // map asked for the stored address by the drive's send, with no drive
-    // pass left under way: a send that has returned.
-    assert!(
-        within(Duration::from_secs(20), || {
-            asked.lock().unwrap()[before..]
-                .iter()
-                .any(|relay| relay == GROUP_RELAY)
-                && core.processor().passes_under_way() == 0
         })
-        .await,
-        "the claimed foreground's drive did not send the eviction through the map",
+    };
+    let fx = setup_circle_of(
+        vec![
+            member_sending_through(Arc::clone(&map)),
+            CircleMember::new(),
+        ],
+        &[named.url()],
+    )
+    .await;
+    let (alice, bob) = (&fx.members[0], &fx.members[1]);
+    let leave = leave_of(&fx, 1).await;
+    mapped.answer(
+        |filter| {
+            filter
+                .kinds
+                .as_ref()
+                .is_some_and(|kinds| kinds.contains(&Kind::MlsGroupMessage))
+        },
+        vec![Frame::Event(leave), Frame::Eose],
+    );
+
+    let core = LiveSyncCore::new_local_with_relay_map_for_test(Arc::clone(&alice.circle), {
+        let map = Arc::clone(&map);
+        move |relay| map(relay)
+    });
+    core.start(
+        &[CircleSpec {
+            group_id_hex: hex::encode(ngid(alice, &fx.group)),
+            relays: vec![named.url().to_owned()],
+        }],
+        &[],
+    )
+    .await
+    .expect("the engine starts");
+    let dialled = RelayUrl::parse(mapped.url()).expect("a relay url");
+    within(
+        "the leave's replay",
+        core.settles_until_for_test(|| core.endpoint_settled_for_test(&dialled)),
+    )
+    .await;
+    let wait = eviction_due_in(alice, &fx.group)
+        .await
+        .expect("premise: the leave schedules an eviction");
+    alice.clocks.step_the_window(Duration::from_millis(wait));
+    let before = epoch(alice, &fx.group);
+    assert!(
+        mapped.offers() == 0 && roster(alice, &fx.group).contains(&bob.pubkey_hex()),
+        "premise: nothing is evicted before the foreground is claimed"
+    );
+    // The pools' dials read the map too: only what comes after is the drive's.
+    let dials = asked.lock().expect("the record").len();
+
+    core.claim_foreground(Claim::Foreground).await;
+
+    within("the eviction's confirmation", async {
+        while epoch(alice, &fx.group) == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        asked.lock().expect("the record")[dials..]
+            .iter()
+            .any(|relay| relay == named.url()),
+        "the drive did not ask the map for the address the circle stored"
+    );
+    assert_eq!(
+        group_messages(&mapped).len(),
+        1,
+        "the relay at the mapped address does not hold the one eviction"
     );
     assert!(
-        stored_445s(&observer).await.len() == 2,
-        "the relay at the mapped address does not hold the eviction, or it was owed through \
-         the legacy table",
+        !roster(alice, &fx.group).contains(&bob.pubkey_hex()),
+        "the member who left is still on the roster"
+    );
+    assert!(
+        !records_of(alice, &fx.group)
+            .await
+            .iter()
+            .any(|record| matches!(record.mls_state(), FanoutMlsState::Pending(_))),
+        "the eviction is still owed"
     );
     let _ = core.stop().await;
-    observer.shutdown().await;
+    assert_eq!(
+        (named.connections(), named.offers()),
+        (0, 0),
+        "the address the circle stored was dialled"
+    );
 }
 
 /// Seam 11: a relay client's dial is recorded while a watch is armed, a second
@@ -251,8 +191,8 @@ async fn the_dial_witness_records_each_dial_while_armed_and_nothing_after() {
             .filter(|dial| normalize_relay_url(dial).as_deref() == Some(url))
             .count()
     };
-    let note = EventBuilder::text_note("dialled")
-        .sign_with_keys(&Keys::generate())
+    let note = EventBuilder::new(Kind::TextNote, "dialled")
+        .finalize(&Keys::generate())
         .expect("a locally built event signs");
 
     let Ok(watch) = DialWatch::arm() else {
