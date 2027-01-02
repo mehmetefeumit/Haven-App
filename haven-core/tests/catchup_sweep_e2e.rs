@@ -3618,3 +3618,327 @@ async fn a_proposal_and_a_commit_owing_one_relay_share_its_schedule() {
         "the relay was not sent both it was owed, each once, in one pass",
     );
 }
+
+// ── A circle whose routing id another client rotated ─────────────────────────
+
+/// Every filter a relay was asked with, as JSON.
+#[derive(Clone, Default)]
+struct AskedFilters(Arc<Mutex<Vec<String>>>);
+
+impl AskedFilters {
+    /// A relay that tells this what it is asked.
+    async fn told_by_a_relay(&self) -> SeededRelay {
+        let asked = self.clone();
+        SeededRelay::judging(move |query| {
+            asked.filters().push(query.as_json());
+            Admits::Serve
+        })
+        .await
+    }
+
+    fn filters(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn any_names(&self, routing_id: &[u8; 32]) -> bool {
+        let hex = hex::encode(routing_id);
+        self.filters().iter().any(|filter| filter.contains(&hex))
+    }
+
+    fn forget(&self) {
+        self.filters().clear();
+    }
+}
+
+/// Alice rotates the circle's routing id to `to` on `relays`, straight on
+/// her engine as another client's admin would — Haven never rotates one
+/// itself — and her circle's relay acknowledges the commit, sealed under the
+/// id it rotates away from.
+async fn rotate_as_another_client(fx: &TwoMemberCircle, to: [u8; 32], relays: &[&str]) {
+    let routing = NostrRoutingV1::new(to, relays.iter().map(ToString::to_string).collect())
+        .expect("a routing state");
+    let before = epoch(&fx.alice, &fx.group);
+    let mut drive = fx.alice.host().drive().await.expect("a hold");
+    let made = drive
+        .send_host_change(SendIntent::UpdateAppComponents {
+            group_id: fx.group.clone(),
+            updates: vec![AppComponentData {
+                component_id: NOSTR_ROUTING_COMPONENT_ID,
+                data: encode_nostr_routing_v1(&routing).expect("the component encodes"),
+            }],
+        })
+        .await;
+    drop(drive);
+    assert!(matches!(made, Ok(Ok(_))), "alice rotates the routing id");
+    resolve(&fx.alice, &fx.group).await;
+    assert_eq!(
+        epoch(&fx.alice, &fx.group),
+        before + 1,
+        "premise: alice applied the rotation"
+    );
+}
+
+/// Bob applies `rotation` as it reached him before.
+async fn bob_applies(fx: &TwoMemberCircle, rotation: &Event, rotated: [u8; 32]) {
+    let _ = fx
+        .bob
+        .circle
+        .ingest_for_test(rotation)
+        .await
+        .expect("bob takes the rotation");
+    resolve(&fx.bob, &fx.group).await;
+    assert!(
+        ngid(&fx.bob, &fx.group) == rotated,
+        "premise: bob's circle follows the rotation"
+    );
+}
+
+/// A day and a second: past the time a prior routing is listened at.
+const PAST_THE_DAY_SECS: i64 = 86_401;
+
+/// Another client's admin rotates the circle's routing id: the sweep takes
+/// the commit in under the prior id, and from then on asks for the circle
+/// under the new one — a fix sent there alone is delivered — and under the
+/// prior one for a day only: a fix sent under it within the day is
+/// delivered, and past the day the prior id is in no request at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotated_routing_id_is_swept_and_the_prior_one_for_a_day_only() {
+    let asked = AskedFilters::default();
+    let relay = asked.told_by_a_relay().await;
+    let fx = build_two_member_circle(vec![relay.url.clone()]).await;
+    let prior = fx.nostr_group_id;
+    let within_the_day = sealed_by(&fx.alice, &fx.group, 10.0).await;
+    let past_the_day = sealed_by(&fx.alice, &fx.group, 20.0).await;
+    let reached = |latitude| stored_fix(&fx.bob, &fx.group, &fx.alice, latitude);
+
+    relay.hold_only(&[]).await;
+    let rotated: [u8; 32] = rand::random();
+    rotate_as_another_client(&fx, rotated, &[&relay.url]).await;
+    let _ = sweep(&fx.bob).await;
+    assert!(
+        ngid(&fx.bob, &fx.group) == rotated,
+        "premise: the sweep took the rotation in and the row followed",
+    );
+
+    relay.seed(&[within_the_day]).await;
+    let _ = sweep(&fx.bob).await;
+    assert!(
+        reached(10.0),
+        "a fix sent under the prior routing id within the day was not delivered",
+    );
+
+    fx.bob
+        .circle
+        .date_prior_routing_for_test(&fx.group, now_secs() - PAST_THE_DAY_SECS);
+    asked.forget();
+    relay.seed(&[past_the_day]).await;
+    let _ = sealed_by(&fx.alice, &fx.group, 30.0).await;
+    let out = sweep(&fx.bob).await;
+    assert!(
+        reached(30.0),
+        "a fix sent under the new routing id alone was not delivered",
+    );
+    assert!(
+        asked.any_names(&rotated) && !asked.any_names(&prior),
+        "past the day the prior routing id was still asked for",
+    );
+    assert_eq!(
+        out.events_applied, 1,
+        "past the day something sent under the prior routing id was delivered",
+    );
+}
+
+/// A circle whose routing id was rotated, and whose prior routing's relay
+/// no sweep reaches, is not caught up when only its new routing was swept to
+/// the end: a commit sealed under the prior id by a member that had not yet
+/// taken the rotation in is a branch at the circle's epoch like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_that_could_not_reach_a_prior_routing_leaves_its_circle_not_caught_up() {
+    let (left, fresh) = (ScriptedRelay::start(), SeededRelay::run().await);
+    let fx = build_two_member_circle(vec![left.url().to_owned()]).await;
+    let rotated: [u8; 32] = rand::random();
+    rotate_as_another_client(&fx, rotated, &[&fresh.url]).await;
+    bob_applies(&fx, &group_messages(&left)[0], rotated).await;
+    // The relay the circle left is gone for good.
+    drop(left);
+
+    let out = sweep(&fx.bob).await;
+
+    assert!(
+        out.relay_errors == 1 && out.windows_truncated == 1,
+        "premise: the new routing was swept to its end and the prior one was not"
+    );
+    assert!(
+        !fx.bob.host().is_caught_up(&fx.group),
+        "a circle was taken as caught up while its prior routing was not swept to the end",
+    );
+}
+
+/// Whether a filter asks for `routing_id`.
+fn asks_for(routing_id: [u8; 32]) -> impl Fn(&Filter) -> bool + Send + Sync + 'static {
+    let hex = hex::encode(routing_id);
+    move |filter| filter.as_json().contains(&hex)
+}
+
+/// Bob's circle, rotated by another client, over a relay that answers no REQ
+/// for the prior routing id, and his live plane not yet started.
+struct RotatedLive {
+    relay: ScriptedRelay,
+    fx: TwoMemberCircle,
+    core: LiveSyncCore,
+}
+
+impl RotatedLive {
+    async fn build() -> Self {
+        let relay = ScriptedRelay::start();
+        let fx = build_two_member_circle(vec![relay.url().to_owned()]).await;
+        let rotated: [u8; 32] = rand::random();
+        rotate_as_another_client(&fx, rotated, &[relay.url()]).await;
+        bob_applies(&fx, &group_messages(&relay)[0], rotated).await;
+        relay.answer(asks_for(fx.nostr_group_id), Vec::new());
+        let core = LiveSyncCore::new_local(Arc::clone(&fx.bob.circle));
+        Self { relay, fx, core }
+    }
+
+    async fn start(&self) {
+        let seen = self.core.follows_for_test();
+        self.core
+            .start(
+                &[spec_of(&self.fx.bob, &self.fx.group, self.relay.url())],
+                &[],
+            )
+            .await
+            .expect("the session starts");
+        within("the start's follow", self.core.follows_ended_for_test(seen)).await;
+        self.until_the_new_id_ended().await;
+    }
+
+    /// Resolves once a REQ of this opening has ended its stored events and
+    /// been anchored: the new routing id's, the only one the relay ends.
+    async fn until_the_new_id_ended(&self) {
+        let relay = RelayUrl::parse(self.relay.url()).expect("the relay's url");
+        within(
+            "the new routing id's end of stored events",
+            self.core
+                .settles_until_for_test(|| self.core.endpoint_settled_for_test(&relay)),
+        )
+        .await;
+    }
+
+    fn caught_up(&self) -> bool {
+        self.fx.bob.host().is_caught_up(&self.fx.group)
+    }
+}
+
+/// The live plane listens for a rotated circle under its prior routing id
+/// for a day as well, and the circle is caught up only once that REQ has
+/// ended its stored events too — not on the new id's end alone, in whichever
+/// order the two REQs were issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_circle_listed_under_a_prior_routing_id_is_caught_up_when_both_reqs_end() {
+    let live = RotatedLive::build().await;
+    let prior = live.fx.nostr_group_id;
+    live.start().await;
+    assert!(
+        !live.caught_up(),
+        "a circle was taken as caught up while its prior routing id's REQ had not ended",
+    );
+    // Read before the answer below is scripted, or that answer would end
+    // it too, and its late end would be taken for the next REQ's.
+    within(
+        "the prior routing id's REQ",
+        live.relay.until_answered(asks_for(prior), 1),
+    )
+    .await;
+    live.relay.answer(|_| true, vec![Frame::Eose]);
+    live.core
+        .resume_after_background(Claim::Foreground)
+        .await
+        .expect("the plane re-issues both REQs");
+    until_caught_up(&live.core, &live.fx.bob, &live.fx.group).await;
+
+    // Both REQs issued again at once, and only the new id's ended.
+    live.relay.answer(asks_for(prior), Vec::new());
+    live.core
+        .resume_after_background(Claim::Foreground)
+        .await
+        .expect("the plane re-issues both REQs");
+    live.until_the_new_id_ended().await;
+    assert!(
+        !live.caught_up(),
+        "re-issued together, the circle was taken as caught up on the new routing id's end alone",
+    );
+    let _ = live.core.stop().await;
+}
+
+/// A circle that waited on its prior routing id's REQ — which never ended its
+/// stored events — is caught up once that id's day ends and the follow
+/// unlists it: the circle is read again on what is still listed, not left
+/// waiting for its next end of stored events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_circle_waiting_on_a_prior_id_is_caught_up_when_that_id_is_unlisted() {
+    let live = RotatedLive::build().await;
+    live.start().await;
+    assert!(
+        !live.caught_up(),
+        "premise: the circle waits on its prior id's REQ",
+    );
+    let before = live.core.pool_subscription_count().await;
+    live.fx
+        .bob
+        .circle
+        .date_prior_routing_for_test(&live.fx.group, now_secs() - PAST_THE_DAY_SECS);
+    // This follow, or one the session ran by itself since the dating, has
+    // unlisted the prior id by the time it returns: both hold the lock.
+    let _ = live.core.follow_routing().await.expect("followed");
+    assert!(
+        live.core.pool_subscription_count().await < before,
+        "premise: the follow unlisted the prior id",
+    );
+    assert!(
+        live.caught_up(),
+        "a circle stayed not caught up after the id it waited on was unlisted",
+    );
+    let _ = live.core.stop().await;
+}
+
+/// A history range reaching back across a rotation that moved the circle's
+/// routing id and its relays together asks each id only at the relays it was
+/// used with: the relay the circle left is never told its new id, and the
+/// new relays are asked for the new id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_range_never_tells_a_relay_the_circle_left_its_new_id() {
+    let (left_asked, new_asked) = (AskedFilters::default(), AskedFilters::default());
+    let left = left_asked.told_by_a_relay().await;
+    let fresh = new_asked.told_by_a_relay().await;
+    let fx = build_two_member_circle(vec![left.url.clone()]).await;
+    let prior = fx.nostr_group_id;
+    let rotated: [u8; 32] = rand::random();
+    rotate_as_another_client(&fx, rotated, &[&fresh.url]).await;
+    bob_applies(&fx, &left.group_messages().await[0], rotated).await;
+    left_asked.forget();
+    new_asked.forget();
+    let refused: Vec<EventId> = (0..=MAX_REFUSED_IDS_PER_GROUP)
+        .map(|_| EventId::from_byte_array(rand::random()))
+        .collect();
+    owes_again(&fx.bob, &fx.group, &refused);
+    assert!(
+        fx.bob
+            .circle
+            .receive_state()
+            .refused_range(&fx.group)
+            .is_some(),
+        "premise: the circle owes a range of its history",
+    );
+
+    let _ = run_refused_refetch(&fx.bob.circle, &RelayManager::new(), AMPLE_SECS).await;
+
+    assert!(
+        left_asked.any_names(&prior) && new_asked.any_names(&rotated),
+        "premise: each id's range was asked at its own relays",
+    );
+    assert!(
+        !left_asked.any_names(&rotated),
+        "the relay the circle left with its prior id was told the new one",
+    );
+}
