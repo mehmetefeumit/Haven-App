@@ -952,11 +952,11 @@ fn assert_every_live_relay_call_is_counted_before_it_can_begin(calls: &LiveCalls
     let processor = &live[0];
     for hold in [
         ".receive_with(||{sending=Some(self.in_flight.count());\
-         Some(ifself.lifecycle.get().receives()==DriveMode::Full{mode}\
-         else{DriveMode::FinishOnly})})",
+         Some(ifmode==DriveMode::Full&&self.lifecycle.get().receives()==DriveMode::Full\
+         {HoldGate::Mode(mode)}else{self.finishing()},)})",
         ".drive_with(||{sending=Some(self.in_flight.count());leash.stands()})",
         ".receive_with(||{sending=Some(self.in_flight.count());\
-         leash.stands().then_some(DriveMode::FinishOnly)})",
+         leash.stands().then(||self.finishing())})",
         ".drive_background_with(sends,||{sending=Some(self.in_flight.count());leash.stands()})",
     ] {
         assert_eq!(
@@ -965,6 +965,22 @@ fn assert_every_live_relay_call_is_counted_before_it_can_begin(calls: &LiveCalls
             "a hold of the live plane is not counted before it reads its lifecycle: {hold}",
         );
     }
+    // A hold that may not begin a change only finishes, or, in a burst given a
+    // token, sends under that token's receive-only terms.
+    assert!(
+        squash(fn_body(&calls.processor, "fn finishing(").expect("finishing"))
+            == "{self.burst_token().map_or(HoldGate::Mode(DriveMode::FinishOnly),|epoch|{\
+                BackgroundSends::receive_only(epoch).into()})}"
+            && squash(
+                fn_body(
+                    &production("haven-core/src/relay/runtime_transport.rs"),
+                    "pub const fn receive_only("
+                )
+                .expect("receive_only")
+            ) == "{Self{permitted:false,window:None,epoch,}}",
+        "a hold of the live plane that may not send is given more than the finishing mode \
+         or its burst's receive-only token",
+    );
     let holds = |spelling: &str| {
         live.iter()
             .map(|file| file.matches(spelling).count())
@@ -1292,7 +1308,8 @@ fn rule14_pause_and_burst_open_no_second_session() {
 }
 
 /// OD4-c, structurally: what keeps a change of the engine's own — a departed
-/// member's eviction first among them — out of a background burst.
+/// member's eviction first among them — out of a background burst whose
+/// caller was not permitted to send.
 ///
 /// A burst's radio is on for seconds and its circles' locations wait behind
 /// any commit still unanswered, so a commit begun there is the one most likely
@@ -1305,7 +1322,9 @@ fn rule14_pause_and_burst_open_no_second_session() {
 ///    every hold of the live plane asks it (the cover above);
 /// 2. a background hold is `Full` only while its caller permits sends, in the
 ///    background spell the permission was read in, with room left in the window
-///    for one whole first send — and the bridge permits none;
+///    for one whole first send — and the bridge makes no permission of its
+///    own: it hands on what its caller read, and holds a call that names none
+///    to a token under which no hold sends;
 /// 3. in any other hold the transport is asked before a commit no relay was
 ///    ever sent, and declines the engine's own: the runtime undoes it on that
 ///    proof, and the engine makes it again later;
@@ -1320,7 +1339,7 @@ fn rule14_pause_and_burst_open_no_second_session() {
 /// `live_sync_burst_e2e`.
 #[test]
 #[allow(clippy::too_many_lines)]
-fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
+fn od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends() {
     let lifecycle = production("haven-core/src/relay/live_sync/drive.rs");
     for (signature, body) in [
         (
@@ -1409,30 +1428,72 @@ fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
         "the engine's own commit is no longer declined unsent in a hold that may not begin it",
     );
 
-    // The bridge permits no background send of a change today.
+    // The bridge makes no permission of its own: a background call's is what
+    // its caller read, handed on as it is, and a call that names none is held
+    // to the token of no end, under which no hold sends.
     let bridge = production("haven/rust_builder/src/api.rs");
-    assert_eq!(
-        squash(
-            fn_body(&bridge, "pub fn background_sends(").expect("the bridge's background sends")
+    for (signature, body) in [
+        (
+            "impl From<BackgroundSendsFfi> for BackgroundSends",
+            "{fnfrom(sends:BackgroundSendsFfi)->Self{Self{permitted:sends.permitted,\
+             window:sends.window_ms.map(std::time::Duration::from_millis),\
+             epoch:sends.epoch,}}}",
         ),
-        "{BackgroundSends{permitted:false,window,epoch:sends_latch().epoch(),}}",
-        "the bridge permits a background send",
+        (
+            "fn sends_token(",
+            "{(!foreground).then(||{background.filter(|sends|sends.permitted)\
+             .map_or(NO_SENDS,|sends|sends.epoch)})}",
+        ),
+        (
+            "fn drive_hold(",
+            "{ifforeground{DriveHold::Foreground}else{DriveHold::Background(\
+             background.map_or(BackgroundSends{permitted:false,window:None,\
+             epoch:NO_SENDS,},Into::into,))}}",
+        ),
+    ] {
+        assert_eq!(
+            squash(fn_body(&bridge, signature).expect("the bridge's background sends")),
+            body,
+            "the bridge permits a background send its caller did not: {signature}",
+        );
+    }
+    assert!(
+        bridge.contains("const NO_SENDS: u64 = u64::MAX;"),
+        "the token of no end is one a latch can reach",
     );
     assert_eq!(
         callers("BackgroundSends {"),
         [
             "haven-core/src/circle/manager.rs: drive_background",
+            "haven-core/src/circle/manager.rs: seal_location_driven",
             "haven-core/src/nostr/mls/host.rs: drive_background_with",
             "haven-core/src/relay/catchup.rs: drive_owed",
             "haven-core/src/relay/live_sync/processor.rs: burst_maintenance",
             "haven-core/src/relay/live_sync/processor.rs: drive_burst_open",
-            // Its own declaration.
+            "haven-core/src/relay/live_sync/session.rs: open_background_burst_within",
+            // Its own declaration, and the one that only receives.
             "haven-core/src/relay/runtime_transport.rs",
-            // The one the bridge makes, and that function's return type.
-            "haven/rust_builder/src/api.rs: background_sends",
-            "haven/rust_builder/src/api.rs: background_sends",
+            "haven-core/src/relay/runtime_transport.rs",
+            // The bridge's: its conversion, and the one that permits nothing.
+            "haven/rust_builder/src/api.rs",
+            "haven/rust_builder/src/api.rs: drive_hold",
         ],
         "a background permission is made somewhere new",
+    );
+    // A send of a location is held to its caller's token whatever its mode.
+    assert!(
+        squash(
+            fn_body(
+                &production("haven-core/src/circle/manager.rs"),
+                "pub async fn seal_location_driven("
+            )
+            .expect("seal_location_driven")
+        )
+        .contains(
+            ".receive(BackgroundSends{permitted:mode==DriveMode::Full,window:None,\
+             epoch:sends_epoch,})"
+        ),
+        "a location's hold is taken outside its caller's token",
     );
 
     let processor = production("haven-core/src/relay/live_sync/processor.rs");
@@ -1476,14 +1537,17 @@ fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
         fn_body(&session, "async fn resume_burst").expect("session.rs must define resume_burst");
     let enter = fn_body(&session, "fn enter_burst(").expect("session.rs must define enter_burst");
     let set = resume
-        .find("self.enter_burst(kind, ends)?;")
+        .find("self.enter_burst(kind, ends, sends.map(|sends| sends.epoch))?;")
         .expect("resume_burst must set the receive-side lifecycle");
     assert_eq!(
         squash(enter),
-        "{self.processor.set_burst_end(ends);\
-         self.processor.set_background_burst(matches!(kind,BurstKind::Background));\
+        "{self.processor.set_burst_end(ends);letentered=matchkind{\
+         BurstKind::Background=>{self.processor.set_burst_token(token);\
+         self.processor.set_background_burst(true);true}\
+         BurstKind::Foreground{heard}=>self.processor.enter_foreground(heard),};\
          ifself.shutdown.load(Ordering::Acquire){self.repause();\
-         returnErr(LiveSyncError::NoSession);}Ok(())}",
+         returnErr(LiveSyncError::NoSession);}\
+         if!entered{self.repause();returnErr(LiveSyncError::NotForeground);}Ok(())}",
         "the lifecycle must be derived from the open's own typed BurstKind — the \
          same value the inbox fold reads — so the two cannot drift apart; and a stop \
          that overtook the write must find its pause put back at it"
@@ -1499,14 +1563,19 @@ fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
     // The one drive an open makes before its lifecycle is written runs only on
     // a permission, and its own leash never begins a change by itself.
     assert!(
-        resume[..set].contains("if let Some(epoch) = sends_epoch {")
-            && callers("drive_burst_open(")
-                == ["haven-core/src/relay/live_sync/session.rs: resume_burst"]
+        squash(&resume[..set]).contains(
+            "ifletSome(sends)=sends.filter(|sends|sends.permitted){\
+             self.processor.drive_burst_open(true,sends.epoch,ends).await;}"
+        ) && callers("drive_burst_open(")
+            == ["haven-core/src/relay/live_sync/session.rs: resume_burst"]
             && squash(
                 fn_body(&session, "pub async fn open_background_burst_within(")
                     .expect("open_background_burst_within")
             )
-            .contains("sends_permitted.then_some(sends_epoch),"),
+            .contains(
+                "Some(BackgroundSends{permitted:sends_permitted,window:None,\
+                 epoch:sends_epoch,}),"
+            ),
         "a burst's opening drive runs without the permission it is opened with",
     );
     let start_in = squash(fn_body(&session, "async fn start_in(").expect("start_in"));
@@ -1517,7 +1586,8 @@ fn od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit() {
             && start_in.starts_with(
                 "{let_lifecycle=self.lifecycle.lock().await;\
                  ifself.shutdown.load(Ordering::Acquire){returnErr(LiveSyncError::NoSession);}\
-                 ifburst{self.enter_burst(BurstKind::Background,ends)?;}"
+                 ifburst{self.enter_burst(BurstKind::Background,ends,\
+                 self.processor.burst_token())?;}"
             ),
         "`start` serves its session as the foreground's: it cannot tell a foreground \
          launch from a background wake that cold-launched the process"
@@ -1702,18 +1772,24 @@ fn a_fanout_is_the_only_way_a_commit_leaves_the_device() {
     assert_no_change_is_resolved_outside_the_runtime();
     assert_the_circle_read_reports_the_engines_durable_verdict();
 
-    // No background plane makes a commit: the sweep every wake runs receives
-    // and drives in the mode that only finishes.
+    // The sweep every wake runs receives under its caller's token in holds
+    // that begin nothing, and what it owes is sent by its one drive, on the
+    // permission its caller read.
     let catchup = production("haven-core/src/relay/catchup.rs");
+    let sweep = squash(
+        fn_body(&catchup, "pub async fn run_catchup_in_background(")
+            .expect("catchup.rs defines the wake sweep"),
+    );
     assert!(
-        squash(
-            fn_body(&catchup, "pub async fn run_catchup_in_background(")
-                .expect("catchup.rs defines the wake sweep")
-        )
-        .contains("DriveMode::FinishOnly")
+        sweep.contains(
+            "letplane=Plane::new(relay_mgr,BackgroundSends::receive_only(sends.epoch),\
+             sweep_deadline(max_duration_secs),);"
+        ) && sweep
+            .contains("letowed=drive_owed(host,state,sends,entered,may_maintain,&mutout).await;")
+            && sweep.matches("sends").count() == 2
             && callers("run_catchup_in_background(")
                 == ["haven/rust_builder/src/api.rs: run_catchup_all_circles"],
-        "the wake sweep is not the finish-only one",
+        "the wake sweep receives in a hold that may begin a change, or sends beside its drive",
     );
 }
 
@@ -1966,6 +2042,7 @@ fn the_live_planes_foreground_is_the_one_product_driver_and_the_open_repairs_a_r
     the_drivers_public_surface_is_pinned();
     every_driver_is_given_its_mode_by_name();
     assert_the_bridge_and_the_sweep_drive_through_their_named_entries();
+    assert_the_refetch_and_the_stored_drive_keep_to_the_callers_word();
 }
 
 /// Asserts that the body of the function `signature` opens is `body`,
@@ -2352,9 +2429,21 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
         (
             &lifecycle,
             "pub(super) fn prove_foreground(&self)",
-            "{ let proven = self.state.compare_exchange(Lifecycle::Launched as u8,
-                Lifecycle::Foreground as u8, Ordering::SeqCst, Ordering::SeqCst,).is_ok();
-                if proven { self.changes.fetch_add(1, Ordering::SeqCst); } proven }",
+            "{ self.change(Lifecycle::Launched, Lifecycle::Foreground) }",
+        ),
+        // The foreground is ended in place only for a session that is in it:
+        // a burst and a pause keep their own lifecycle.
+        (
+            &lifecycle,
+            "pub(super) fn end_foreground(&self)",
+            "{ self.change(Lifecycle::Foreground, Lifecycle::Launched); }",
+        ),
+        (
+            &lifecycle,
+            "fn change(&self, from: Lifecycle, to: Lifecycle)",
+            "{ let changed = self.state.compare_exchange(from as u8, to as u8,
+                Ordering::SeqCst, Ordering::SeqCst).is_ok();
+                if changed { self.changes.fetch_add(1, Ordering::SeqCst); } changed }",
         ),
         // Every change counts, whichever way: a pass belongs to the stretch
         // it began in, so a burst paused, a started session claimed and a
@@ -2416,10 +2505,60 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
             "pub(super) fn note_launched(&self)",
             "{ self.enter(Lifecycle::Launched); }",
         ),
+        // A claim enters the foreground only if the app has not left since
+        // the claim was heard, and only then is the session let go of the
+        // token it was held to.
         (
             &processor,
-            "pub(super) fn prove_foreground(&self)",
-            "{ self.lifecycle.prove_foreground() }",
+            "pub(super) fn prove_foreground(&self, heard: u64)",
+            "{ let mut front = self.front();
+                let proven = front.departures == heard && self.lifecycle.prove_foreground();
+                if proven { front.token = None; } proven }",
+        ),
+        (
+            &processor,
+            "pub(super) fn enter_foreground(&self, heard: u64)",
+            "{ let mut front = self.front(); let in_front = front.departures == heard;
+                if in_front { front.token = None; self.set_background_burst(false); }
+                in_front }",
+        ),
+        // A caller that says the app has left holds the session to its token
+        // and ends the foreground; a burst, and the pause after it, keep the
+        // token the burst was opened with or the one of no end.
+        (
+            &processor,
+            "pub(super) fn leave_front(&self, epoch: u64)",
+            "{ let mut front = self.front(); front.departures += 1;
+                let of_a_burst = matches!(self.lifecycle.get(),
+                    Lifecycle::Burst | Lifecycle::Background);
+                front.token = Some(if of_a_burst && front.token != Some(epoch) { u64::MAX }
+                    else { epoch });
+                self.lifecycle.end_foreground(); }",
+        ),
+        (
+            &processor,
+            "pub(super) fn set_burst_token(&self, token: Option<u64>)",
+            "{ self.front().token = token; }",
+        ),
+        (
+            &processor,
+            "pub(super) fn burst_token(&self)",
+            "{ self.front().token }",
+        ),
+        (
+            &processor,
+            "pub(super) fn departures(&self)",
+            "{ self.front().departures }",
+        ),
+        (
+            &processor,
+            "fn front(&self)",
+            "{ self.front.lock().unwrap_or_else(PoisonError::into_inner) }",
+        ),
+        (
+            &processor,
+            "struct Front",
+            "{ token: Option<u64>, departures: u64, }",
         ),
         (
             &processor,
@@ -2452,6 +2591,23 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
         "the lifecycle's state, or what a leash began in, is read or written past the \
          functions pinned here",
     );
+    // The token and the count of departures are written in the functions
+    // pinned above and nowhere else.
+    let squashed = squash(&processor);
+    assert_eq!(
+        [
+            "front.departures+=1",
+            "front.token=",
+            "self.front()",
+            "self.lifecycle.prove_foreground()",
+            "self.lifecycle.end_foreground()",
+            "self.change(",
+        ]
+        .map(|written| squashed.matches(written).count()
+            + squash(&lifecycle).matches(written).count()),
+        [1, 3, 6, 1, 1, 2],
+        "what the session is held to outside the foreground is written somewhere new",
+    );
     // The writers, and the drive, are the SESSION's: each can put a processor
     // in the foreground, or drive one, with no claim, so none is callable from
     // outside `live_sync` in a shipped build, and each is called where this
@@ -2466,7 +2622,7 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
         ),
         (
             "prove_foreground",
-            "pub(super) fn prove_foreground(&self)",
+            "pub(super) fn prove_foreground(&self, heard: u64)",
             &["processor.rs: prove_foreground", "session.rs: take_claim"],
         ),
         (
@@ -2481,7 +2637,7 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
         (
             "set_background_burst",
             "pub(super) fn set_background_burst(&self, background: bool)",
-            &["session.rs: enter_burst"],
+            &["processor.rs: enter_foreground", "session.rs: enter_burst"],
         ),
         // A drive is asked for by what a receive left to send, by a network's
         // return in a lifecycle that drives on a timer, by a pass that was cut
@@ -2528,6 +2684,49 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
              this gate does not name",
         );
     }
+    // What holds the session outside the foreground is written by the session
+    // alone, for its caller, and the bridge is the one that says the app has
+    // left.
+    for (token, called) in [
+        (
+            ".leave_front(",
+            &[
+                "relay/live_sync/session.rs: leave_front",
+                "haven/rust_builder/src/api.rs: leave_front",
+                "haven/rust_builder/src/api.rs: session_to_pause",
+                "haven/rust_builder/src/api.rs: start_session_as",
+            ] as &[&str],
+        ),
+        (
+            ".enter_foreground(",
+            &["relay/live_sync/session.rs: enter_burst"],
+        ),
+        (
+            ".set_burst_token(",
+            &["relay/live_sync/session.rs: enter_burst"],
+        ),
+        (
+            ".burst_token()",
+            &[
+                "relay/live_sync/processor.rs: finishing",
+                "relay/live_sync/session.rs: start_in",
+            ],
+        ),
+        (
+            ".departures()",
+            &[
+                "relay/live_sync/session.rs: hear",
+                "relay/live_sync/session.rs: still_asked",
+            ],
+        ),
+    ] {
+        assert_callers(
+            token,
+            called,
+            "what holds the session outside the foreground is read or written from \
+             somewhere this gate does not name",
+        );
+    }
     let seam = processor
         .find("pub const fn for_test(&self) -> SessionsPart<'_>")
         .expect("the processor's test seam");
@@ -2542,13 +2741,26 @@ fn assert_the_lifecycle_answers_for_the_foreground_alone() {
                 == 1,
         "the session's part of the processor is handed out in a shipped build",
     );
+    // The foreground kind is made in one place, from a claim and the count of
+    // departures read as the claim is heard; every other use reads it.
     assert_callers(
         "BurstKind::Foreground",
         &[
+            &format!("{session}: hear"),
+            &format!("{session}: take_claim"),
+            &format!("{session}: still_asked"),
+            &format!("{session}: enter_burst"),
             &format!("{session}: resume_burst"),
             &format!("{session}: issues_inbox"),
         ],
         "the foreground kind of a burst is named somewhere new",
+    );
+    assert_eq!(
+        squash(&production("haven-core/src/relay/live_sync/session.rs"))
+            .matches("BurstKind::Foreground{heard:")
+            .count(),
+        1,
+        "the foreground kind of a burst is made somewhere but where a claim is heard",
     );
 }
 
@@ -2561,8 +2773,9 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
     for (signature, body, why) in [
         (
             "fn take_claim(",
-            "{ claim == Claim::Foreground && !self.shutdown.load(Ordering::Acquire)
-                && self.processor.prove_foreground() }",
+            "{ matches!(claimed, Some(BurstKind::Foreground { heard })
+                if !self.shutdown.load(Ordering::Acquire)
+                    && self.processor.prove_foreground(heard)) }",
             "a claim is taken without the claim, or behind a stop",
         ),
         // Nothing in it waits: it runs under the lifecycle lock, which a pause
@@ -2576,19 +2789,35 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
         ),
         (
             "pub async fn claim_foreground(",
-            "{ let _lifecycle = self.lifecycle.lock().await;
-                if self.take_claim(claim) { self.serve_the_foreground(); } }",
-            "a claim is taken outside the lifecycle lock",
+            "{ let claimed = self.hear(claim); let _lifecycle = self.lifecycle.lock().await;
+                if self.take_claim(claimed) { self.serve_the_foreground(); } }",
+            "a claim is taken outside the lifecycle lock, or heard only once it is held: \
+             the app may leave while the entry waits for it",
         ),
+        // A claim is heard with the count of departures read at that moment,
+        // so one the app has left since enters nothing.
         (
-            "const fn claimed(",
-            "{ match claim { Claim::Foreground => Some(Self::Foreground),
-                Claim::Nothing => None, } }",
+            "fn hear(",
+            "{ (claim == Claim::Foreground).then(|| BurstKind::Foreground {
+                heard: self.processor.departures(), }) }",
             "the foreground kind of an open is made without a claim",
         ),
         (
+            "pub fn leave_front(",
+            "{ self.processor.leave_front(epoch); }",
+            "the session is told the app has left by something other than its caller's token",
+        ),
+        (
+            "fn still_asked(",
+            "{ match kind { BurstKind::Foreground { heard }
+                    if self.processor.departures() != heard => {
+                        Err(LiveSyncError::NotForeground) }
+                _ => Ok(()), } }",
+            "a foreground open goes on for an app that has left since it was asked",
+        ),
+        (
             "pub async fn resume_after_background(",
-            "{ let Some(kind) = BurstKind::claimed(claim) else {
+            "{ let Some(kind) = self.hear(claim) else {
                     return Err(LiveSyncError::NotForeground); };
                 let lifecycle = self.lifecycle.lock().await;
                 self.resume_burst(&lifecycle, kind, INBOX_BURSTS_PER_REQ, None, None).await }",
@@ -2602,9 +2831,10 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
         // only once that open has succeeded.
         (
             "pub async fn reconnect_after_network_change(",
-            "{ let Some(kind) = BurstKind::claimed(claim) else {
+            "{ let Some(kind) = self.hear(claim) else {
                     return Err(LiveSyncError::NotForeground); };
                 let lifecycle = self.lifecycle.lock().await;
+                self.still_asked(kind)?;
                 log::info!(\"[live_sync] the network changed: re-dialling every live socket\");
                 if !self.paused.load(Ordering::Acquire) { self.pause_locked(&lifecycle).await?; }
                 self.circle.host().send_pool().close_when_idle(CloseUntil::Closed).await;
@@ -2640,13 +2870,17 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
         (".owe_negentropy(", session(&["serve_the_foreground"])),
         (".owe_parked_retry(", session(&["serve_the_foreground"])),
         (
-            "BurstKind::claimed(",
+            ".hear(",
             session(&[
+                "claim_foreground",
                 "resume_after_background",
                 "reconnect_after_network_change",
                 "maintain_subscription_health",
-                "maintain_subscription_health",
             ]),
+        ),
+        (
+            ".still_asked(",
+            session(&["reconnect_after_network_change", "resume_burst"]),
         ),
         (
             ".resume_burst(",
@@ -2664,7 +2898,7 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
             "Claim::Foreground",
             [
                 vec!["haven/rust_builder/src/api.rs: foreground_claim".to_owned()],
-                session(&["claimed", "take_claim", "maintain_subscription_health"]),
+                session(&["hear"]),
             ]
             .concat(),
         ),
@@ -2682,15 +2916,15 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
     );
     assert!(
         health.contains(
-            "ifself.take_claim(claim){self.serve_the_foreground();}\
-             elseifclaim==Claim::Foreground{self.processor.request_drive();}drop(lifecycle);"
+            "ifself.take_claim(claimed){self.serve_the_foreground();}\
+             elseifclaimed.is_some(){self.processor.request_drive();}drop(lifecycle);"
         ),
         "the health tick enters the foreground, or asks for a drive, without its \
          caller's claim",
     );
     assert!(
         health.contains(
-            "matchBurstKind::claimed(claim){Some(kind)=>{self.resume_burst(&lifecycle,kind,\
+            "matchclaimed{Some(kind)=>{self.resume_burst(&lifecycle,kind,\
              INBOX_BURSTS_PER_REQ,None,None).await?;HealthAction::Resubscribed}\
              None=>HealthAction::AwaitingForeground,}"
         ),
@@ -2707,16 +2941,21 @@ fn assert_the_foreground_is_entered_on_a_claim_alone() {
             "letlifecycle=self.lifecycle.lock().await;{paused}"
         ))
         .expect("the health tick reads the pause again under the lock");
-    let follow =
-        "ifBurstKind::claimed(claim).is_some(){self.repair_plane().follow_routing_locked().await;}";
+    let follow = "ifclaimed.is_some(){self.repair_plane().follow_routing_locked().await;}";
     assert!(
         health.matches(follow).count() == 1
             && health
                 .find(follow)
                 .is_some_and(|followed| locked < followed)
             && health
-                .find("self.take_claim(claim)")
+                .find("self.take_claim(claimed)")
                 .is_some_and(|claimed| locked < claimed)
+            // Heard once, before the lock: an app that left while the tick
+            // waited for it enters nothing.
+            && health.matches("self.hear(claim)").count() == 1
+            && health
+                .find("letclaimed=self.hear(claim);")
+                .is_some_and(|heard| heard < locked)
             && health.matches("self.lifecycle.lock().await").count() == 1
             && !health.contains("self.follow_routing()"),
         "the health tick claims the foreground, or follows the routing, for a paused \
@@ -2746,7 +2985,8 @@ fn assert_an_open_and_a_start_enter_only_what_they_were_given() {
             "{ let ends = self.processor.burst_end(Some(budget_ms));
                 let lifecycle = self.lifecycle.lock().await;
                 self.resume_burst(&lifecycle, BurstKind::Background, INBOX_BURSTS_PER_REQ,
-                    ends, sends_permitted.then_some(sends_epoch),).await }",
+                    ends, Some(BackgroundSends { permitted: sends_permitted, window: None,
+                        epoch: sends_epoch, }),).await }",
             "a background open is made other than as a burst, or with another burst's budget",
         ),
         (
@@ -2781,10 +3021,11 @@ fn assert_an_open_and_a_start_enter_only_what_they_were_given() {
     // leash holds to the mode that only finishes.
     assert!(
         resume.ends_with(
-            "ifmatches!(kind,BurstKind::Foreground){self.serve_the_foreground();}\
+            "ifmatches!(kind,BurstKind::Foreground{..}){self.serve_the_foreground();}\
              else{self.processor.request_drive();}Ok(())}"
-        ),
-        "a foreground open is not served as one, or a background one is",
+        ) && resume.starts_with("{self.still_asked(kind)?;"),
+        "a foreground open is not served as one, a background one is, or an open touches \
+         the session for an app that has left since it was asked",
     );
     let start = squash(fn_body(&core, "async fn start_in(").expect("session.rs defines start_in"));
     // The come-back an open owes is owed before its first REQ: the worker
@@ -2823,7 +3064,8 @@ fn assert_an_open_and_a_start_enter_only_what_they_were_given() {
             // A start into a burst is in the burst from before its first socket.
             && order(
                 &start,
-                "ifburst{self.enter_burst(BurstKind::Background,ends)?;}",
+                "ifburst{self.enter_burst(BurstKind::Background,ends,\
+                 self.processor.burst_token())?;}",
                 "self.dial_both().await;",
             )
             && core.matches("self.begin_started()").count() == 1
@@ -2917,8 +3159,9 @@ fn assert_the_drive_task_and_its_timer() {
 }
 
 /// The bridge drives stored records through its `*_driven` entries, on the
-/// word its caller gave, and through the wake's sweep, which can begin
-/// nothing: nothing in it can tell a background wake from the foreground.
+/// word its caller gave, and through the wake's sweep, whose receive holds
+/// begin nothing and whose one drive sends only what its caller's permission
+/// allows: nothing in it can tell a background wake from the foreground.
 fn assert_the_bridge_and_the_sweep_drive_through_their_named_entries() {
     let bridge = "haven/rust_builder/src/api.rs";
     let circle = "circle/manager.rs";
@@ -2927,7 +3170,8 @@ fn assert_the_bridge_and_the_sweep_drive_through_their_named_entries() {
         (".ingest_for_poll(", format!("{circle}: ingest_polled")),
         (".seal_location(", format!("{circle}: seal_location_driven")),
         (".ingest_polled(", format!("{bridge}: ingest_driven")),
-        (".drive_foreground(", format!("{bridge}: reinvite_driven")),
+        (".drive_foreground(", format!("{bridge}: resume_driven")),
+        ("::drive_background(", format!("{bridge}: resume_driven")),
         (
             ".repair_epoch_rotation(",
             format!("{bridge}: repair_rotation_driven"),
@@ -2938,6 +3182,10 @@ fn assert_the_bridge_and_the_sweep_drive_through_their_named_entries() {
         ),
         (
             "::run_refused_refetch(",
+            format!("{bridge}: run_refused_refetch"),
+        ),
+        (
+            "::run_refused_refetch_in_background(",
             format!("{bridge}: run_refused_refetch"),
         ),
     ] {
@@ -2986,9 +3234,11 @@ fn assert_the_bridge_and_the_sweep_drive_through_their_named_entries() {
             .expect("catchup.rs defines the wake's sweep"),
     );
     assert!(
-        unattended.contains("letplane=Plane::new(relay_mgr,DriveMode::FinishOnly,")
+        unattended
+            .contains("letplane=Plane::new(relay_mgr,BackgroundSends::receive_only(sends.epoch),")
             && unattended.contains("drive_owed(host,state,sends,entered,may_maintain,&mutout)"),
-        "the sweep every wake runs receives or drives in a mode that can begin a change",
+        "the sweep every wake runs receives in a hold that can begin a change, or drives \
+         on something other than its caller's permission",
     );
     for driven in [
         "DriveMode::Full",
@@ -3008,21 +3258,76 @@ fn assert_the_bridge_and_the_sweep_drive_through_their_named_entries() {
             "relay/catchup.rs: run_catchup_in_background",
             "relay/catchup.rs: run_catchup_in_foreground",
             "relay/catchup.rs: refetch_plane",
+            "relay/catchup.rs: run_refused_refetch_in_background",
         ],
         "the catch-up plane is given a mode somewhere new",
     );
-    assert_body(
-        &sweep,
-        "const fn refetch_plane(",
-        "{ Plane::new(relay_mgr, DriveMode::FinishOnly, deadline) }",
-        "the refetch receives in a mode that can begin a change",
+}
+
+/// The refetch begins no change, in front of the user or away, and the
+/// bridge drives what is stored in full only on its caller's word.
+fn assert_the_refetch_and_the_stored_drive_keep_to_the_callers_word() {
+    let bridge = "haven/rust_builder/src/api.rs";
+    let sweep = production("haven-core/src/relay/catchup.rs");
+    // The bridge's drive of what is stored: in full only on its caller's word
+    // that the app is in front, else on what that caller says the background
+    // may send.
+    assert!(
+        squash(fn_body(&production(bridge), "pub async fn resume_driven(").expect("resume_driven"))
+            .starts_with(
+                "{letmutdriven=matchdrive_hold(foreground,background){\
+             DriveHold::Foreground=>{ResumeOutcomeFfi::answer(\
+             circle.inner.drive_foreground(drive_now_ms()).await)}\
+             DriveHold::Background(sends)=>ResumeOutcomeFfi::answer(\
+             CoreCircleManager::drive_background(&circle.inner,sends).await,),};"
+            ),
+        "the bridge drives in full for a caller that did not say the app is in front",
+    );
+    // The refetch begins no change in front of the user either; away from it
+    // its holds are held to the caller's token as well.
+    for (signature, body) in [
+        (
+            "fn refetch_plane(",
+            "{ Plane::new(relay_mgr, DriveMode::FinishOnly, deadline) }",
+        ),
+        (
+            "pub async fn run_refused_refetch(",
+            "{ let plane = refetch_plane(relay_mgr, sweep_deadline(max_duration_secs));
+                refused_refetch(circle_mgr, &plane).await }",
+        ),
+        (
+            "pub async fn run_refused_refetch_in_background(",
+            "{ let plane = Plane::new(relay_mgr, BackgroundSends::receive_only(sends_epoch),
+                    sweep_deadline(max_duration_secs),);
+                refused_refetch(circle_mgr, &plane).await }",
+        ),
+    ] {
+        assert_body(
+            &sweep,
+            signature,
+            body,
+            "the refetch receives in a mode that can begin a change",
+        );
+    }
+    assert!(
+        squash(
+            fn_body(&production(bridge), "pub async fn run_refused_refetch(")
+                .expect("the bridge's refetch")
+        )
+        .contains(
+            "letoutcome=matchsends_token(foreground,background){\
+             None=>catchup::run_refused_refetch(circle,relays,max_duration_secs).await,\
+             Some(epoch)=>{catchup::run_refused_refetch_in_background(\
+             circle,relays,max_duration_secs,epoch).await}};"
+        ),
+        "the bridge's refetch is held to something other than its caller's token",
     );
 }
 
 /// The foreground is a claim the app makes, and one thing makes it on this
 /// side of the bridge: `foreground_claim`, from the `foreground` flag of the
 /// FFI entry it was called by. So `Claim::Foreground` is named by that one
-/// function, by the three places the session acts on it, and by the soak
+/// function, by the one place the session hears it (`hear`), and by the soak
 /// rig, which stands in for an app whose lifecycle reads `resumed` — and by
 /// nothing else, in any tree. A core entry that enters the foreground has one
 /// caller in the bridge, which hands it that function's answer and whose
@@ -3063,7 +3368,7 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
         claims,
         [
             ("haven/rust_builder/src/api.rs", 1),
-            ("haven-core/src/relay/live_sync/session.rs", 3),
+            ("haven-core/src/relay/live_sync/session.rs", 1),
             ("tooling/soak/src/rig/device.rs", 2),
             ("tooling/soak/src/scenarios/s03_lost_commit.rs", 1),
             ("tooling/soak/src/scenarios/s17_closed_prefixes.rs", 1),
@@ -3150,10 +3455,78 @@ fn the_foreground_is_claimed_through_the_bridge_alone() {
         squash(&enclosing_fn(&bridge_source, at))
     };
     assert!(
-        !entry("pub async fn start_session(").contains("foreground")
-            && !entry("pub async fn start_session(").contains("Claim"),
+        !entry("async fn start_session_as(").contains("foreground")
+            && !entry("async fn start_session_as(").contains("Claim")
+            && !entry("pub async fn start_session(").contains("Claim")
+            && !entry("pub async fn start_session_into_burst(").contains("Claim"),
         "a session start carries a claim again: it is read seconds before the start acts \
          on it, and a pause in between never reaches the core",
+    );
+    // A start's `foreground` flag chooses the token the new session is held
+    // to, and nothing else: the session is told it is not in front before it
+    // is installed, and only a claim puts it there.
+    for (signature, whole) in [
+        (
+            "pub async fn start_session(",
+            "pubasyncfnstart_session(&self,groups:Vec<FfiGroupSpec>,inbox_relays:Vec<String>,\
+             foreground:bool,background:Option<BackgroundSendsFfi>,)->Result<(),String>{\
+             lettoken=sends_token(foreground,background)\
+             .unwrap_or_else(||sends_latch().epoch());\
+             self.start_session_as(groups,inbox_relays,token,None).await}",
+        ),
+        (
+            "pub async fn start_session_into_burst(",
+            "pubasyncfnstart_session_into_burst(&self,groups:Vec<FfiGroupSpec>,\
+             inbox_relays:Vec<String>,budget_ms:u64,sends_permitted:bool,sends_epoch:u64,)\
+             ->Result<(),String>{lettoken=ifsends_permitted{sends_epoch}else{NO_SENDS};\
+             self.start_session_as(groups,inbox_relays,token,Some(budget_ms)).await}",
+        ),
+        (
+            "fn session_to_pause(",
+            "fnsession_to_pause(foreground:bool,background:Option<BackgroundSendsFfi>,)\
+             ->Result<Option<Arc<LiveSyncCore>>,String>{letcore=live_session_core()?;\
+             iflet(Some(core),Some(epoch))=(&core,sends_token(foreground,background)){\
+             core.leave_front(epoch);}Ok(core)}",
+        ),
+        (
+            "pub async fn pause_subscriptions(",
+            "pubasyncfnpause_subscriptions(&self,foreground:bool,\
+             background:Option<BackgroundSendsFfi>,)->Result<(),String>{\
+             letSome(core)=session_to_pause(foreground,background)?else{\
+             returnErr(\"noactivelive-syncsession\".to_string());};\
+             core.pause_subscriptions().await.map_err(|e|e.to_string())}",
+        ),
+        (
+            "pub async fn settle_before_pause(",
+            "pubasyncfnsettle_before_pause(&self,foreground:bool,\
+             background:Option<BackgroundSendsFfi>,)->Result<(),String>{\
+             letSome(core)=session_to_pause(foreground,background)?else{\
+             returnErr(\"noactivelive-syncsession\".to_string());};\
+             core.settle_before_pause().await;Ok(())}",
+        ),
+        (
+            "pub fn leave_front(&self)",
+            "pubfnleave_front(&self){letsession=SESSION.read()\
+             .unwrap_or_else(std::sync::PoisonError::into_inner);\
+             ifletSome(core)=session.as_ref(){core.leave_front(NO_SENDS);}}",
+        ),
+    ] {
+        assert_eq!(
+            entry(signature),
+            squash(whole),
+            "`{signature}` holds its session to something other than its caller's token",
+        );
+    }
+    let started = entry("async fn start_session_as(");
+    assert!(
+        started
+            .find("core.leave_front(token);")
+            .zip(started.find("*guard=Some(Arc::clone(&core));"))
+            .is_some_and(|(held, installed)| held < installed)
+            && bridge.matches("core.leave_front(").count() == 3
+            && bridge.matches("session_to_pause(").count() == 3,
+        "a session is installed before it is held to its caller's token, or is held to \
+         one somewhere new",
     );
     // Each of the four, WHOLE: the flag is the entry's own parameter, handed
     // on once and never assigned on the way.
@@ -3339,7 +3712,8 @@ fn the_drivers_public_surface_is_pinned() {
 /// Every hold is taken in a mode somebody named. The full mode is written out
 /// where it is chosen, the bridge chooses it from its caller's one flag, and
 /// nothing hands a mode on under another name — no `Default`, no new source of
-/// one.
+/// one — but the hold's own gate (`HoldGate`), which carries a named mode or a
+/// background caller's token and is made only where this gate lists.
 #[allow(clippy::too_many_lines)]
 fn every_driver_is_given_its_mode_by_name() {
     assert_callers(
@@ -3348,9 +3722,11 @@ fn every_driver_is_given_its_mode_by_name() {
             // Chosen: from the caller's flag, for the foreground's own sweep,
             // for a full hold, and by the lifecycle.
             "haven/rust_builder/src/api.rs: drive_mode",
+            "haven/rust_builder/src/api.rs: ingest_driven",
             "nostr/mls/host.rs: drive_with",
             // Compared: whether the hold may begin a change.
-            "relay/catchup.rs: ingest_judged",
+            "circle/manager.rs: seal_location_driven",
+            "nostr/mls/host.rs: is_full",
             "relay/catchup.rs: run_catchup_in_foreground",
             "relay/catchup.rs: drive_circles",
             "relay/catchup.rs: drive_circles",
@@ -3365,12 +3741,12 @@ fn every_driver_is_given_its_mode_by_name() {
             "relay/fanout.rs: ask_to_leave",
             "relay/fanout.rs: resume",
             "relay/fanout.rs: advance_due",
-            "relay/fanout.rs: poll_one",
             "relay/live_sync/drive.rs: receives",
             "relay/live_sync/drive.rs: drives",
             "relay/live_sync/drive.rs: mode",
             "relay/live_sync/drive.rs: mode",
             "relay/live_sync/processor.rs: process_group_event",
+            "relay/live_sync/processor.rs: hold",
             "relay/live_sync/processor.rs: hold",
             "relay/live_sync/processor.rs: drive_due",
             "relay/live_sync/processor.rs: drive_due",
@@ -3390,7 +3766,77 @@ fn every_driver_is_given_its_mode_by_name() {
         "the full mode is named somewhere new: it is for a caller whose claim that the app \
          is `resumed` stands",
     );
+    // A hold's gate carries a mode somebody named, or a background caller's
+    // token: it is made from one of the two and from nothing else, and only a
+    // named full mode reads as full.
+    let host = production("haven-core/src/nostr/mls/host.rs");
+    for (signature, body) in [
+        (
+            "pub const fn is_full(self) -> bool",
+            "{ matches!(self, Self::Mode(DriveMode::Full)) }",
+        ),
+        (
+            "impl From<DriveMode> for HoldGate",
+            "{ fn from(mode: DriveMode) -> Self { Self::Mode(mode) } }",
+        ),
+        (
+            "impl From<BackgroundSends> for HoldGate",
+            "{ fn from(sends: BackgroundSends) -> Self { Self::Background(sends) } }",
+        ),
+    ] {
+        assert_body(
+            &host,
+            signature,
+            body,
+            "a hold's gate is made from something other than a named mode or a caller's token",
+        );
+    }
+    for (token, called) in [
+        (
+            "HoldGate::Mode(",
+            &[
+                "haven/rust_builder/src/api.rs: ingest_driven",
+                "nostr/mls/host.rs: try_receive",
+                "nostr/mls/host.rs: hold",
+                "relay/live_sync/processor.rs: finishing",
+                "relay/live_sync/processor.rs: hold",
+            ] as &[&str],
+        ),
+        (
+            "HoldGate::Background(",
+            &[
+                "nostr/mls/host.rs: drive_background_with",
+                "nostr/mls/host.rs: hold",
+            ],
+        ),
+        ("for HoldGate", &["nostr/mls/host.rs", "nostr/mls/host.rs"]),
+        // Read: whether an ingest may observe what it took in as a full hold.
+        (
+            ".is_full()",
+            &[
+                "relay/catchup.rs: ingest_judged",
+                "relay/fanout.rs: poll_one",
+            ],
+        ),
+    ] {
+        assert_callers(
+            token,
+            called,
+            "a hold's gate is made, or read, somewhere new",
+        );
+    }
     let bridge = production("haven/rust_builder/src/api.rs");
+    // A poll's hold is full only in front of the user; away from it the hold
+    // only receives, under the token its caller was given.
+    assert!(
+        squash(fn_body(&bridge, "pub async fn ingest_driven(").expect("ingest_driven")).contains(
+            "letgate=sends_token(foreground,background)\
+             .map_or(HoldGate::Mode(DriveMode::Full),|epoch|{\
+             BackgroundSends::receive_only(epoch).into()});\
+             letingested=circle.inner.ingest_polled(gate,&event);"
+        ),
+        "a poll's hold is full for a caller that did not say the app is in front",
+    );
     assert_body(
         &bridge,
         "const fn drive_mode(foreground: bool) -> DriveMode",
@@ -3408,8 +3854,15 @@ fn every_driver_is_given_its_mode_by_name() {
             flat.matches("DriveHold::Foreground").count(),
             flat.matches("ifforeground{DriveHold::Foreground}else{DriveHold::Background(")
                 .count(),
+            // Made once and matched twice, each on `drive_hold`'s answer for
+            // the entry's own two parameters; the token likewise.
+            flat.matches("drive_hold(").count(),
+            flat.matches("drive_hold(foreground,background)").count(),
+            flat.matches("HoldGate::").count(),
+            flat.matches("sends_token(").count(),
+            flat.matches("sends_token(foreground,background)").count(),
         ),
-        (4, 3, 2, 1, 1),
+        (3, 2, 3, 3, 1, 4, 3, 1, 5, 4),
         "the bridge takes a mode from something other than its caller's word",
     );
     // Who answers for a mode that can change under a pass: the live plane's
@@ -3418,7 +3871,9 @@ fn every_driver_is_given_its_mode_by_name() {
     for (name, source) in shipped_sources() {
         let text = squash(source);
         assert!(
-            !text.contains("DefaultforDriveMode") && !text.contains("DefaultforPublishing"),
+            !text.contains("DefaultforDriveMode")
+                && !text.contains("DefaultforPublishing")
+                && !text.contains("DefaultforHoldGate"),
             "{name} gives a hold a mode nobody named",
         );
         for (at, _) in text.match_indices("ModeSourcefor") {

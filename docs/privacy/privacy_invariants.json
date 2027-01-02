@@ -5879,7 +5879,7 @@
         },
         {
           "file": "haven-core/tests/security_rule_gates.rs",
-          "name": "od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit"
+          "name": "od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends"
         },
         {
           "file": "haven-core/tests/live_plane_drive_e2e.rs",

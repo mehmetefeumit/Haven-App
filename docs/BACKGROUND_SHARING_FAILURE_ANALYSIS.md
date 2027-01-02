@@ -2337,7 +2337,7 @@ row here for battery is not a power change, it is this document's incident with 
   rollback is a permanent silent drop of the removal at the pinned rev — and a circle wedged anyway is
   named per circle instead of flattened into a self-clearing status.
   `od4c_removal_deferral_e2e.rs` carries the behavioural proofs and
-  `security_rule_gates.rs::od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit` pins
+  `security_rule_gates.rs::od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends` pins
   the structure, so this row now has tests that redden. ~~What is NOT closed is written out as C5b under
   C5: nothing consumes the verdict (so the user is still not told), the parked circle's sends stay
   refused until the next foreground pass, a device wedged by an earlier session is undetectable, and the
@@ -2352,7 +2352,7 @@ row here for battery is not a power change, it is this document's incident with 
   disclosed as residual 4 of `SECURITY.md`'s "iOS background sharing: presence only at
   publish instants (P4)". *(Superseded 2026-10-24 by the MDK v0.10.4 migration (W9q): nothing parks
   and a burst makes no commit, so the park, its redemption and the obligation table are gone (C5b's
-  last bullet); `od4c_a_background_burst_cannot_publish_a_removal_bearing_auto_commit` now pins that a
+  last bullet); `od4c_a_background_burst_makes_a_change_only_while_its_caller_permits_sends` now pins that a
   plane that makes no commit stages none, with the behavioural proofs in `live_plane_drive_e2e` and
   `live_sync_burst_e2e`. Amended 2027-01-02: that is the burst whose caller was not permitted to send;
   a permitted one may make the eviction, in its own first drive.)*
