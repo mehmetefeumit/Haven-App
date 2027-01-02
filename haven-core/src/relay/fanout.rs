@@ -3413,7 +3413,8 @@ mod tests {
     };
     use crate::nostr::mls::types::{EpochId, ProtocolProfile};
     use crate::nostr::mls::{
-        accept_welcome, unmade_removal_members, Unnoted, DEFERRED_PEEL_DRAIN_BUDGET,
+        accept_welcome, acknowledge_change_notice, change_notice, unmade_removal_members, Unnoted,
+        DEFERRED_PEEL_DRAIN_BUDGET,
     };
     use crate::relay::runtime_transport::BackgroundSends;
     use crate::relay::scripted_relay::{ScriptedRelay, Verdict};
@@ -8800,6 +8801,244 @@ mod tests {
         assert!(!listed(&d, &group, &carol.id()));
         assert_eq!(p.send_held(&mut d, &group), SendHeld::Nothing);
         drop(d);
+    }
+
+    fn too_large(_: &nostr::prelude::Event) -> Verdict {
+        Verdict::Refuse("invalid: event too large: 65536".to_owned())
+    }
+
+    /// Two accounts to invite, each with an inbox relay of its own.
+    struct Invitees([(Party, ScriptedRelay); 2]);
+
+    impl Invitees {
+        fn open() -> Self {
+            Self([0; 2].map(|_| (Party::open(), ScriptedRelay::start())))
+        }
+
+        async fn asked(&self) -> Vec<(MemberId, KeyPackage, Vec<TransportEndpoint>)> {
+            let mut asked = Vec::new();
+            for (party, inbox) in &self.0 {
+                asked.push((
+                    party.id(),
+                    key_package(party, inbox).await,
+                    endpoints(&[inbox]),
+                ));
+            }
+            asked
+        }
+
+        /// None of them was added: not one is listed, no inbox was offered a
+        /// Welcome and none is owed, the circle has no change of its own
+        /// standing or queued, and its next location is sealed and taken.
+        async fn none_added(
+            &self,
+            p: &Publishing<'_>,
+            alice: &Party,
+            group: &GroupId,
+            relay: &ScriptedRelay,
+        ) {
+            let mut d = alice.host.drive().await.expect("a hold");
+            for (at, (party, inbox)) in self.0.iter().enumerate() {
+                assert!(!listed(&d, group, &party.id()), "invitee {at} was added");
+                assert_eq!(inbox.offers(), 0, "invitee {at} was sent a Welcome");
+            }
+            let owed = d
+                .local(None, |rt| rt.outstanding_welcome_deliveries())
+                .unwrap_or_else(|_| panic!("the Welcomes owed are read"));
+            assert!(owed.is_empty(), "a Welcome is owed");
+            assert!(matches!(d.pending_commit(group), Ok(None)), "still staged");
+            assert!(
+                !d.local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+                    .unwrap_or_else(|_| panic!("the queue is read")),
+                "still queued"
+            );
+            assert_eq!(p.send_held(&mut d, group), SendHeld::Nothing);
+
+            relay.on_publish(|_| Verdict::Keep);
+            let fix = p
+                .seal_location(&mut d, group, a_fix(alice), 0)
+                .await
+                .unwrap_or_else(|_| panic!("the seal is asked"));
+            assert_eq!(sealed(fix).2, LocationPublish::Accepted);
+            drop(d);
+        }
+    }
+
+    /// An invite of several people every relay refused as too large adds none
+    /// of them, and its caller is told the circle is full.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invite_of_several_people_refused_as_too_large_adds_none_of_them() {
+        let alice = Party::open();
+        let invitees = Invitees::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let asked = invitees.asked().await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+        relay.on_publish(too_large);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let before = epoch(&d, &group);
+        let (offered, taken) = (relay.offers(), relay.published().len());
+        let invite = p.add_members(&mut d, &group, asked).await;
+        assert!(matches!(invite, Err(CircleError::CircleFull)));
+        assert!(relay.offers() > offered, "premise: the relay refused it");
+        assert_eq!(relay.published().len(), taken, "a relay took the invite");
+        assert_eq!(epoch(&d, &group), before);
+        assert_eq!(
+            d.members(&group)
+                .unwrap_or_else(|_| panic!("the roster is read"))
+                .len(),
+            1,
+            "Alice alone"
+        );
+        drop(d);
+        invitees.none_added(&p, &alice, &group, &relay).await;
+    }
+
+    /// Foreground drives past every wait, until the relay was offered
+    /// something and nothing of the circle's own is left to send.
+    async fn driven_until_refused(
+        p: &Publishing<'_>,
+        (moved, uptime): (&Moved, &HandUptime),
+        group: &GroupId,
+        relay: &ScriptedRelay,
+    ) {
+        let offered = relay.offers();
+        for _ in 0..crate::relay::retick::MAX_CONVERGENCE_RETICKS {
+            moved.pass();
+            uptime.advance(std::time::Duration::from_mins(1));
+            let mut d = p.host.drive().await.expect("a hold");
+            let _ = p.resume(&mut d).await;
+            let ended = matches!(d.pending_commit(group), Ok(None))
+                && !d
+                    .local(Some(group), |rt| rt.has_queued_outbound_intents(group))
+                    .unwrap_or(true);
+            drop(d);
+            if ended {
+                break;
+            }
+        }
+        assert!(
+            relay.offers() > offered,
+            "premise: the relay was offered it"
+        );
+    }
+
+    /// The circle is told once that it is full and of nothing else: a later
+    /// drive sends nothing of the invitation again, and the note, dismissed,
+    /// does not come back.
+    async fn told_once_as_full(
+        p: &Publishing<'_>,
+        (moved, uptime): (&Moved, &HandUptime),
+        group: &GroupId,
+        relay: &ScriptedRelay,
+    ) {
+        let notice = change_notice(p.host, group);
+        assert_eq!(notice.notes, [ChangeNote::CircleFull]);
+        let mut d = p.host.drive().await.expect("a hold");
+        assert_eq!(
+            acknowledge_change_notice(&mut d, group, &notice).await.ok(),
+            Some(true)
+        );
+        drop(d);
+
+        let offered = relay.offers();
+        moved.pass();
+        uptime.advance(std::time::Duration::from_mins(1));
+        let mut d = p.host.drive().await.expect("a hold");
+        let _ = p.resume(&mut d).await;
+        drop(d);
+        assert_eq!(relay.offers(), offered, "the invitation was sent again");
+        assert!(
+            change_notice(p.host, group).notes.is_empty(),
+            "told a second time"
+        );
+    }
+
+    /// An invitation waiting in the queue that every relay refuses as too
+    /// large once it is sent is cancelled: nobody it names is added, and the
+    /// circle is told once that it is full.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_queued_invitation_refused_as_too_large_adds_nobody_and_is_told_once() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(on_hand(&moved, &uptime), Beside::default());
+        let invitees = Invitees::open();
+        let (bob, relay, group) = a_circle_bob_joined(&alice, Clocks::default()).await;
+        let asked = invitees.asked().await;
+        let commit = a_peer_commit(&bob, &relay, &group).await;
+        assert_eq!(takes_in(&alice, &group, &[commit]).await, 0);
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let mut d = alice.host.drive().await.expect("a hold");
+        let invite = p
+            .add_members(&mut d, &group, asked)
+            .await
+            .unwrap_or_else(|_| panic!("the invite is asked"));
+        assert_eq!(
+            invite.status,
+            EvolutionStatus::Queued,
+            "premise: queued behind Bob's commit"
+        );
+        drop(d);
+
+        relay.on_publish(too_large);
+        let taken = relay.published().len();
+        driven_until_refused(&p, (&moved, &uptime), &group, &relay).await;
+        assert_eq!(relay.published().len(), taken, "a relay took the invite");
+        let theirs = bob.host.receive(DriveMode::FinishOnly).await;
+        let theirs = epoch(&theirs.expect("a hold"), &group);
+        let ours = alice.host.receive(DriveMode::FinishOnly).await;
+        assert_eq!(
+            epoch(&ours.expect("a hold"), &group),
+            theirs,
+            "the circle is not at Bob's commit, the last one made"
+        );
+
+        told_once_as_full(&p, (&moved, &uptime), &group, &relay).await;
+        invitees.none_added(&p, &alice, &group, &relay).await;
+    }
+
+    /// An invitation recorded while its relay could not be reached, which
+    /// refuses it as too large once it can be, is cancelled the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_awaiting_its_relay_refused_as_too_large_adds_nobody_and_is_told_once() {
+        let (moved, uptime) = (Moved::new(), Arc::new(HandUptime::default()));
+        let alice = Party::open_beside(on_hand(&moved, &uptime), Beside::default());
+        let invitees = Invitees::open();
+        let relay = ScriptedRelay::start();
+        let group = found(&alice, &[&relay], vec![]).await;
+        let asked = invitees.asked().await;
+        let (state, rows) = (a_state(), Rows::default());
+        let p = publishing(&alice, &state, &rows);
+
+        let way = Way::down_to(&relay).await;
+        routed_by(&alice, &group, &way.url);
+        let mut d = alice.host.drive().await.expect("a hold");
+        let before = epoch(&d, &group);
+        let invite = p
+            .add_members(&mut d, &group, asked)
+            .await
+            .unwrap_or_else(|_| panic!("the invite is asked"));
+        assert_eq!(
+            invite.status,
+            EvolutionStatus::Unresolved,
+            "premise: recorded, its relay not reached"
+        );
+        drop(d);
+        assert_eq!(relay.offers(), 0, "premise: the relay was sent nothing");
+
+        relay.on_publish(too_large);
+        way.up.store(true, std::sync::atomic::Ordering::Release);
+        let taken = relay.published().len();
+        driven_until_refused(&p, (&moved, &uptime), &group, &relay).await;
+        assert_eq!(relay.published().len(), taken, "a relay took the invite");
+        let ours = alice.host.receive(DriveMode::FinishOnly).await;
+        assert_eq!(epoch(&ours.expect("a hold"), &group), before);
+
+        told_once_as_full(&p, (&moved, &uptime), &group, &relay).await;
+        invitees.none_added(&p, &alice, &group, &relay).await;
     }
 
     /// Both facts an invite or a create tells of its invitations:
