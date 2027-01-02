@@ -6,16 +6,44 @@
 //! under one id nor send an `EVENT` under a subscription the client never
 //! opened, and a relay that lies about an event needs both. The fanout
 //! transport's tests need what a real relay also will not do on request: keep
-//! an event and withhold its `OK`, or hang up on one. Loopback only.
+//! an event and withhold its `OK`, or hang up on one. [`unreachable_url`] is the
+//! relay that is not there at all. Loopback only.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::{SinkExt, StreamExt};
 use nostr::{Event, Filter};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
+
+/// A loopback `ws://` URL no connection succeeds on, and a different one at
+/// each call.
+///
+/// The port is bound, never listened on, and held for the life of the process.
+/// One bound and released again is anybody's: the next bind of port 0 can be
+/// given it back, so two such URLs can be one relay, and a relay started later
+/// can answer on it.
+///
+/// The refusal is instant on Linux, where CI runs every suite. macOS drops a
+/// connection to a port that is bound but not listened on, so there a dial ends
+/// at its own timeout.
+///
+/// # Panics
+///
+/// If no port can be bound: a test that cannot build its environment has
+/// nothing to assert.
+#[must_use]
+pub fn unreachable_url() -> String {
+    let socket = TcpSocket::new_v4().expect("a loopback socket");
+    socket
+        .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+        .expect("bind a loopback port");
+    let addr = socket.local_addr().expect("local address");
+    std::mem::forget(socket);
+    format!("ws://{addr}")
+}
 
 /// One frame of a scripted answer.
 pub enum Frame {
@@ -444,5 +472,31 @@ impl Script {
             }
         }
         served
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unreachable_url;
+    use std::io::ErrorKind;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn an_unreachable_url_refuses_and_nothing_else_can_take_its_port() {
+        let url = unreachable_url();
+        let addr = url.strip_prefix("ws://").expect("a ws url");
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                TcpStream::connect(addr).expect_err("refused").kind(),
+                ErrorKind::ConnectionRefused,
+            );
+        }
+        assert_eq!(
+            TcpListener::bind(addr)
+                .expect_err("the port is still held")
+                .kind(),
+            ErrorKind::AddrInUse,
+            "a port that can be bound again can be the next dead relay's, or a live one's",
+        );
     }
 }

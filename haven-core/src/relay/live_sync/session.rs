@@ -5767,6 +5767,84 @@ mod tests {
         )
     }
 
+    /// `nostr-relay-pool` sends a REQ and only then records it, so a refusal
+    /// that arrives in between marks nothing closed, and once this device has
+    /// authenticated the pool resends nothing, though the refusal reads as one
+    /// it resends after. The REQ must still be asked again, and the invitation
+    /// the relay holds delivered. The pool is put there by taking its record
+    /// away while the challenge is held: what it does at the authentication is
+    /// the same.
+    #[tokio::test]
+    async fn an_inbox_req_the_pool_does_not_resend_after_auth_is_still_asked_again() {
+        use crate::relay::recording_front::{Gate, RecordingFront};
+        use nostr_relay_builder::prelude::{MemoryDatabase, MemoryDatabaseOptions, NostrDatabase};
+
+        let keys = Keys::generate();
+        let wrap = nostr::EventBuilder::new(nostr::Kind::GiftWrap, "opaque")
+            .tags([nostr::Tag::public_key(keys.public_key())])
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let db = MemoryDatabase::with_opts(MemoryDatabaseOptions {
+            events: true,
+            max_events: None,
+        });
+        db.save_event(&wrap).await.expect("store the wrap");
+        let gated = nostr_relay_builder::LocalRelay::new(
+            nostr_relay_builder::RelayBuilder::default().database(db),
+        );
+        gated.run().await.expect("start the relay");
+        let front = RecordingFront::start_gating_with(
+            gated.url().await.as_str(),
+            Gate {
+                unwrapped: true,
+                hold_challenges: true,
+                ..Gate::default()
+            },
+        );
+
+        let dir = TempDir::new().unwrap();
+        let circle = Arc::new(CircleManager::new_unencrypted(dir.path(), &keys).unwrap());
+        let core = LiveSyncCore::new_local(circle, Arc::new(RelayManager::new()));
+        let mut bus = core.bus().subscribe();
+        core.start(&[], &[front.url().to_owned()]).await.unwrap();
+        assert!(
+            poll_until(|| core.repairs_pending_for_test() == 1).await,
+            "premise: the relay refused the REQ"
+        );
+        let relay = core.inbox.relay(front.url()).await.unwrap();
+        relay.unsubscribe_all().await.unwrap();
+        front.release_challenges();
+        assert!(
+            poll_until(|| core.repair.refusal_met_its_authentication()).await,
+            "premise: the device authenticated after the refusal"
+        );
+        let asked = || {
+            front
+                .frames()
+                .iter()
+                .filter(|frame| frame.text.starts_with(r#"["REQ""#))
+                .count()
+        };
+        assert_eq!(asked(), 1, "premise: the pool resent nothing");
+
+        core.repair.end_waits();
+        let delivered = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let LiveSyncEvent::Welcome { gift_wrap_json } = bus.recv().await.unwrap() {
+                    break gift_wrap_json.contains(&wrap.id.to_hex());
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            delivered,
+            Ok(true),
+            "nobody asked again for the REQ the pool never resent"
+        );
+        assert_eq!(asked(), 2, "one re-issue, Haven's");
+        assert_eq!(core.stop().await, StopOutcome::Drained);
+    }
+
     /// A session without a drive pool has no socket count to give, so the
     /// read the iOS background lane asserts zero on cannot answer one.
     #[tokio::test]

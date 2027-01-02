@@ -264,18 +264,7 @@ void main() {
               // -----------------------------------------------------------
               // Step 3: Alice changes the circle's relays through the fanout
               // driver, claiming the foreground.
-              //
-              // Register the R1 observer BEFORE calling the service so we do
-              // not race the relay's ingestion.
               // -----------------------------------------------------------
-              final r1CommitFuture = r1.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 60),
-              );
-
               final change = await relayService.updateCircleRelays(
                 circle: aliceManager,
                 mlsGroupId: mlsGroupId,
@@ -298,7 +287,13 @@ void main() {
               // it. R2 joins the routing only once the change applies, so
               // it is owed none of the circle's traffic before then.
               // -----------------------------------------------------------
-              final commitOnR1 = await r1CommitFuture;
+              final commitOnR1 = await r1.firstWhere(
+                filter: <String, dynamic>{
+                  'kinds': <int>[445],
+                  '#h': <String>[nostrGroupIdHex],
+                },
+                timeout: const Duration(seconds: 60),
+              );
               debugPrint(
                 '[CONV-1] relay-update commit on R1: '
                 'id=${logAliasHandle(LogAliasClass.event, commitOnR1.id)}',
@@ -446,14 +441,6 @@ void main() {
               // This proves routing uses circle.relays (the post-update
               // set) and not a stale snapshot.
               // -----------------------------------------------------------
-              final r2PostUpdateFuture = r2.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 60),
-              );
-
               // The driver sends to the relays the updated routing names.
               await publishLocationForTest(
                 relay: await RelayManagerFfi.newInstance(),
@@ -463,7 +450,13 @@ void main() {
                 longitude: -0.1,
               );
 
-              final postUpdateOnR2 = await r2PostUpdateFuture;
+              final postUpdateOnR2 = await r2.firstWhere(
+                filter: <String, dynamic>{
+                  'kinds': <int>[445],
+                  '#h': <String>[nostrGroupIdHex],
+                },
+                timeout: const Duration(seconds: 60),
+              );
               debugPrint(
                 '[CONV-1] post-update 445 on R2: '
                 'id=${logAliasHandle(LogAliasClass.event, postUpdateOnR2.id)}',
@@ -899,19 +892,10 @@ void main() {
               );
 
               // -----------------------------------------------------------
-              // Step 3: Register a TestRelay observer on R1 BEFORE Alice calls
-              // updateCircleRelays. The rotation commit is frozen for the
-              // relays of the epoch it leaves ([R1]), so it MUST land on R1
-              // even though R1 is being dropped.
+              // Step 3: Alice changes the circle's relays. The rotation commit
+              // is frozen for the relays of the epoch it leaves ([R1]), so it
+              // MUST land on R1 even though R1 is being dropped.
               // -----------------------------------------------------------
-              final r1CommitFuture = r1.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 60),
-              );
-
               // Alice replaces R1 with R2 only (R1 is DROPPED).
               final change = await relayService.updateCircleRelays(
                 circle: aliceManager,
@@ -932,7 +916,13 @@ void main() {
               // exclusively on R1 would never receive this commit and could
               // not converge to the new relay set.
               // -----------------------------------------------------------
-              final commitOnR1 = await r1CommitFuture;
+              final commitOnR1 = await r1.firstWhere(
+                filter: <String, dynamic>{
+                  'kinds': <int>[445],
+                  '#h': <String>[nostrGroupIdHex],
+                },
+                timeout: const Duration(seconds: 60),
+              );
               debugPrint(
                 '[CONV-3] rotation commit on R1 (dropped relay): '
                 'id=${logAliasHandle(LogAliasClass.event, commitOnR1.id)}',
@@ -1052,7 +1042,7 @@ void main() {
               // Step 8: ASSERT the location 445 reached R2 (routing now uses
               // the updated relay set).
               // -----------------------------------------------------------
-              final r2LocationFuture = r2.firstWhere(
+              final locationOnR2 = await r2.firstWhere(
                 filter: <String, dynamic>{
                   'kinds': <int>[445],
                   '#h': <String>[nostrGroupIdHex],
@@ -1060,7 +1050,6 @@ void main() {
                 },
                 timeout: const Duration(seconds: 60),
               );
-              final locationOnR2 = await r2LocationFuture;
               debugPrint(
                 '[CONV-3] post-removal 445 on R2: '
                 'id=${logAliasHandle(LogAliasClass.event, locationOnR2.id)}',

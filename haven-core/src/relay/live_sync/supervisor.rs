@@ -1047,6 +1047,7 @@ async fn work(
             }
             RawSignal::EndOfStoredEvents { .. } => {
                 flush_stored(&processor, Some(&key.sub_id)).await;
+                repair.note_answered(&key);
                 anchor_end_of_stored_events(&processor, &ctx, &key);
                 // Recorded AFTER the anchor, and after every stored event this
                 // relay sent ahead of the EOSE was ingested by this serial loop:

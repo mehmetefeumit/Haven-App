@@ -175,6 +175,9 @@ struct Entry {
     /// `auth-required:`), which it resends itself once authenticated. `None`
     /// for every other pending re-issue.
     awaits_auth: Option<bool>,
+    /// The pending re-issue stands behind the pool's own resend of a REQ it
+    /// kept: the relay's `EOSE` calls it off ([`RepairSchedule::note_answered`]).
+    behind_resend: bool,
     /// The inbox socket authenticated after this REQ's refusal, and the
     /// refusal has not reached this table yet: the two travel on different
     /// channels.
@@ -205,6 +208,10 @@ impl RepairSchedule {
             .entries
             .entry(key.clone())
             .or_insert_with(|| Entry::fresh(now));
+
+        // What asks for a re-issue from here on is not answered by a resend
+        // already under way: a consumer lag may have lost what it brought.
+        entry.behind_resend = false;
 
         // A key quiet for a full max-backoff past its window is a fresh
         // incident, not the continuation of an old storm: decay the attempts so
@@ -237,62 +244,74 @@ impl RepairSchedule {
     }
 
     /// Records a [`ClosedKind::ReadGated`] close for `key`; `pool_kept` is
-    /// whether the pool kept the REQ. Answers when its re-issue is due, or
-    /// `None` when Haven makes none.
+    /// whether the pool keeps a REQ closed in those words. Answers when its
+    /// re-issue is due.
     ///
-    /// Once the inbox socket has authenticated after this refusal, exactly
-    /// one path asks again: the pool's own resend of a REQ it kept, or else
-    /// Haven's re-issue, due at once. Until then it waits the gated backoff
-    /// like any refusal, to be brought in or called off when the socket
-    /// authenticates ([`Self::note_authenticated`]).
-    fn note_read_gated(
-        &mut self,
-        key: &RepairKey,
-        pool_kept: bool,
-        now: Instant,
-    ) -> Option<Instant> {
+    /// Once the inbox socket has authenticated after this refusal, a REQ the
+    /// pool deleted is Haven's to ask again, at once, and one it kept the
+    /// pool resends itself. Until then the re-issue waits the gated backoff
+    /// like any refusal.
+    ///
+    /// Behind the pool's resend it goes on waiting, until the relay's `EOSE`
+    /// calls it off ([`Self::note_answered`]), never the authentication: the
+    /// pool sends a REQ before it records it (`nostr-relay-pool-0.44.3`
+    /// `relay/mod.rs:602-606`), so a refusal that overtakes the record marks
+    /// nothing closed (`relay/inner.rs:340-345`) and the pool resends nothing
+    /// (`:356-371`).
+    fn note_read_gated(&mut self, key: &RepairKey, pool_kept: bool, now: Instant) -> Instant {
+        let authenticated = self
+            .entries
+            .get_mut(key)
+            .is_some_and(|entry| std::mem::take(&mut entry.authenticated));
+        let gated = self.note_closed(key, ClosedKind::ReadGated, now);
         let entry = self
             .entries
             .entry(key.clone())
             .or_insert_with(|| Entry::fresh(now));
-        if std::mem::take(&mut entry.authenticated) {
+        entry.behind_resend = pool_kept;
+        entry.awaits_auth = (!authenticated).then_some(pool_kept);
+        if authenticated && !pool_kept {
             // A re-issue still pending — one a consumer lag scheduled on the
             // gated backoff — is this one: never a second ask, never a wait.
-            entry.awaits_auth = None;
-            if pool_kept {
-                entry.due_at = None;
-                return None;
-            }
             entry.gated = true;
             entry.due_at = Some(now);
-            return Some(now);
+            return now;
         }
-        let due = self.note_closed(key, ClosedKind::ReadGated, now);
+        gated
+    }
+
+    /// Records that `key`'s relay ended its stored events for a REQ under
+    /// `key`: it was asked again, so a re-issue pending only behind the
+    /// pool's own resend is called off.
+    fn note_answered(&mut self, key: &RepairKey) {
         if let Some(entry) = self.entries.get_mut(key) {
-            entry.awaits_auth = Some(pool_kept);
+            if std::mem::take(&mut entry.behind_resend) {
+                entry.due_at = None;
+            }
         }
-        Some(due)
     }
 
     /// Records that the inbox socket to `key`'s relay authenticated after
     /// that relay refused `key`'s REQ until it did. Whether a pending
-    /// re-issue was brought in to `now` or called off.
+    /// re-issue was brought in to `now`.
     fn note_authenticated(&mut self, key: &RepairKey, now: Instant) -> bool {
         let entry = self
             .entries
             .entry(key.clone())
             .or_insert_with(|| Entry::fresh(now));
         match entry.awaits_auth.take() {
-            Some(true) => entry.due_at = None,
-            Some(false) => entry.due_at = Some(now),
+            Some(true) => false,
+            Some(false) => {
+                entry.due_at = Some(now);
+                true
+            }
             // The refusal has not reached this table yet, whatever else is
             // pending: it decides the one ask when it does.
             None => {
                 entry.authenticated = true;
-                return false;
+                false
             }
         }
-        true
     }
 
     /// Takes every key whose re-issue is due at `now`, arming each one's next
@@ -303,6 +322,7 @@ impl RepairSchedule {
             if entry.due_at.is_some_and(|at| at <= now) {
                 entry.due_at = None;
                 entry.awaits_auth = None;
+                entry.behind_resend = false;
                 entry.attempts = entry.attempts.saturating_add(1);
                 entry.next_allowed_at = now
                     + if entry.gated {
@@ -340,6 +360,7 @@ impl Entry {
             due_at: None,
             gated: false,
             awaits_auth: None,
+            behind_resend: false,
             authenticated: false,
         }
     }
@@ -615,6 +636,15 @@ impl RepairQueue {
         self.wake.notify_one();
     }
 
+    /// Records an `EOSE` from `key`'s relay for a REQ under `key` (screened
+    /// as [`Self::note_closed`]).
+    pub(crate) fn note_answered(&self, key: &RepairKey) {
+        self.schedule
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note_answered(key);
+    }
+
     /// Records that the inbox socket authenticated after `key`'s relay
     /// refused its REQ until it did (screened as [`Self::note_closed`]), and
     /// wakes the repair task for a re-issue that is now due.
@@ -655,6 +685,34 @@ impl RepairQueue {
     pub(crate) fn take_network_back(&self) -> bool {
         self.network_back
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Whether a refusal and the authentication after it have both reached
+    /// the table (tests only).
+    #[cfg(test)]
+    pub(crate) fn refusal_met_its_authentication(&self) -> bool {
+        let schedule = self.schedule.lock().unwrap_or_else(PoisonError::into_inner);
+        !schedule.entries.is_empty()
+            && schedule
+                .entries
+                .values()
+                .all(|entry| entry.awaits_auth.is_none() && !entry.authenticated)
+    }
+
+    /// Ends the wait of every pending re-issue (tests only).
+    #[cfg(test)]
+    pub(crate) fn end_waits(&self) {
+        let now = Instant::now();
+        for entry in self
+            .schedule
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .values_mut()
+        {
+            entry.due_at = entry.due_at.map(|_| now);
+        }
+        self.wake.notify_one();
     }
 
     /// How many times the network was said to be back (tests only).
@@ -1209,8 +1267,8 @@ mod tests {
     /// Once the inbox socket authenticates after a relay refused the inbox
     /// REQ, exactly one path asks again — whichever order the refusal and the
     /// authentication reach the table in: Haven's re-issue, at once, for a REQ
-    /// the pool deleted (strfry's wrapped `ERROR: auth-required:`), and none
-    /// for one the pool kept, which it resends itself.
+    /// the pool deleted (strfry's wrapped `ERROR: auth-required:`), and the
+    /// pool's own resend for one it kept, whose `EOSE` calls Haven's off.
     #[test]
     fn an_authentication_after_a_refusal_leaves_exactly_one_path_either_order() {
         for (pool_kept, auth_first) in [(false, false), (false, true), (true, false), (true, true)]
@@ -1222,13 +1280,12 @@ mod tests {
                 assert!(!s.note_authenticated(&k, t0), "nothing pending yet");
                 s.note_read_gated(&k, pool_kept, t0);
             } else {
-                let gated = s
-                    .note_read_gated(&k, pool_kept, t0)
-                    .expect("a refusal waits");
+                let gated = s.note_read_gated(&k, pool_kept, t0);
                 assert!(gated > t0, "a refusal alone waits the gated backoff");
-                assert!(
+                assert_eq!(
                     s.note_authenticated(&k, t0),
-                    "the pending re-issue is resolved"
+                    !pool_kept,
+                    "only a REQ the pool deleted is brought in"
                 );
             }
             let due = s.take_due(t0);
@@ -1237,13 +1294,57 @@ mod tests {
                     due.is_empty(),
                     "the pool's own resend is the re-issue ({auth_first})"
                 );
-                assert_eq!(s.pending_len(), 0, "and Haven keeps none pending");
+                s.note_answered(&k);
+                assert_eq!(s.pending_len(), 0, "and answered, Haven keeps none pending");
             } else {
                 assert_eq!(due, vec![k.clone()], "re-issued at once ({auth_first})");
             }
             assert!(
                 !s.note_authenticated(&k, t0),
                 "a second authentication brings nothing in"
+            );
+        }
+    }
+
+    /// The pool may never resend a REQ it reads as kept (a refusal that
+    /// overtook its record of the REQ marks nothing closed), so the
+    /// authentication alone calls nothing off: with no `EOSE`, the re-issue
+    /// falls due on the gated backoff, whichever order the refusal and the
+    /// authentication arrived in. An `EOSE` calls off that re-issue and no
+    /// other: one a consumer lag asked for since stands.
+    #[test]
+    fn a_resend_nothing_answers_leaves_havens_re_issue_standing() {
+        for auth_first in [false, true] {
+            let t0 = Instant::now();
+            let k = key("wss://gate.example", "s_inbox_0");
+            let refused = || {
+                let mut s = RepairSchedule::default();
+                let due = if auth_first {
+                    s.note_authenticated(&k, t0);
+                    s.note_read_gated(&k, true, t0)
+                } else {
+                    let due = s.note_read_gated(&k, true, t0);
+                    s.note_authenticated(&k, t0);
+                    due
+                };
+                assert!(due > t0, "behind the resend it waits the gated backoff");
+                (s, due)
+            };
+
+            let (mut s, due) = refused();
+            assert_eq!(
+                s.take_due(due),
+                vec![k.clone()],
+                "nobody asked again for a REQ the pool never resent ({auth_first})"
+            );
+
+            let (mut s, due) = refused();
+            s.note_closed(&k, ClosedKind::ReadGated, t0);
+            s.note_answered(&k);
+            assert_eq!(
+                s.take_due(due),
+                vec![k.clone()],
+                "the answer to the resend called off a lag's re-issue ({auth_first})"
             );
         }
     }
@@ -1274,6 +1375,7 @@ mod tests {
                     due.is_empty(),
                     "Haven asked beside the pool's resend ({auth_first})"
                 );
+                s.note_answered(&k);
             } else {
                 assert_eq!(
                     due,
@@ -1299,7 +1401,7 @@ mod tests {
         s.note_read_gated(&k, false, t0);
         s.note_authenticated(&k, t0);
         assert_eq!(s.take_due(t0), vec![k.clone()]);
-        let again = s.note_read_gated(&k, false, t0).expect("a refusal waits");
+        let again = s.note_read_gated(&k, false, t0);
         assert!(
             again >= t0 + Duration::from_secs(GATED_BACKOFF_MIN_SECS) / 2,
             "a refusal after authentication was asked again at once"

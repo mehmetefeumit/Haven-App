@@ -12424,9 +12424,12 @@ mod tests {
 
         let tp = setup_two_party_circle().await;
         let session = tp.alice.session();
-        // More rows nothing opens than one advance gives a try: the drive
-        // goes on to a second.
-        for index in 0..200_u32 {
+        // What ends a drive here is its mode or its rows, never a slow machine.
+        session.lift_drive_drain_budget_for_test();
+        // More rows nothing opens than two advances give a try (64 each), so
+        // the second drive goes on past its first advance too, and few enough
+        // that its 33 advances try them all at four rows each.
+        for index in 0..130_u32 {
             let content =
                 base64::engine::general_purpose::STANDARD.encode(index.to_be_bytes().repeat(24));
             let envelope = nostr::EventBuilder::new(nostr::Kind::Custom(445), content)

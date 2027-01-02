@@ -683,16 +683,6 @@ mod tests {
         (relay, url, seen)
     }
 
-    /// A loopback URL that refuses every connection: reserve an ephemeral port,
-    /// then drop the listener. Refusal is instant and deterministic — no sleep,
-    /// no race.
-    fn dead_relay_url() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-        let port = listener.local_addr().expect("local addr").port();
-        drop(listener);
-        format!("ws://127.0.0.1:{port}")
-    }
-
     fn filter_json(author: &PublicKey) -> serde_json::Value {
         serde_json::from_str(&build_author_filter(author).as_json()).expect("filter is valid JSON")
     }
@@ -932,7 +922,7 @@ mod tests {
         // the one that declined saw the request.
         let _ = crate::relay::allow_ws_loopback_for_test();
         let (_closing, closing_url, closing_seen) = closing_relay().await;
-        let dead_url = dead_relay_url();
+        let dead_url = unreachable_url();
         let pool = vec![closing_url.clone(), dead_url.clone()];
         let declined_first = author_ranked(&pool, &closing_url, &dead_url).public_key();
         let declined_second = author_ranked(&pool, &dead_url, &closing_url).public_key();
@@ -1035,7 +1025,7 @@ mod tests {
         let _ = crate::relay::allow_ws_loopback_for_test();
         let (_closing, closing_url, closing_seen) = closing_relay().await;
         let (_live, live_url, _) = counting_relay().await;
-        let dead_url = dead_relay_url();
+        let dead_url = unreachable_url();
         let pool = vec![closing_url.clone(), dead_url.clone(), live_url.clone()];
         let first = author_ranked(&pool, &closing_url, &live_url).public_key();
         let second = author_ranked(&pool, &dead_url, &closing_url).public_key();
@@ -1152,7 +1142,7 @@ mod tests {
         // a few triggers without a network would park every unresolved member
         // on the last backoff rung, with no relay having been asked anything.
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let pool = vec![dead_relay_url(), dead_relay_url(), dead_relay_url()];
+        let pool = vec![unreachable_url(), unreachable_url(), unreachable_url()];
         let requests: Vec<(PublicKey, u8)> = authors_n(4).into_iter().map(|a| (a, 0)).collect();
 
         let relay = RelayManager::new();
@@ -1257,7 +1247,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn own_presence_is_unknown_when_no_relay_answers() {
         let _ = crate::relay::allow_ws_loopback_for_test();
-        let pool = vec![dead_relay_url(), dead_relay_url()];
+        let pool = vec![unreachable_url(), unreachable_url()];
         assert_eq!(
             own_profile_on_relays(&RelayManager::new(), authors_n(1)[0], &pool, 100).await,
             None,
@@ -1269,7 +1259,7 @@ mod tests {
     async fn own_presence_is_unknown_while_any_relay_is_unanswered() {
         let _ = crate::relay::allow_ws_loopback_for_test();
         let (_live, live_url, _) = counting_relay().await;
-        let pool = vec![dead_relay_url(), live_url];
+        let pool = vec![unreachable_url(), live_url];
         assert_eq!(
             own_profile_on_relays(&RelayManager::new(), authors_n(1)[0], &pool, 100).await,
             None,
@@ -1301,7 +1291,7 @@ mod tests {
             &live_url,
         )
         .await;
-        let pool = vec![dead_relay_url(), live_url];
+        let pool = vec![unreachable_url(), live_url];
         assert_eq!(
             own_profile_on_relays(&relay, ks[0].public_key(), &pool, 100).await,
             Some(true),
@@ -1409,7 +1399,7 @@ mod tests {
     // ----------------------------------------------------------------------
 
     use crate::profile::outbox::{served_against, Served};
-    use crate::relay::scripted_relay::{Frame, ScriptedRelay};
+    use crate::relay::scripted_relay::{unreachable_url, Frame, ScriptedRelay};
 
     fn same_relay(a: &str, b: &str) -> bool {
         nostr::RelayUrl::parse(a).expect("a relay url")
@@ -1570,7 +1560,7 @@ mod tests {
             ),
         );
         closing.run().await.expect("local relay runs");
-        let pool = vec![closing.url().await.to_string(), dead_relay_url()];
+        let pool = vec![closing.url().await.to_string(), unreachable_url()];
 
         let relay = RelayManager::new();
         let own = authors_n(1)[0];

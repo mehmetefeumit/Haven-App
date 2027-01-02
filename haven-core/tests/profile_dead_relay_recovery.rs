@@ -21,6 +21,7 @@ use haven_core::profile::{
     assigned_relay_for_attempt, build_metadata_event, fetch_profiles_assigned, ProfileMetadata,
     ProfileRelaySalt,
 };
+use haven_core::relay::scripted_relay::unreachable_url;
 use haven_core::relay::RelayManager;
 use nostr::{Keys, Metadata};
 use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
@@ -29,15 +30,6 @@ use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 /// would be irreproducible.
 const fn salt() -> ProfileRelaySalt {
     ProfileRelaySalt::from_bytes([0xAA; 32])
-}
-
-/// A loopback URL that refuses every connection: bind an ephemeral port to
-/// reserve it, then drop the listener before returning.
-fn dead_relay_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    format!("ws://127.0.0.1:{port}")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -49,7 +41,7 @@ async fn author_on_a_dead_rank1_relay_resolves_from_rank2_in_the_same_cycle() {
     live_a.run().await.expect("local relay a runs");
     let live_b = LocalRelay::new(RelayBuilder::default());
     live_b.run().await.expect("local relay b runs");
-    let dead = dead_relay_url();
+    let dead = unreachable_url();
     let pool = vec![
         dead.clone(),
         live_a.url().await.to_string(),

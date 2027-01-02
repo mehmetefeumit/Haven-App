@@ -48,7 +48,7 @@ use haven_core::profile::{
     set_blossom_server_for_test, set_profile_relays_for_test, uncovered, CachedProfile,
     PendingEdits, ProfileMetadata, ProfileState, PROFILE_SYNC_BACKOFF_SECS,
 };
-use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
+use haven_core::relay::scripted_relay::{unreachable_url, Frame, ScriptedRelay, Verdict};
 use haven_core::relay::{allow_ws_loopback_for_test, normalize_relay_url, RelayManager};
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
 use nostr::prelude::ToBech32 as _;
@@ -332,15 +332,6 @@ fn name_edit(display_name: &str) -> PendingEdits {
         display_name: Some(display_name.to_string()),
         ..PendingEdits::default()
     }
-}
-
-/// A loopback URL that refuses every connection: bind an ephemeral port to
-/// reserve it, then drop the listener before returning.
-fn dead_relay_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    format!("ws://127.0.0.1:{port}")
 }
 
 /// A distinct 96x96 JPEG per `seed`, so each test's upload has bytes of its own.
@@ -794,7 +785,7 @@ async fn a_partial_ack_stays_pending_and_owes_only_the_relay_that_missed_it() {
 
     // One extra relay that refuses every connection. The pool is now four, and
     // only three of them can ever acknowledge.
-    let dead = dead_relay_url();
+    let dead = unreachable_url();
     manager
         .add_user_relay(&dead, RelayType::Profile)
         .expect("add the unreachable relay");
@@ -1376,7 +1367,7 @@ async fn an_owed_relay_that_never_answers_is_the_only_one_dialled() {
     let plane = plane();
     let (_dir, manager, keys, own_hex) = account();
     manager
-        .add_user_relay(&dead_relay_url(), RelayType::Profile)
+        .add_user_relay(&unreachable_url(), RelayType::Profile)
         .expect("add the unreachable relay");
     manager
         .stage_own_profile_edits(&own_hex, &name_edit("Owed To The Dead"), NOW)
@@ -2138,7 +2129,7 @@ async fn a_slow_sync_dates_its_backoff_from_when_it_ends() {
     let (_dir, manager, keys, own_hex) = account();
     let manager = Arc::new(manager);
     manager
-        .add_user_relay(&dead_relay_url(), RelayType::Profile)
+        .add_user_relay(&unreachable_url(), RelayType::Profile)
         .expect("add the unreachable relay");
     manager
         .stage_own_profile_edits(&own_hex, &name_edit("Slow"), NOW)
@@ -2354,7 +2345,7 @@ async fn a_copy_is_not_resent_while_a_relay_that_may_hold_a_newer_one_has_not_an
         .await
         .expect("seed the stale copy");
     joins_the_pool(&manager, &stale_url);
-    joins_the_pool(&manager, &dead_relay_url());
+    joins_the_pool(&manager, &unreachable_url());
 
     let report = coverage_pass(&manager, &keys, NOW).await;
     assert_eq!(report.outcome, ProfileSyncOutcome::PublishFailed);
@@ -2387,7 +2378,7 @@ async fn the_copy_this_device_published_reaches_a_joined_relay_past_one_that_is_
 
     let (_joined, joined_url) = storing_relay().await;
     joins_the_pool(&manager, &joined_url);
-    joins_the_pool(&manager, &dead_relay_url());
+    joins_the_pool(&manager, &unreachable_url());
 
     let report = coverage_pass(&manager, &keys, NOW + 1).await;
     assert_eq!(report.outcome, ProfileSyncOutcome::Published);

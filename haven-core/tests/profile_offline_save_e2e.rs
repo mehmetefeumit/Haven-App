@@ -26,6 +26,7 @@ use haven_core::profile::{
     set_profile_relays_for_test, PendingEdits, ProfileMetadata, PROFILE_SYNC_BACKOFF_SECS,
 };
 use haven_core::relay::allow_ws_loopback_for_test;
+use haven_core::relay::scripted_relay::unreachable_url;
 use image::{codecs::jpeg::JpegEncoder, RgbImage};
 use nostr::{JsonUtil as _, Keys, Metadata};
 use tempfile::TempDir;
@@ -39,20 +40,11 @@ const NOW: i64 = 1_800_000_000;
 
 static PLANE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
-/// A loopback URL that refuses every connection: bind an ephemeral port to
-/// reserve it, then drop the listener before returning.
-fn dead_relay_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
-    drop(listener);
-    format!("ws://127.0.0.1:{port}")
-}
-
 /// Installs (once) a pool of the right SIZE whose every relay is unreachable.
 fn offline_plane() {
     PLANE.get_or_init(|| {
         let _ = allow_ws_loopback_for_test();
-        let urls: Vec<String> = (0..POOL_SIZE).map(|_| dead_relay_url()).collect();
+        let urls: Vec<String> = (0..POOL_SIZE).map(|_| unreachable_url()).collect();
         set_profile_relays_for_test(urls).expect("install the pool override once per process");
     });
 }

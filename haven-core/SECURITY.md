@@ -658,8 +658,11 @@ is ever sent on an engine socket (`live_sync_inbox_socket_e2e`).
   Each inbox relay's own notifications — the only channel a NIP-42 verdict
   reaches — are watched from before its dial; when the connection
   authenticates after that relay refused the inbox REQ on it, the REQ is asked
-  again at once if the pool deleted it, and Haven's gated repair is called off
-  if the pool kept it, so exactly one REQ goes out. A failure after
+  again at once if the pool deleted it. If the pool kept it, Haven's gated
+  repair waits behind the pool's own resend and that relay's `EOSE` calls it
+  off, so one REQ goes out — and where the pool resends nothing (it records a
+  REQ after sending it, so a refusal can arrive first), the repair asks again
+  when its wait, a minute doubling to an hour, ends. A failure after
   `Authenticated` on the same connection (strfry's `already authenticated` to a
   second challenge's answer) changes nothing.
 - **Inbox floors (Rule 12).** Before each inbox REQ, every relay it goes to is

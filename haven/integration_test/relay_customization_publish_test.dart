@@ -332,23 +332,6 @@ void main() {
                 'invariant).',
           );
 
-          // Register observers BEFORE publishing/triggering maintenance so
-          // we do not race the relay's ingestion of the EVENT frame.
-          final r2Kp30443Future = r2.firstWhere(
-            filter: <String, dynamic>{
-              'kinds': <int>[30443],
-              'authors': <String>[alice.pubkeyHex],
-            },
-            timeout: const Duration(seconds: 40),
-          );
-          final r2KpListFuture = r2.firstWhere(
-            filter: <String, dynamic>{
-              'kinds': <int>[10002],
-              'authors': <String>[alice.pubkeyHex],
-            },
-            timeout: const Duration(seconds: 40),
-          );
-
           // Publish the kind 30443 KeyPackage via the ONE publish path —
           // `maintainKeyPackage` reads the user's OWN NIP-65 relay list
           // (just seeded with R1+R2 above) and probes/publishes to it
@@ -371,9 +354,20 @@ void main() {
             relays: built.targets,
           );
 
-          // Wait for both events to land on R2.
-          final kp30443OnR2 = await r2Kp30443Future;
-          final kpListOnR2 = await r2KpListFuture;
+          final kp30443OnR2 = await r2.firstWhere(
+            filter: <String, dynamic>{
+              'kinds': <int>[30443],
+              'authors': <String>[alice.pubkeyHex],
+            },
+            timeout: const Duration(seconds: 40),
+          );
+          final kpListOnR2 = await r2.firstWhere(
+            filter: <String, dynamic>{
+              'kinds': <int>[10002],
+              'authors': <String>[alice.pubkeyHex],
+            },
+            timeout: const Duration(seconds: 40),
+          );
 
           // ORACLE: the Dark Matter kind 30443 carries the Marmot v2 tag
           // set EXACTLY — `d` (stable addressable slot),
@@ -458,7 +452,7 @@ void main() {
           );
           // Negative-control comment: if addUserRelay silently failed,
           // kpRelays would be [R1] only.  The 30443 publish would go to R1
-          // only and r2Kp30443Future would time out here → test red.
+          // only and the wait for it on R2 would time out → test red.
           debugPrint(
             '[FFI-KP-1] PASS: '
             '30443 on R2 id=${logAliasHandle(LogAliasClass.event, kp30443OnR2.id)}, '
@@ -563,21 +557,19 @@ void main() {
             reason: 'built.targets must contain R2 after addUserRelay(inbox).',
           );
 
-          final r2Inbox10050Future = r2.firstWhere(
-            filter: <String, dynamic>{
-              'kinds': <int>[10050],
-              'authors': <String>[alice.pubkeyHex],
-            },
-            timeout: const Duration(seconds: 40),
-          );
-
           final relayMgr = await RelayManagerFfi.newInstance();
           await relayMgr.publishEvent(
             eventJson: built.eventJson!,
             relays: built.targets,
           );
 
-          final inbox10050OnR2 = await r2Inbox10050Future;
+          final inbox10050OnR2 = await r2.firstWhere(
+            filter: <String, dynamic>{
+              'kinds': <int>[10050],
+              'authors': <String>[alice.pubkeyHex],
+            },
+            timeout: const Duration(seconds: 40),
+          );
 
           // ORACLE: singular `relay` tags (not `r`).
           final listTags = inbox10050OnR2.tags;
@@ -765,22 +757,6 @@ void main() {
                     'never appear on the wire (MIP-00 Rule 4).',
               );
 
-              // Register observers on BOTH relays BEFORE publishing the 445.
-              final r1445Future = r1.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 40),
-              );
-              final r2445Future = r2.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                },
-                timeout: const Duration(seconds: 40),
-              );
-
               // Seal a location and send it through the driver, which picks
               // the relays the circle's routing names.
               await publishLocationForTest(
@@ -791,9 +767,20 @@ void main() {
                 longitude: -0.1,
               );
 
-              // Await both relay observations.
-              final ev445OnR1 = await r1445Future;
-              final ev445OnR2 = await r2445Future;
+              final ev445OnR1 = await r1.firstWhere(
+                filter: <String, dynamic>{
+                  'kinds': <int>[445],
+                  '#h': <String>[nostrGroupIdHex],
+                },
+                timeout: const Duration(seconds: 40),
+              );
+              final ev445OnR2 = await r2.firstWhere(
+                filter: <String, dynamic>{
+                  'kinds': <int>[445],
+                  '#h': <String>[nostrGroupIdHex],
+                },
+                timeout: const Duration(seconds: 40),
+              );
 
               // ORACLE: ephemeral-key invariant — the kind 445 event's
               // author pubkey must differ from Alice's identity pubkey.
@@ -1010,18 +997,6 @@ void main() {
 
               final relayMgr = await RelayManagerFfi.newInstance();
 
-              // Register R1 observer BEFORE publishing to prove the observer
-              // path is live on this run.  If R1 doesn't receive it either,
-              // the test setup is broken rather than the production code.
-              final r1445Future = r1.firstWhere(
-                filter: <String, dynamic>{
-                  'kinds': <int>[445],
-                  '#h': <String>[nostrGroupIdHex],
-                  'since': sinceTs,
-                },
-                timeout: const Duration(seconds: 40),
-              );
-
               await publishLocationForTest(
                 relay: relayMgr,
                 circle: aliceManager,
@@ -1033,7 +1008,14 @@ void main() {
               // R1 MUST receive the 445 — this is the positive baseline.
               // If this times out, the relay or publish path is broken,
               // not the relay-isolation logic.
-              await r1445Future;
+              await r1.firstWhere(
+                filter: <String, dynamic>{
+                  'kinds': <int>[445],
+                  '#h': <String>[nostrGroupIdHex],
+                  'since': sinceTs,
+                },
+                timeout: const Duration(seconds: 40),
+              );
 
               // Negative control: R2 must NOT receive the 445 within the
               // observation window.  collectN returns whatever was seen before
@@ -1393,18 +1375,6 @@ void main() {
               timeout: _r2CueWait,
             );
 
-            // A commit carries `h` alone; a location also carries
-            // `expiration`.
-            final commitOnR1Future = r1.firstWhere(
-              filter: <String, dynamic>{
-                'kinds': <int>[445],
-                '#h': <String>[nostrGroupIdHex],
-              },
-              matcher: (event) => !event.tags.any(
-                (t) => t.isNotEmpty && t.first == 'expiration',
-              ),
-              timeout: const Duration(seconds: 60),
-            );
             final removal = await relayMgr.removeMembersDriven(
               circle: aliceManager,
               mlsGroupId: mlsGroupId,
@@ -1418,7 +1388,18 @@ void main() {
                   'R1 acknowledged the removal, so it must be applied while '
                   'R2 is down: one acknowledgement confirms (Rule 13).',
             );
-            final commitOnR1 = await commitOnR1Future;
+            // A commit carries `h` alone; a location also carries
+            // `expiration`.
+            final commitOnR1 = await r1.firstWhere(
+              filter: <String, dynamic>{
+                'kinds': <int>[445],
+                '#h': <String>[nostrGroupIdHex],
+              },
+              matcher: (event) => !event.tags.any(
+                (t) => t.isNotEmpty && t.first == 'expiration',
+              ),
+              timeout: const Duration(seconds: 60),
+            );
 
             debugPrint(_kStartR2Cue);
             await _pumpUntilAnswered(

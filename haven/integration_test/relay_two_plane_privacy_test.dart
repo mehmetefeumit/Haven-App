@@ -153,15 +153,6 @@ void main() {
             'back — leaking the private relay onto a public relay.',
       );
 
-      // Observe R2 BEFORE publishing so we never race the EVENT frame.
-      final onR2 = r2.firstWhere(
-        filter: <String, dynamic>{
-          'kinds': <int>[listKind],
-          'authors': <String>[alice.pubkeyHex],
-        },
-        timeout: const Duration(seconds: 40),
-      );
-
       final sinceTs = DateTime.now().millisecondsSinceEpoch ~/ 1000 - 2;
 
       final relayMgr = await RelayManagerFfi.newInstance();
@@ -176,7 +167,13 @@ void main() {
       // slow propagation). Tag form differs per kind: 10050 (MIP-00/NIP-17)
       // carries ["relay", <url>] tags, while 10002 (NIP-65) carries
       // ["r", <url>] tags.
-      final r2Event = await onR2;
+      final r2Event = await r2.firstWhere(
+        filter: <String, dynamic>{
+          'kinds': <int>[listKind],
+          'authors': <String>[alice.pubkeyHex],
+        },
+        timeout: const Duration(seconds: 40),
+      );
       final relayTagName = listKind == 10002 ? 'r' : 'relay';
       final relayTags = r2Event.tags
           .where((t) => t.isNotEmpty && t.first == relayTagName)

@@ -17,7 +17,7 @@ use haven_core::relay::maintenance::{
     names_configured_list, probe_verdict, OfferMode, OwnCell, OwnKind, OwnPass, OwnRelayBoard,
     Probed,
 };
-use haven_core::relay::scripted_relay::{Frame, ScriptedRelay, Verdict};
+use haven_core::relay::scripted_relay::{unreachable_url, Frame, ScriptedRelay, Verdict};
 use haven_core::relay::{DeviceClockComplaint, RelayManager, OFFER_ACK_TIMEOUT};
 use helpers::{assert_no_needles, assert_some_line_from, capture_haven_log_here, haven_core_lines};
 use nostr::nips::nip19::ToBech32 as _;
@@ -245,12 +245,7 @@ async fn every_answer_settles_its_cell_by_what_the_probe_proved() {
     }
 
     // A relay that refuses the connection never answered the event.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    let dead = [format!(
-        "ws://127.0.0.1:{}",
-        listener.local_addr().expect("addr").port()
-    )];
-    drop(listener);
+    let dead = [unreachable_url()];
     let board = OwnRelayBoard::default();
     let mut pass = board.begin(
         OwnKind::InboxRelayList,
