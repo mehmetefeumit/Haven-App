@@ -663,8 +663,8 @@
     },
     {
       "id": "INV-L-IOS-RELAUNCH-RESUMES-ONLY-UNDER-ALWAYS-AND-CURRENT-CONSENT",
-      "title": "An iOS background launch that receives a location event resumes the user's own sharing only under Always, with sharing on and the current background disclosure accepted; every wake handler stays receive-only",
-      "statement": "Owner-directed 2026-11-26 (OD-R1), replacing INV-L-IOS-WAKES-RECEIVE-ONLY. The wake handlers (catchup_service.dart, ios_background_catchup.dart, HavenSLCHandler.swift, HavenBGTaskHandler.swift) contain no publish call site. A process iOS started in the background that receives a location event before any scene has come to the front (owner decision 2026-11-28, D4: any location event — a significant change, including the fix iOS delivers at once whenever significant-change monitoring (re)starts, so a background-app-refresh launch with sharing on, or a background-processing launch, requested only under the current consent (resumeConsented), too, with no movement at all, a relaunch-region exit, or a visit: AppDelegate.noteLocationLaunch sets HavenLocationStreamHandler.launchedForLocation once per process at the first such delivery to HavenSLCHandler while no scene has entered the foreground, never from launchOptions, clears it when a scene enters the foreground (SceneDelegate.sceneWillEnterForeground), and reports it to Dart as locationLaunch on haven.app/ios_location_stream, at which ForegroundStartUpGate reads the launch again while no lifecycle change has reached MapShell) resumes the user's own sharing only through MapShell's burst plane, and only when all of these hold: (1) authorization is Always — HavenLocationStreamHandler.onListen refuses EVERY start while applicationState == .background except a background-capable one for which backgroundStartPermitted holds, the conjunction launchedForLocation && .authorizedAlways && HavenBackgroundSessionHandler.resumeConsented(), and beginLaunchWindow opens its background task (haven.launch.share) only behind the same predicate; (2) background sharing is on and (3) the CURRENT background disclosure is accepted — natively through resumeConsented (sharing pref, both disclosure bools, version >= kBgDisclosureResumeVersion, equal to Dart's kBackgroundDisclosureVersion), and in Dart through backgroundResumeDisclosureAccepted inside MapShell.launchMayResume, which ForegroundStartUpGate reads before handing the launch's first pause LaunchSession.resume (takeLaunchSession), so _payLaunchSession calls GeolocatorLocationService.startBackgroundLaunchSession only then; a launch the current disclosure does not cover is LaunchSession.receiveOnly: no session, no burst, no publish. The publish input is a Best fix from Haven's own native session only: getCurrentLocation's backgrounded branch serves the cache or the native last-Best fix, or — in a location-launched process with a live background-capable session — waits at most kOneShotLocationTimeout for that session's next fix (_awaitNextBackgroundFix), and otherwise throws; it never reaches the plugin one-shot. While Using is never resumed: a While-Using start from the background is refused, whatever launched the process. The relaunch region is 200 m (relaunchRegionRadiusMeters) only while resumeConsented() holds and 500 m (receiveOnlyRegionRadiusMeters) otherwise, so a relaunch that cannot resume sharing gains no relay contact (Rule 10); visits are monitored only while resumeConsented() holds, for the same reason, and the handler never reads the visit; and the three location wakes share one Dart catch-up floor of five minutes per process on the monotonic clock (catchupDue), stamped only by a catch-up Dart answered. Only the launch's first pause starts a session: a later significant-change, region or visit wake of a relaunched process that iOS has suspended again opens no launch window, its handler runs the receive-only sweep, and this invariant claims nothing about whether that wake publishes (docs/M7_BACKGROUND_SHARING.md §6 item 2j). Widening backgroundStartPermitted or resumeConsented, starting the session without the versioned check, adding a publish to a wake handler, letting the backgrounded branch fall through to (or itself call) the one-shot, or shipping iOS copy that names Haven being closed without stating either the stop or the whole condition ('Always', that no movement is needed, not guaranteed) and the While-Using limit — each falsifies this.",
+      "title": "An iOS background launch that receives a location event resumes the user's own sharing only under Always, with sharing on and the current background disclosure accepted; no wake handler shares a location, and the catch-up it starts sends a change for the first time only where the wake was permitted to send",
+      "statement": "Owner-directed 2026-11-26 (OD-R1), replacing INV-L-IOS-WAKES-RECEIVE-ONLY. The wake handlers (catchup_service.dart, ios_background_catchup.dart, HavenSLCHandler.swift, HavenBGTaskHandler.swift) contain no publish call site and seal no location. The catch-up sweep they start receives first and then sends, in one hold, what the wake was permitted to (INV-R-THE-FOREGROUND-IS-CLAIMED-NEVER-INFERRED): permitted, which on iOS takes Always and the current consent (backgroundSendsPermitted, read natively for each sweep), it may send for the first time what any permitted background call may, a circle's change and the account's KeyPackage among it; not permitted, or with a token that cannot be read, it sends at most again a change a relay was already sent; and once its token has ended it begins no send. A process iOS started in the background that receives a location event before any scene has come to the front (owner decision 2026-11-28, D4: any location event — a significant change, including the fix iOS delivers at once whenever significant-change monitoring (re)starts, so a background-app-refresh launch with sharing on, or a background-processing launch, requested only under the current consent (resumeConsented), too, with no movement at all, a relaunch-region exit, or a visit: AppDelegate.noteLocationLaunch sets HavenLocationStreamHandler.launchedForLocation once per process at the first such delivery to HavenSLCHandler while no scene has entered the foreground, never from launchOptions, clears it when a scene enters the foreground (SceneDelegate.sceneWillEnterForeground), and reports it to Dart as locationLaunch on haven.app/ios_location_stream, at which ForegroundStartUpGate reads the launch again while no lifecycle change has reached MapShell) resumes the user's own sharing only through MapShell's burst plane, and only when all of these hold: (1) authorization is Always — HavenLocationStreamHandler.onListen refuses EVERY start while applicationState == .background except a background-capable one for which backgroundStartPermitted holds, the conjunction launchedForLocation && .authorizedAlways && HavenBackgroundSessionHandler.resumeConsented(), and beginLaunchWindow opens its background task (haven.launch.share) only behind the same predicate; (2) background sharing is on and (3) the CURRENT background disclosure is accepted — natively through resumeConsented (sharing pref, both disclosure bools, version >= kBgDisclosureResumeVersion, equal to Dart's kBackgroundDisclosureVersion), and in Dart through backgroundResumeDisclosureAccepted inside MapShell.launchMayResume, which ForegroundStartUpGate reads before handing the launch's first pause LaunchSession.resume (takeLaunchSession), so _payLaunchSession calls GeolocatorLocationService.startBackgroundLaunchSession only then; a launch the current disclosure does not cover is LaunchSession.receiveOnly: no session, no burst, no location published. The publish input is a Best fix from Haven's own native session only: getCurrentLocation's backgrounded branch serves the cache or the native last-Best fix, or — in a location-launched process with a live background-capable session — waits at most kOneShotLocationTimeout for that session's next fix (_awaitNextBackgroundFix), and otherwise throws; it never reaches the plugin one-shot. While Using is never resumed: a While-Using start from the background is refused, whatever launched the process. The relaunch region is 200 m (relaunchRegionRadiusMeters) only while resumeConsented() holds and 500 m (receiveOnlyRegionRadiusMeters) otherwise, so a relaunch that cannot resume sharing gains no relay contact (Rule 10); visits are monitored only while resumeConsented() holds, for the same reason, and the handler never reads the visit; and the three location wakes share one Dart catch-up floor of five minutes per process on the monotonic clock (catchupDue), stamped only by a catch-up Dart answered. Only the launch's first pause starts a session: a later significant-change, region or visit wake of a relaunched process that iOS has suspended again opens no launch window, its handler runs the same sweep, and this invariant claims nothing about whether that wake shares a location (docs/M7_BACKGROUND_SHARING.md §6 item 2j). Widening backgroundStartPermitted or resumeConsented, starting the session without the versioned check, adding a publish to a wake handler, a wake's sweep that seals a location or sends for the first time without that permission, letting the backgrounded branch fall through to (or itself call) the one-shot, or shipping iOS copy that names Haven being closed without stating either the stop or the whole condition ('Always', that no movement is needed, not guaranteed) and the While-Using limit — each falsifies this.",
       "status": "enforced",
       "residual": "What a device does is unproven in CI: no simulator lane can produce a location relaunch (docs/M7_BACKGROUND_SHARING.md §6 items 2-2u, DEFERRED for want of an iPhone), so that iOS relaunches a force-quit app, how long a session started from the background keeps the process executable, and the relaunch's battery cost (ESTIMATED only, docs/POWER_EFFICIENCY_PLAN.md §6.5a) rest on Apple's documentation. The one XCTest bundle CI runs (RunnerTests, in the iOS launch gate) covers the scene and engine wiring and the launch rule's truth table (startsLocationLaunch), not the process that calls it, so the native predicate, the launch window, the radius and the floor are pinned by check_ios_background_publish.sh (checks 4d, 9b, 13b, 20) and check_m7_native_wake_guards.sh as source shapes, not executed. The Dart half is executed host-side.",
       "assertion_arb_keys": [
@@ -746,6 +746,10 @@
         {
           "file": "haven/lib/src/pages/map_shell.dart",
           "symbol": "_payLaunchSession"
+        },
+        {
+          "file": "haven/ios/Runner/HavenBackgroundSessionHandler.swift",
+          "symbol": "backgroundSendsPermitted"
         }
       ],
       "tests": [
@@ -900,6 +904,22 @@
         {
           "file": "haven/test/pages/map_shell_mount_lifecycle_test.dart",
           "name": "MapShell hands the gate the location service's launch reports"
+        },
+        {
+          "file": "haven/rust_builder/src/api.rs",
+          "name": "a_background_call_since_ended_sends_nothing_and_one_not_permitted_nothing_new"
+        },
+        {
+          "file": "haven/test/l10n/english_copy_facts_test.dart",
+          "name": "the permission is the one the descriptions define"
+        },
+        {
+          "file": "haven/test/services/catchup_service_test.dart",
+          "name": "with a word that cannot be read the sweep still receives, and may send nothing"
+        },
+        {
+          "file": "haven/test/services/background_choice_holds_test.dart",
+          "name": "Always lost on iOS: neither a wake already waiting nor a later one begins a send"
         }
       ],
       "guards": [
@@ -10081,8 +10101,8 @@
     },
     {
       "id": "INV-W-OVERSIZE-WELCOME-IS-SENT-AND-A-SIZE-REFUSAL-IS-NAMED",
-      "title": "No invitation is refused for its size in advance, and a refusal for size is named",
-      "statement": "Haven refuses no invite or create for the size of its Welcome. A Welcome is sent whatever its size, and a relay that refuses it in strfry's words for a size refusal (`invalid: event too large: ` and a count) is recorded as having refused it for its size; one that says so in other words is not. A commit above 128 KiB that was never sent to a relay is undone before a relay is dialled, and the user is told the circle cannot take the change; one already sent is sent again, and one whose record cannot be read is held. An invite of one person whose commit every relay refused for its size is undone: that person is not on the circle's roster, the circle stays at the epoch it had, nothing of the invite holds its sends, and the inviter is told that the circle has no room for them. Refusing an invite or a create because of its Welcome's size, recording a refusal in those words without that reason, dialling a relay with a never-sent commit above the floor, or adding the person of an invite undone for its size falsifies this.",
+      "title": "No invitation is refused in advance for the size of its Welcome, a refusal for size is named, and an invitation refused for its size adds nobody",
+      "statement": "Haven refuses no invite or create for the size of its Welcome. A Welcome is sent whatever its size, and a relay that refuses it in strfry's words for a size refusal (`invalid: event too large: ` and a count) is recorded as having refused it for its size; one that says so in other words is not. A commit above 128 KiB that was never sent to a relay is undone before a relay is dialled, and the user is told the circle cannot take the change; one already sent is sent again, and one whose record cannot be read is held. An invite, of one person or several, whose commit every relay of the circle refused for its size is undone. Those relays were offered the commit, which is how they refuse it, and none took it: nobody it names is on the circle's roster, no inbox of theirs is offered a Welcome and none is owed, the circle is at the epoch it had, nothing of the invite holds its sends, and the inviter is told that the circle has no room for everyone asked. An invitation that had to wait, in the queue behind another member's commit or recorded while its relay could not be reached, and is refused so once it is sent, is cancelled the same way: nobody is added, it is not sent again, and its circle is told once. Refusing an invite or a create because of its Welcome's size, recording a refusal in those words without that reason, dialling a relay with a never-sent commit above the floor, adding anyone of an invite undone for its size, one that had waited included, offering any of them a Welcome, or sending such an invite again falsifies this.",
       "status": "enforced",
       "note": "The invitee is on the roster while a Welcome no inbox relay will take is owed; it ends as any other invitation no relay took (INV-R-WELCOME-RESENT-ONLY-TO-ITS-INBOX-AND-BOUNDED).",
       "doc_anchors": [
@@ -10130,11 +10150,29 @@
         {
           "file": "haven/test/services/nostr_circle_service_test.dart",
           "name": "an invite the circle cannot take is its own type, by variant"
+        },
+        {
+          "file": "haven-core/src/relay/fanout.rs",
+          "name": "an_invite_of_several_people_refused_as_too_large_adds_none_of_them"
+        },
+        {
+          "file": "haven-core/src/relay/fanout.rs",
+          "name": "a_queued_invitation_refused_as_too_large_adds_nobody_and_is_told_once"
+        },
+        {
+          "file": "haven-core/src/relay/fanout.rs",
+          "name": "an_invitation_awaiting_its_relay_refused_as_too_large_adds_nobody_and_is_told_once"
+        },
+        {
+          "file": "haven/test/widgets/circles/change_notice_card_test.dart",
+          "name": "an invitation cancelled because the circle is full says so and that nobody was added"
         }
       ],
       "guards": [],
       "assertion_arb_keys": [
-        "addMemberCircleFull"
+        "addMemberCircleFull",
+        "addMemberCircleFullSeveral",
+        "changeNoteCircleFull"
       ]
     },
     {
